@@ -121,7 +121,10 @@ def _require_finite_float(item: dict, key: str) -> float:
     value = item[key]
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{key} must be number")
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{key} out of float range") from exc
     if not math.isfinite(result):
         raise ValueError(f"{key} must be finite")
     return result
@@ -133,7 +136,10 @@ def _require_nullable_finite_float(item: dict, key: str) -> float | None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{key} must be number or null")
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{key} out of float range") from exc
     if not math.isfinite(result):
         raise ValueError(f"{key} must be finite")
     return result
@@ -2187,7 +2193,7 @@ class ChannelTaskQueue:
                     return
                 try:
                     rec, mutated = self._deserialize_delivery(item, now=now)
-                except (KeyError, TypeError, ValueError) as exc:
+                except (KeyError, TypeError, ValueError, OverflowError) as exc:
                     self._lock_corrupt_persistence(
                         "persistence_invalid_deliveries", safe_error_type(exc)
                     )
@@ -2217,7 +2223,7 @@ class ChannelTaskQueue:
             if raw_state == "in_flight":
                 try:
                     self._record_legacy_uncertain_task(item, now=now)
-                except (KeyError, TypeError, ValueError) as exc:
+                except (KeyError, TypeError, ValueError, OverflowError) as exc:
                     self._lock_corrupt_persistence(
                         "persistence_invalid_tasks",
                         f"invalid_legacy_in_flight:{safe_error_type(exc)}",
@@ -2234,7 +2240,7 @@ class ChannelTaskQueue:
                 task = self._deserialize_task(
                     item, now=now, allowed_states=_VALID_PERSISTED_TASK_STATES
                 )
-            except (KeyError, TypeError, ValueError) as exc:
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
                 self._lock_corrupt_persistence(
                     "persistence_invalid_tasks", safe_error_type(exc)
                 )
@@ -2290,7 +2296,7 @@ class ChannelTaskQueue:
                         now=now,
                         allowed_states=_VALID_PERSISTED_SUPERSEDE_STATES,
                     )
-                except (KeyError, TypeError, ValueError) as exc:
+                except (KeyError, TypeError, ValueError, OverflowError) as exc:
                     self._lock_corrupt_persistence(
                         error_code, safe_error_type(exc)
                     )

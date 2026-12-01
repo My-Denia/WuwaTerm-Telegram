@@ -3469,6 +3469,23 @@ def _valid_delivery_row(
             },
             "persistence_invalid_deliveries",
         ),
+        (
+            "task_overflow_int_expires_at",
+            lambda: {
+                "version": 1,
+                "tasks": [{**_valid_task_row(6901), "expires_at": 10**400}],
+            },
+            "persistence_invalid_tasks",
+        ),
+        (
+            "delivery_overflow_int_message_date_ts",
+            lambda: {
+                "version": 1,
+                "tasks": [],
+                "deliveries": [{**_valid_delivery_row(6901), "message_date_ts": 10**400}],
+            },
+            "persistence_invalid_deliveries",
+        ),
     ],
 )
 def test_t2_corrupt_task_in_flight_and_supersede_rows_fail_closed(
