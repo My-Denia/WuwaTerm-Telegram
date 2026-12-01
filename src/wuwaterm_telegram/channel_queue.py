@@ -93,30 +93,25 @@ _VALID_PERSISTED_DELIVERY_STATES = frozenset(
 )
 
 
-def _require_strict_int(item: dict, key: str) -> int:
+def _require_strict_int(
+    item: dict, key: str, *, minimum: int | None = None
+) -> int:
     value = item[key]
-    if isinstance(value, bool) or not isinstance(value, int):
+    if type(value) is not int:
         raise TypeError(f"{key} must be int")
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{key} must be >= {minimum}")
     return value
 
 
-def _optional_strict_int(
-    item: dict,
-    key: str,
-    *,
-    default: int | None = None,
-    minimum: int | None = None,
-    allow_none: bool = False,
+def _require_nullable_strict_int(
+    item: dict, key: str, *, minimum: int | None = None
 ) -> int | None:
-    if key not in item:
-        return default
     value = item[key]
     if value is None:
-        if allow_none:
-            return default
-        raise TypeError(f"{key} must not be null")
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{key} must be int")
+        return None
+    if type(value) is not int:
+        raise TypeError(f"{key} must be int or null")
     if minimum is not None and value < minimum:
         raise ValueError(f"{key} must be >= {minimum}")
     return value
@@ -132,22 +127,12 @@ def _require_finite_float(item: dict, key: str) -> float:
     return result
 
 
-def _optional_finite_float(
-    item: dict,
-    key: str,
-    *,
-    default: float | None = None,
-    allow_none: bool = False,
-) -> float | None:
-    if key not in item:
-        return default
+def _require_nullable_finite_float(item: dict, key: str) -> float | None:
     value = item[key]
     if value is None:
-        if allow_none:
-            return default
-        raise TypeError(f"{key} must not be null")
+        return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(f"{key} must be number")
+        raise TypeError(f"{key} must be number or null")
     result = float(value)
     if not math.isfinite(result):
         raise ValueError(f"{key} must be finite")
@@ -163,28 +148,16 @@ def _require_str(item: dict, key: str, *, non_empty: bool = False) -> str:
     return value
 
 
-def _optional_str(
-    item: dict,
-    key: str,
-    *,
-    default: str | None = None,
-    allow_none: bool = False,
-) -> str | None:
-    if key not in item:
-        return default
+def _require_nullable_str(item: dict, key: str) -> str | None:
     value = item[key]
     if value is None:
-        if allow_none:
-            return default
-        raise TypeError(f"{key} must not be null")
+        return None
     if not isinstance(value, str):
-        raise TypeError(f"{key} must be str")
+        raise TypeError(f"{key} must be str or null")
     return value
 
 
-def _optional_bool(item: dict, key: str, *, default: bool = False) -> bool:
-    if key not in item:
-        return default
+def _require_bool(item: dict, key: str) -> bool:
     value = item[key]
     if not isinstance(value, bool):
         raise TypeError(f"{key} must be bool")
@@ -1946,39 +1919,28 @@ class ChannelTaskQueue:
         now: float,
         allowed_states: frozenset[str] = _VALID_PERSISTED_TASK_STATES,
     ) -> ChannelTask | None:
+        # Both v0.7.0 and current `_serialize_task` always persist all 17 keys;
+        # missing any key fails closed rather than silently defaulting fields
+        # such as `is_edit`.
         raw_state = _require_str(item, "state", non_empty=True)
         if raw_state not in allowed_states:
             raise ValueError(f"invalid task state: {raw_state}")
         task_id = _require_str(item, "task_id", non_empty=True)
         chat_id = _require_strict_int(item, "chat_id")
         message_id = _require_strict_int(item, "message_id")
+        chat_type = _require_str(item, "chat_type")
         plain = _require_str(item, "plain")
+        html = _require_nullable_str(item, "html")
+        is_edit = _require_bool(item, "is_edit")
+        update_id = _require_nullable_strict_int(item, "update_id")
+        message_date_ts = _require_nullable_finite_float(item, "message_date_ts")
+        length_limit = _require_strict_int(item, "length_limit", minimum=1)
+        attempts = _require_strict_int(item, "attempts", minimum=0)
+        created_at = _require_finite_float(item, "created_at")
+        _require_finite_float(item, "updated_at")
+        next_attempt_at = _require_finite_float(item, "next_attempt_at")
         expires_at = _require_finite_float(item, "expires_at")
-        chat_type = _optional_str(item, "chat_type", default="supergroup")
-        assert chat_type is not None
-        html = _optional_str(item, "html", default=None, allow_none=True)
-        is_edit = _optional_bool(item, "is_edit", default=False)
-        update_id = _optional_strict_int(
-            item, "update_id", default=None, allow_none=True
-        )
-        message_date_ts = _optional_finite_float(
-            item, "message_date_ts", default=None, allow_none=True
-        )
-        length_limit = _optional_strict_int(
-            item, "length_limit", default=4096, minimum=1
-        )
-        assert length_limit is not None
-        attempts = _optional_strict_int(item, "attempts", default=0, minimum=0)
-        assert attempts is not None
-        created_at = _optional_finite_float(item, "created_at", default=now)
-        assert created_at is not None
-        _optional_finite_float(item, "updated_at", default=now, allow_none=True)
-        next_attempt_at = _optional_finite_float(
-            item, "next_attempt_at", default=now
-        )
-        assert next_attempt_at is not None
-        last_reason = _optional_str(item, "last_reason", default="")
-        assert last_reason is not None
+        last_reason = _require_str(item, "last_reason")
 
         if self.post_max_age_seconds is not None and message_date_ts is not None:
             expires_at = min(expires_at, message_date_ts + self.post_max_age_seconds)
@@ -2010,42 +1972,28 @@ class ChannelTaskQueue:
         self, item: dict, *, now: float
     ) -> tuple[DeliveryRecord | None, bool]:
         """Return ``(record, was_mutated_during_recovery)``."""
+        # `deliveries` is new in this version (no v0.7.0 legacy format): all 14
+        # keys emitted by `_serialize_delivery` must be present with valid types
+        # so missing `is_edit` or `expires_at` can never misclassify or clear a
+        # DELIVERY_UNKNOWN record.
         chat_id = _require_strict_int(item, "chat_id")
         message_id = _require_strict_int(item, "message_id")
         raw_state = _require_str(item, "state", non_empty=True)
         if raw_state not in _VALID_PERSISTED_DELIVERY_STATES:
             raise ValueError(f"invalid delivery state: {raw_state}")
-        is_edit = _optional_bool(item, "is_edit", default=False)
-        message_date_ts = _optional_finite_float(
-            item, "message_date_ts", default=None, allow_none=True
+        is_edit = _require_bool(item, "is_edit")
+        update_id = _require_nullable_strict_int(item, "update_id")
+        message_date_ts = _require_nullable_finite_float(item, "message_date_ts")
+        recorded_at = _require_finite_float(item, "recorded_at")
+        updated_at = _require_finite_float(item, "updated_at")
+        expires_at = _require_finite_float(item, "expires_at")
+        reason = _require_str(item, "reason")
+        expected_chunks = _require_nullable_strict_int(
+            item, "expected_chunks", minimum=1
         )
-        recorded_at = _optional_finite_float(item, "recorded_at", default=now)
-        assert recorded_at is not None
-        updated_at = _optional_finite_float(item, "updated_at", default=now)
-        assert updated_at is not None
-        raw_expires_at = _optional_finite_float(
-            item, "expires_at", default=None, allow_none=True
-        )
-        if raw_expires_at is not None:
-            expires_at = raw_expires_at
-        else:
-            expires_at = self._compute_delivery_expiry(recorded_at, message_date_ts)
-        expected_chunks = _optional_strict_int(
-            item, "expected_chunks", default=None, minimum=1, allow_none=True
-        )
-        update_id = _optional_strict_int(
-            item, "update_id", default=None, allow_none=True
-        )
-        reason = _optional_str(item, "reason", default="")
-        assert reason is not None
-        source = _optional_str(item, "source", default="queue")
-        assert source is not None
-        chat_type = _optional_str(item, "chat_type", default="supergroup")
-        assert chat_type is not None
-        length_limit = _optional_strict_int(
-            item, "length_limit", default=4096, minimum=1
-        )
-        assert length_limit is not None
+        source = _require_str(item, "source")
+        chat_type = _require_str(item, "chat_type")
+        length_limit = _require_strict_int(item, "length_limit", minimum=1)
 
         if message_date_ts is not None and self.post_max_age_seconds is not None:
             expires_at = min(expires_at, message_date_ts + self.post_max_age_seconds)
@@ -2096,30 +2044,25 @@ class ChannelTaskQueue:
 
     def _record_legacy_uncertain_task(self, item: dict, *, now: float) -> bool:
         """Convert legacy v0.7.0 ``in_flight`` entry without complete reply to DELIVERY_UNKNOWN."""
+        # v0.7.0 `_serialize_task` always persists all 17 keys; require every key
+        # explicitly so missing `is_edit` cannot falsely clear an edit against an
+        # original reply in `reply_index`.
         _require_str(item, "task_id", non_empty=True)
         chat_id = _require_strict_int(item, "chat_id")
         message_id = _require_strict_int(item, "message_id")
+        chat_type = _require_str(item, "chat_type")
         _require_str(item, "plain")
+        _require_nullable_str(item, "html")
+        is_edit = _require_bool(item, "is_edit")
+        update_id = _require_nullable_strict_int(item, "update_id")
+        message_date_ts = _require_nullable_finite_float(item, "message_date_ts")
+        length_limit = _require_strict_int(item, "length_limit", minimum=1)
+        _require_strict_int(item, "attempts", minimum=0)
+        _require_finite_float(item, "created_at")
+        _require_finite_float(item, "updated_at")
+        _require_finite_float(item, "next_attempt_at")
         _require_finite_float(item, "expires_at")
-        is_edit = _optional_bool(item, "is_edit", default=False)
-        update_id = _optional_strict_int(
-            item, "update_id", default=None, allow_none=True
-        )
-        message_date_ts = _optional_finite_float(
-            item, "message_date_ts", default=None, allow_none=True
-        )
-        chat_type = _optional_str(item, "chat_type", default="supergroup")
-        assert chat_type is not None
-        _optional_str(item, "html", default=None, allow_none=True)
-        length_limit = _optional_strict_int(
-            item, "length_limit", default=4096, minimum=1
-        )
-        assert length_limit is not None
-        _optional_strict_int(item, "attempts", default=0, minimum=0)
-        _optional_finite_float(item, "created_at", default=now)
-        _optional_finite_float(item, "updated_at", default=now, allow_none=True)
-        _optional_finite_float(item, "next_attempt_at", default=now)
-        _optional_str(item, "last_reason", default="")
+        _require_str(item, "last_reason")
 
         expires_at = self._compute_delivery_expiry(now, message_date_ts)
         if expires_at <= now:
@@ -2196,7 +2139,7 @@ class ChannelTaskQueue:
         raw_version = raw.get("version") if isinstance(raw, dict) else None
         if (
             not isinstance(raw, dict)
-            or isinstance(raw_version, bool)
+            or type(raw_version) is not int
             or raw_version != QUEUE_SCHEMA_VERSION
         ):
             self._lock_corrupt_persistence(

@@ -3215,6 +3215,27 @@ def _valid_task_row(msg_id: int, state: str = "pending", now: float = 5000.0) ->
     }
 
 
+def _valid_delivery_row(
+    msg_id: int, state: str = "delivery_unknown", now: float = 5000.0
+) -> dict:
+    return {
+        "chat_id": -2001,
+        "message_id": msg_id,
+        "state": state,
+        "is_edit": True,
+        "update_id": msg_id,
+        "message_date_ts": now,
+        "recorded_at": now,
+        "updated_at": now,
+        "expires_at": now + 86400.0,
+        "reason": "TimedOut",
+        "expected_chunks": 1,
+        "source": "queue",
+        "chat_type": "supergroup",
+        "length_limit": 4096,
+    }
+
+
 @pytest.mark.parametrize(
     "case_name,payload_factory,expected_error",
     [
@@ -3372,6 +3393,82 @@ def _valid_task_row(msg_id: int, state: str = "pending", now: float = 5000.0) ->
             lambda: {"version": True, "tasks": []},
             "persistence_invalid_schema",
         ),
+        (
+            "version_float_1_0",
+            lambda: {"version": 1.0, "tasks": []},
+            "persistence_invalid_schema",
+        ),
+        (
+            "task_missing_is_edit",
+            lambda: {
+                "version": 1,
+                "tasks": [{k: v for k, v in _valid_task_row(6901).items() if k != "is_edit"}],
+            },
+            "persistence_invalid_tasks",
+        ),
+        (
+            "legacy_in_flight_missing_is_edit",
+            lambda: {
+                "version": 1,
+                "tasks": [
+                    {k: v for k, v in _valid_task_row(6901, "in_flight").items() if k != "is_edit"}
+                ],
+            },
+            "persistence_invalid_tasks",
+        ),
+        (
+            "supersede_missing_is_edit",
+            lambda: {
+                "version": 1,
+                "tasks": [],
+                "supersede": [{k: v for k, v in _valid_task_row(6901).items() if k != "is_edit"}],
+            },
+            "persistence_invalid_supersede",
+        ),
+        (
+            "delivery_supersede_missing_is_edit",
+            lambda: {
+                "version": 1,
+                "tasks": [],
+                "delivery_supersede": [
+                    {k: v for k, v in _valid_task_row(6901).items() if k != "is_edit"}
+                ],
+            },
+            "persistence_invalid_delivery_supersede",
+        ),
+        (
+            "delivery_missing_is_edit",
+            lambda: {
+                "version": 1,
+                "tasks": [],
+                "deliveries": [
+                    {k: v for k, v in _valid_delivery_row(6901).items() if k != "is_edit"}
+                ],
+            },
+            "persistence_invalid_deliveries",
+        ),
+        (
+            "delivery_missing_expires_at",
+            lambda: {
+                "version": 1,
+                "tasks": [],
+                "deliveries": [
+                    {k: v for k, v in _valid_delivery_row(6901).items() if k != "expires_at"}
+                ],
+            },
+            "persistence_invalid_deliveries",
+        ),
+        (
+            "delivery_missing_recorded_at",
+            lambda: {
+                "version": 1,
+                "tasks": [],
+                "deliveries": [
+                    {k: v for k, v in _valid_delivery_row(6901).items() if k != "recorded_at"}
+                ],
+            },
+            "persistence_invalid_deliveries",
+        ),
     ],
 )
 def test_t2_corrupt_task_in_flight_and_supersede_rows_fail_closed(
@@ -3384,9 +3481,16 @@ def test_t2_corrupt_task_in_flight_and_supersede_rows_fail_closed(
     original_raw = json.dumps(payload_factory(), ensure_ascii=False)
     path.write_text(original_raw, encoding="utf-8")
 
+    # Even when reply_index already holds a complete original reply for 6901,
+    # a corrupt row (e.g. missing `is_edit`) MUST fail closed instead of being
+    # defaulted to is_edit=False and falsely cleared as completed.
+    reply_index = ChannelReplyIndex(ttl_seconds=86400.0, clock=lambda: now)
+    reply_index.remember_many(-2001, 6901, (9901,), complete=True, expected_chunks=1, now=now)
+
     queue = ChannelTaskQueue(
         post_max_age_seconds=86400.0,
         storage_path=path,
+        reply_index=reply_index,
         clock=lambda: now,
     )
     assert queue.is_persistence_corrupt() is True
