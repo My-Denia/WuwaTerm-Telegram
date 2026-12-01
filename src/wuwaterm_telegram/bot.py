@@ -58,6 +58,7 @@ from wuwaterm.logging_utils import redact_id, safe_error_type, safe_text_len
 from .channel import (
     channel_post_handler,
     execute_queued_channel_task,
+    resend_unknown_channel_post,
     send_with_flood_retry,
 )
 from .channel_operations import (
@@ -66,9 +67,12 @@ from .channel_operations import (
 )
 from .channel_queue import (
     ChannelTaskQueue,
+    ChannelTaskState,
+    DEFAULT_DELIVERY_UNKNOWN_MAX_SIZE,
     DEFAULT_QUEUE_MAX_ATTEMPTS,
     DEFAULT_QUEUE_MAX_SIZE,
     DEFAULT_QUEUE_TTL_SECONDS,
+    DEFAULT_SHUTDOWN_DELIVERY_GRACE_SECONDS,
 )
 from .channel_reply_index import ChannelReplyIndex
 from .channel_reply_schema import ChannelReplyPayloadError, parse_channel_reply_payload
@@ -249,8 +253,8 @@ HELP_TEXT = (
     "\n"
     "其它 / More\n"
     "/about — 词典来源、词条数与限额 / dictionary source, term count and limits\n"
-    "/status — 运行状态，仅 bot 主人，其他人不回复 / runtime status, owner only; "
-    "other callers get no reply\n"
+    "/status — 运行状态，仅 bot 主人，其他人不回复（/status unknown 查看或处置未知投递，主人或本群管理员）/ runtime status, owner only "
+    "(/status unknown inspects, resends, or discards unknown deliveries for owner/group admins)\n"
     "/public on|off|status — 是否允许全体群成员使用翻译命令，仅群管理员 / open the "
     "translate commands to all members, group admins only\n"
     "/grant — 授权本群（/grant list 查看名单），仅 bot 主人 / authorize this chat "
@@ -437,6 +441,10 @@ class BotConfig:
     channel_queue_max_size: int = DEFAULT_QUEUE_MAX_SIZE
     channel_queue_ttl_seconds: int = int(DEFAULT_QUEUE_TTL_SECONDS)
     channel_queue_max_attempts: int = DEFAULT_QUEUE_MAX_ATTEMPTS
+    channel_queue_unknown_max_size: int = DEFAULT_DELIVERY_UNKNOWN_MAX_SIZE
+    channel_shutdown_delivery_grace_seconds: float = (
+        DEFAULT_SHUTDOWN_DELIVERY_GRACE_SECONDS
+    )
     channel_queue_persist: bool = False
     channel_queue_path: str | None = None
     core_mode: CoreModeSetting = DEFAULT_CORE_MODE
@@ -563,6 +571,18 @@ class BotConfig:
                 DEFAULT_QUEUE_MAX_ATTEMPTS,
                 minimum=1,
                 maximum=20,
+            ),
+            channel_queue_unknown_max_size=_env_int(
+                "WUWATERM_CHANNEL_QUEUE_UNKNOWN_MAX_SIZE",
+                DEFAULT_DELIVERY_UNKNOWN_MAX_SIZE,
+                minimum=1,
+                maximum=4096,
+            ),
+            channel_shutdown_delivery_grace_seconds=_env_float(
+                "WUWATERM_CHANNEL_SHUTDOWN_DELIVERY_GRACE_SECONDS",
+                DEFAULT_SHUTDOWN_DELIVERY_GRACE_SECONDS,
+                minimum=0.1,
+                maximum=9.0,
             ),
             channel_queue_persist=_env_bool(
                 "WUWATERM_CHANNEL_QUEUE_PERSIST",
@@ -1221,7 +1241,10 @@ def create_application(
         ttl_seconds=float(config.channel_queue_ttl_seconds),
         post_max_age_seconds=float(config.channel_max_age_seconds),
         max_attempts=config.channel_queue_max_attempts,
+        unknown_max_size=config.channel_queue_unknown_max_size,
+        shutdown_delivery_grace_seconds=config.channel_shutdown_delivery_grace_seconds,
         storage_path=queue_storage_path,
+        reply_index=app.bot_data[CHANNEL_REPLY_INDEX_KEY],
     )
     app.bot_data[CHAT_SETTINGS_KEY] = chat_settings
     app.add_handler(CommandHandler(["tr", "term"], term_command, block=False))
@@ -1276,12 +1299,61 @@ async def _log_update_error(
     )
 
 
+async def _stop_channel_delivery_and_queue(bot_data: dict) -> None:
+    """Stop claiming queued tasks, cancel translating ops, grace-wait delivering ops."""
+    op_registry = bot_data.get(CHANNEL_OPERATIONS_KEY)
+    queue = bot_data.get(CHANNEL_QUEUE_KEY)
+    config = bot_data.get(CONFIG_KEY)
+    grace = float(
+        getattr(
+            queue,
+            "shutdown_delivery_grace_seconds",
+            getattr(
+                config,
+                "channel_shutdown_delivery_grace_seconds",
+                DEFAULT_SHUTDOWN_DELIVERY_GRACE_SECONDS,
+            ),
+        )
+    )
+    deadline = time.monotonic() + grace
+
+    if isinstance(op_registry, ChannelOperationRegistry):
+        op_registry.abort_translating(reason="shutdown")
+
+    if isinstance(queue, ChannelTaskQueue):
+        await queue.stop()
+
+    if isinstance(op_registry, ChannelOperationRegistry):
+        delivering_ops = op_registry.get_delivering()
+        if delivering_ops:
+            for op in delivering_ops:
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    await op_registry.wait_released(op, timeout=remaining)
+            still_delivering = op_registry.get_delivering()
+            if still_delivering and isinstance(queue, ChannelTaskQueue):
+                for op in still_delivering:
+                    rec = queue.get_delivery_record(op.post_key[0], op.post_key[1])
+                    if rec is not None and rec.state == ChannelTaskState.DELIVERING:
+                        queue.mark_delivery_unknown(
+                            op.post_key[0],
+                            op.post_key[1],
+                            reason="shutdown_timeout",
+                            is_edit=rec.is_edit,
+                            update_id=rec.update_id,
+                            message_date_ts=rec.message_date_ts,
+                            expected_chunks=rec.expected_chunks,
+                            lease_id=rec.lease_id,
+                            source=rec.source,
+                            chat_type=rec.chat_type,
+                            length_limit=rec.length_limit,
+                        )
+
+
 async def _stop_channel_queue_on_stop(application: Application) -> None:
     """Stop the background channel retry queue before PTB tears down Bot HTTP."""
     bot_data = getattr(application, "bot_data", None) or {}
-    queue = bot_data.get(CHANNEL_QUEUE_KEY)
-    if isinstance(queue, ChannelTaskQueue):
-        await queue.stop()
+    await _stop_channel_delivery_and_queue(bot_data)
 
 
 async def _close_translator_on_shutdown(application: Application) -> None:
@@ -1294,12 +1366,10 @@ async def _close_translator_on_shutdown(application: Application) -> None:
             first_error = exc
 
     try:
-        queue = bot_data.get(CHANNEL_QUEUE_KEY)
-        if isinstance(queue, ChannelTaskQueue):
-            try:
-                await queue.stop()
-            except Exception as exc:  # noqa: BLE001 - continue remaining cleanup
-                _record_error(exc)
+        try:
+            await _stop_channel_delivery_and_queue(bot_data)
+        except Exception as exc:  # noqa: BLE001 - continue remaining cleanup
+            _record_error(exc)
         backend = bot_data.get(CORE_BACKEND_KEY)
         if isinstance(backend, HttpCoreBackend):
             try:
@@ -1949,10 +2019,276 @@ async def about_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await reply_to_user(update, _about_text(service, config, remote_meta=remote_meta))
 
 
-async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Owner-only runtime status. Counts only; no chat ids or secrets."""
+UNKNOWN_DELIVERY_USAGE = (
+    "用法 / Usage (owner or authorized group admin):\n"
+    "/status unknown [list] — 查看未知投递记录 / list unknown deliveries\n"
+    "/status unknown discard [chat_id] <message_id> — 显式丢弃未知记录 / discard record\n"
+    "/status unknown resend [message_id] — 在群内回复原帖以显式重发 / reply to original post to resend"
+)
+
+
+async def _unknown_deliveries_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Admin-gated inspection and explicit resend/discard of DELIVERY_UNKNOWN records."""
     message = update.effective_message
     if not message:
+        return
+    config: BotConfig = context.application.bot_data[CONFIG_KEY]
+    settings: ChatSettings = context.application.bot_data[CHAT_SETTINGS_KEY]
+    is_owner = _is_owner(update, config)
+    chat = update.effective_chat
+    current_chat_id = chat.id if chat is not None else None
+    if not is_owner:
+        if not is_group_chat(update) or current_chat_id is None:
+            return
+        if not settings.is_allowed(current_chat_id):
+            return
+        # Fresh admin verification (no cache): revoked admins must be rejected.
+        if not await _is_group_admin(update, context, use_cache=False):
+            return
+
+    queue = context.application.bot_data.get(CHANNEL_QUEUE_KEY)
+    if not isinstance(queue, ChannelTaskQueue):
+        await reply_to_user(
+            update,
+            "当前没有未知投递记录 / No unknown delivery records.",
+        )
+        return
+
+    sub_args = [arg.strip() for arg in (context.args or [])[1:] if arg.strip()]
+    action = sub_args[0].lower() if sub_args else "list"
+    rest = sub_args[1:] if sub_args else []
+
+    if action == "reset-corrupt":
+        if not is_owner:
+            return
+        ok, status = queue.reset_corrupt_persistence(backup=True)
+        if not ok:
+            if status == "not_corrupt":
+                await reply_to_user(
+                    update,
+                    "队列持久化文件当前正常，无需重置。\n"
+                    "Queue persistence is healthy; no reset needed.",
+                )
+            else:
+                await reply_to_user(
+                    update,
+                    f"重置损坏的持久化文件失败（{status}），原文件已保留且投递仍处于锁定状态。\n"
+                    f"Failed to reset corrupt persistence ({status}); original file kept and delivery stays locked.",
+                )
+            return
+        await reply_to_user(
+            update,
+            "已备份原损坏队列文件并重置队列，频道投递锁定已解除。\n"
+            "Corrupt queue file backed up and queue reset; channel delivery lock cleared.",
+        )
+        return
+
+    if queue.is_persistence_corrupt():
+        err_code = queue.persistence_error() or "persistence_corrupt"
+        if is_owner:
+            await reply_to_user(
+                update,
+                f"频道队列持久化文件损坏（{err_code}），为防止重复投递已锁定所有频道投递且未覆盖原文件。"
+                "请先核查/备份持久化文件，确认后可发送 /status unknown reset-corrupt 备份并重置队列。\n"
+                f"Channel queue persistence is corrupt ({err_code}); all channel deliveries are fail-closed "
+                "and the original file was preserved. Inspect it, then run /status unknown reset-corrupt.",
+            )
+        else:
+            await reply_to_user(
+                update,
+                "频道队列持久化状态异常，已暂停频道自动投递，请联系 bot 主人核查。\n"
+                "Channel queue persistence is locked due to a storage error; contact the bot owner.",
+            )
+        return
+
+    if action == "list":
+        scope_chat_id = None if (is_owner and not is_group_chat(update)) else current_chat_id
+        if is_owner and rest:
+            if rest[0].lower() == "all":
+                scope_chat_id = None
+            else:
+                try:
+                    scope_chat_id = int(rest[0])
+                except ValueError:
+                    await reply_to_user(update, UNKNOWN_DELIVERY_USAGE)
+                    return
+        records = queue.list_delivery_unknown(chat_id=scope_chat_id)
+        qstats = queue.stats()
+        if not records:
+            if is_owner:
+                await reply_to_user(
+                    update,
+                    f"当前没有未知投递记录（总计 {qstats.delivery_unknown}/{qstats.unknown_cap}）。\n"
+                    f"No unknown delivery records (total {qstats.delivery_unknown}/{qstats.unknown_cap}).",
+                )
+            else:
+                await reply_to_user(
+                    update,
+                    "当前本群没有未知投递记录。\n"
+                    "No unknown delivery records for this chat.",
+                )
+            return
+        now = queue._clock()
+        if is_owner:
+            header = f"未知投递记录 · {len(records)}（总计 {qstats.delivery_unknown}/{qstats.unknown_cap}）"
+        else:
+            header = f"本群未知投递记录 · {len(records)}"
+        lines = [
+            header,
+            "Unknown deliveries (body never stored):",
+        ]
+        for index, rec in enumerate(records[:20], start=1):
+            remaining = max(0, int(rec.expires_at - now))
+            kind = "edit" if rec.is_edit else "post"
+            if is_owner and scope_chat_id is None:
+                lines.append(
+                    f"{index}. chat={rec.chat_id} msg={rec.message_id} "
+                    f"kind={kind} reason={rec.reason} ttl={remaining}s"
+                )
+            else:
+                lines.append(
+                    f"{index}. msg={rec.message_id} "
+                    f"kind={kind} reason={rec.reason} ttl={remaining}s"
+                )
+        if len(records) > 20:
+            lines.append(f"... 共 {len(records)} 条 / {len(records)} total")
+        lines.append("")
+        lines.append(UNKNOWN_DELIVERY_USAGE)
+        await reply_to_user(update, "\n".join(lines))
+        return
+
+    replied = getattr(message, "reply_to_message", None)
+
+    def _resolve_target() -> tuple[int | None, int | None, str | None]:
+        if len(rest) == 0:
+            if replied is not None and current_chat_id is not None:
+                return current_chat_id, getattr(replied, "message_id", None), None
+            return None, None, UNKNOWN_DELIVERY_USAGE
+        if len(rest) == 1:
+            if not is_group_chat(update) or current_chat_id is None:
+                return None, None, UNKNOWN_DELIVERY_USAGE
+            try:
+                return current_chat_id, int(rest[0]), None
+            except ValueError:
+                return None, None, UNKNOWN_DELIVERY_USAGE
+        if len(rest) == 2:
+            try:
+                req_chat_id = int(rest[0])
+                req_msg_id = int(rest[1])
+            except ValueError:
+                return None, None, UNKNOWN_DELIVERY_USAGE
+            if not is_owner and req_chat_id != current_chat_id:
+                return None, None, "无权操作其他群的未知投递记录 / Cannot manage another chat."
+            return req_chat_id, req_msg_id, None
+        return None, None, UNKNOWN_DELIVERY_USAGE
+
+    if action == "discard":
+        target_chat_id, target_msg_id, err = _resolve_target()
+        if err is not None or target_chat_id is None or target_msg_id is None:
+            await reply_to_user(update, err or UNKNOWN_DELIVERY_USAGE)
+            return
+        ok, status = queue.discard_delivery_unknown(target_chat_id, target_msg_id)
+        if not ok:
+            if status == "persist_failed":
+                await reply_to_user(
+                    update,
+                    "丢弃失败：持久化写入失败，状态未更改。\n"
+                    "Discard failed: persistence write failed (state unchanged).",
+                )
+            else:
+                await reply_to_user(
+                    update,
+                    f"未找到未知投递记录（msg={target_msg_id}）。\n"
+                    f"Unknown delivery record not found (msg={target_msg_id}).",
+                )
+            return
+        if is_owner:
+            qstats = queue.stats()
+            await reply_to_user(
+                update,
+                f"已显式丢弃未知投递记录（msg={target_msg_id}），当前剩余 {qstats.delivery_unknown}/{qstats.unknown_cap}。\n"
+                f"Discarded unknown delivery record (msg={target_msg_id}); remaining {qstats.delivery_unknown}/{qstats.unknown_cap}.",
+            )
+        else:
+            chat_remaining = len(queue.list_delivery_unknown(chat_id=current_chat_id))
+            await reply_to_user(
+                update,
+                f"已显式丢弃本群未知投递记录（msg={target_msg_id}），本群剩余 {chat_remaining} 条。\n"
+                f"Discarded unknown delivery record (msg={target_msg_id}); {chat_remaining} remaining in this chat.",
+            )
+        return
+
+    if action == "resend":
+        target_chat_id, target_msg_id, err = _resolve_target()
+        if err is not None or target_chat_id is None or target_msg_id is None:
+            await reply_to_user(update, err or UNKNOWN_DELIVERY_USAGE)
+            return
+        if not settings.is_allowed(target_chat_id):
+            await reply_to_user(
+                update,
+                "目标群未授权，无法重发。\nTarget chat is not authorized.",
+            )
+            return
+        rec = queue.get_delivery_unknown(target_chat_id, target_msg_id)
+        if rec is None:
+            await reply_to_user(
+                update,
+                f"未找到未知投递记录（msg={target_msg_id}），未发送。\n"
+                f"Unknown delivery record not found (msg={target_msg_id}); nothing sent.",
+            )
+            return
+        if (
+            not is_group_chat(update)
+            or current_chat_id != target_chat_id
+            or replied is None
+            or getattr(replied, "message_id", None) != target_msg_id
+        ):
+            await reply_to_user(
+                update,
+                "未知投递记录不保存帖子正文，无法自动重发。请在目标群内回复原频道帖发送 "
+                "/status unknown resend 以显式重发，或使用 /status unknown discard 丢弃。\n"
+                "Unknown records do not store message text. Reply to the original channel post "
+                "in the group with /status unknown resend, or discard it with /status unknown discard.",
+            )
+            return
+        outcome = await resend_unknown_channel_post(
+            context,
+            chat_id=target_chat_id,
+            chat_type=chat.type if chat is not None else "supergroup",
+            target_message=replied,
+        )
+        if outcome.kind == "delivered":
+            await reply_to_user(
+                update,
+                f"显式重发已完成（msg={target_msg_id}）。\n"
+                f"Explicit resend completed (msg={target_msg_id}).",
+            )
+        elif outcome.kind == "uncertain_delivery":
+            await reply_to_user(
+                update,
+                f"显式重发结果仍未知（reason={outcome.reason}），记录已保留，不会自动重发。\n"
+                f"Explicit resend outcome is still unknown (reason={outcome.reason}); record kept.",
+            )
+        else:
+            await reply_to_user(
+                update,
+                f"显式重发未完成（kind={outcome.kind}, reason={outcome.reason}），未知记录已保留。\n"
+                f"Explicit resend did not complete (kind={outcome.kind}, reason={outcome.reason}); record kept.",
+            )
+        return
+
+    await reply_to_user(update, UNKNOWN_DELIVERY_USAGE)
+
+
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner-only runtime status (plus admin-gated /status unknown management)."""
+    message = update.effective_message
+    if not message:
+        return
+    if context.args and context.args[0].strip().lower() == "unknown":
+        await _unknown_deliveries_command(update, context)
         return
     config: BotConfig = context.application.bot_data[CONFIG_KEY]
     if not _is_owner(update, config):
@@ -2076,20 +2412,47 @@ def _status_text(
     if channel_queue is not None:
         qstats = channel_queue.stats()
         queue_persist = "on" if qstats.persistence_enabled else "off"
+        if not qstats.persistence_enabled:
+            queue_persist_health = "not configured"
+        elif qstats.persistence_corrupt:
+            queue_persist_health = f"corrupt ({qstats.persistence_error})"
+        else:
+            queue_persist_health = "ok"
+        unknown_reasons = (
+            ",".join(f"{name}={count}" for name, count in qstats.unknown_reasons)
+            or "none"
+        )
+        unknown_full = "yes" if qstats.unknown_full else "no"
         queue_lines = (
             f"Channel queue persistence: {queue_persist}\n"
+            f"Channel queue persistence health: {queue_persist_health}\n"
             f"Channel queue pending: {qstats.pending}\n"
             f"Channel queue in-flight: {qstats.in_flight}\n"
+            f"Channel queue translating: {qstats.translating}\n"
+            f"Channel queue delivering: {qstats.delivering}\n"
             f"Channel queue completed: {qstats.completed}\n"
+            f"Channel queue delivery unknown: {qstats.delivery_unknown}/{qstats.unknown_cap}\n"
+            f"Channel queue delivery unknown full: {unknown_full}\n"
+            f"Channel queue delivery unknown reasons: {unknown_reasons}\n"
+            f"Channel queue dropped unknown cap: {qstats.dropped_unknown_cap}\n"
+            f"Channel queue dropped persistence locked: {qstats.dropped_persistence_locked}\n"
             f"Channel queue failed: {qstats.failed}\n"
             f"Channel queue expired: {qstats.expired}\n"
         )
     else:
         queue_lines = (
             "Channel queue persistence: off\n"
+            "Channel queue persistence health: not configured\n"
             "Channel queue pending: 0\n"
             "Channel queue in-flight: 0\n"
+            "Channel queue translating: 0\n"
+            "Channel queue delivering: 0\n"
             "Channel queue completed: 0\n"
+            f"Channel queue delivery unknown: 0/{config.channel_queue_unknown_max_size}\n"
+            "Channel queue delivery unknown full: no\n"
+            "Channel queue delivery unknown reasons: none\n"
+            "Channel queue dropped unknown cap: 0\n"
+            "Channel queue dropped persistence locked: 0\n"
             "Channel queue failed: 0\n"
             "Channel queue expired: 0\n"
         )
