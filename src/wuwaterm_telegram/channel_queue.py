@@ -183,6 +183,8 @@ class ChannelTaskQueue:
         self._worker_task: asyncio.Task | None = None
         self._sweeper_task: asyncio.Task | None = None
         self._stop_requested = False
+        self._stopped = False
+        self._stop_lock = asyncio.Lock()
 
         if self.storage_path is not None:
             self._load()
@@ -704,6 +706,7 @@ class ChannelTaskQueue:
     ) -> None:
         """Start the background consumer and independent TTL expiry sweeper."""
         self._stop_requested = False
+        self._stopped = False
         loop = asyncio.get_running_loop()
         if self._worker_task is None or self._worker_task.done():
             self._worker_task = loop.create_task(
@@ -722,24 +725,32 @@ class ChannelTaskQueue:
 
     async def stop(self) -> None:
         """Stop background consumer & sweeper cleanly and persist remaining state."""
-        self._stop_requested = True
-        self._signal_wakeup()
-        tasks = [
-            task
-            for task in (self._worker_task, self._sweeper_task)
-            if task is not None and not task.done()
-        ]
-        self._worker_task = None
-        self._sweeper_task = None
-        for task in tasks:
-            task.cancel()
-        for task in tasks:
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-        self.prune_expired()
-        self._persist()
+        async with self._stop_lock:
+            if (
+                self._stopped
+                and self._worker_task is None
+                and self._sweeper_task is None
+            ):
+                return
+            self._stop_requested = True
+            self._signal_wakeup()
+            tasks = [
+                task
+                for task in (self._worker_task, self._sweeper_task)
+                if task is not None and not task.done()
+            ]
+            self._worker_task = None
+            self._sweeper_task = None
+            for task in tasks:
+                task.cancel()
+            for task in tasks:
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            self.prune_expired()
+            self._persist()
+            self._stopped = True
 
     async def _run_expiry_sweeper(self, *, poll_interval_seconds: float) -> None:
         """Independently prune and wipe expired tasks even while executor is busy."""

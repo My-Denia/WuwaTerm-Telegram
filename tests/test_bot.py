@@ -101,6 +101,7 @@ _BOT_CONFIG_ENV_NAMES = (
     "WUWATERM_CHANNEL_TEXT_LIMIT",
     "WUWATERM_CHANNEL_CAPTION_LIMIT",
     "WUWATERM_CHANNEL_MAX_AGE_SECONDS",
+    "WUWATERM_CHANNEL_OPERATION_MAX_SECONDS",
     "WUWATERM_CHANNEL_MAX_PENDING",
     "WUWATERM_CHANNEL_LLM_CALLS_PER_MINUTE",
     "WUWATERM_CHANNEL_REPLY_INDEX_PATH",
@@ -4745,3 +4746,179 @@ def test_tr_formatted_html_fallback_and_overlength_split_strip_wrapper_noise(
     assert all("spoiler" not in text.casefold() for text, _ in captured)
     assert all(not text.lstrip().startswith(">") for text, _ in captured)
     assert long_message.replies == [("Translated.\n\nTranslated.", 810)]
+
+
+# ---------------------------------------------------------------------------
+# T1: Shutdown order (post_stop -> post_shutdown), idempotency & error resilience
+# ---------------------------------------------------------------------------
+
+
+def test_shutdown_stops_queue_in_post_stop_and_runs_cleanup_in_order(
+    monkeypatch, sample_db
+):
+    from wuwaterm_telegram.core_backend import HttpCoreBackend
+    from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY, CORE_BACKEND_KEY
+
+    app = create_application(
+        "123:ABC",
+        sample_db,
+        config=BotConfig(core_mode="http", core_api_url="http://127.0.0.1:8788"),
+    )
+    assert app.post_stop is not None
+
+    queue = app.bot_data[CHANNEL_QUEUE_KEY]
+    backend = app.bot_data[CORE_BACKEND_KEY]
+    reply_index = app.bot_data[CHANNEL_REPLY_INDEX_KEY]
+    assert isinstance(backend, HttpCoreBackend)
+
+    events: list[str] = []
+    orig_queue_stop = queue.stop
+
+    async def tracked_queue_stop():
+        events.append("queue.stop")
+        await orig_queue_stop()
+
+    orig_backend_aclose = backend.aclose
+
+    async def tracked_backend_aclose():
+        events.append("backend.aclose")
+        await orig_backend_aclose()
+
+    async def tracked_aflush():
+        events.append("reply_index.aflush")
+
+    monkeypatch.setattr(queue, "stop", tracked_queue_stop)
+    monkeypatch.setattr(backend, "aclose", tracked_backend_aclose)
+    monkeypatch.setattr(reply_index, "aflush", tracked_aflush)
+
+    async def run():
+        # Normal lifecycle: post_stop runs while Bot & Core client are still alive.
+        await app.post_stop(app)
+        assert events == ["queue.stop"]
+        assert not backend._client.is_closed
+        # Simulated PTB Bot network shutdown between post_stop and post_shutdown.
+        events.append("bot.shutdown")
+        await app.post_shutdown(app)
+        # Repeated shutdown calls remain idempotent.
+        await app.post_stop(app)
+        await app.post_shutdown(app)
+
+    asyncio.run(run())
+
+    assert events[:5] == [
+        "queue.stop",
+        "bot.shutdown",
+        "queue.stop",
+        "backend.aclose",
+        "reply_index.aflush",
+    ]
+
+
+def test_shutdown_pre_start_without_post_stop_still_stops_queue_and_flushes(
+    monkeypatch, sample_db
+):
+    from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
+
+    app = create_application("123:ABC", sample_db, config=BotConfig())
+    queue = app.bot_data[CHANNEL_QUEUE_KEY]
+    translator = app.bot_data[TRANSLATOR_KEY]
+    reply_index = app.bot_data[CHANNEL_REPLY_INDEX_KEY]
+
+    events: list[str] = []
+    orig_stop = queue.stop
+
+    async def tracked_stop():
+        events.append("queue.stop")
+        await orig_stop()
+
+    async def tracked_aclose():
+        events.append("translator.aclose")
+
+    async def tracked_aflush():
+        events.append("reply_index.aflush")
+
+    monkeypatch.setattr(queue, "stop", tracked_stop)
+    monkeypatch.setattr(translator, "aclose", tracked_aclose)
+    monkeypatch.setattr(reply_index, "aflush", tracked_aflush)
+
+    asyncio.run(app.post_shutdown(app))
+
+    assert events == ["queue.stop", "translator.aclose", "reply_index.aflush"]
+
+
+def test_shutdown_continues_all_cleanup_steps_when_earlier_step_fails(
+    monkeypatch, sample_db
+):
+    from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY, CORE_BACKEND_KEY
+
+    app = create_application(
+        "123:ABC",
+        sample_db,
+        config=BotConfig(core_mode="http", core_api_url="http://127.0.0.1:8788"),
+    )
+    queue = app.bot_data[CHANNEL_QUEUE_KEY]
+    backend = app.bot_data[CORE_BACKEND_KEY]
+    reply_index = app.bot_data[CHANNEL_REPLY_INDEX_KEY]
+
+    events: list[str] = []
+    orig_backend_aclose = backend.aclose
+
+    async def failing_queue_stop():
+        events.append("queue.stop")
+        raise RuntimeError("queue stop boom")
+
+    async def failing_backend_aclose():
+        events.append("backend.aclose")
+        await orig_backend_aclose()
+        raise ValueError("backend close boom")
+
+    async def tracked_aflush():
+        events.append("reply_index.aflush")
+
+    monkeypatch.setattr(queue, "stop", failing_queue_stop)
+    monkeypatch.setattr(backend, "aclose", failing_backend_aclose)
+    monkeypatch.setattr(reply_index, "aflush", tracked_aflush)
+
+    with pytest.raises(RuntimeError, match="queue stop boom"):
+        asyncio.run(app.post_shutdown(app))
+
+    assert events == ["queue.stop", "backend.aclose", "reply_index.aflush"]
+
+
+def test_channel_queue_stop_is_idempotent_on_repeated_calls(tmp_path):
+    from wuwaterm_telegram.channel_queue import ChannelTaskQueue
+
+    persist_calls = [0]
+    queue = ChannelTaskQueue(storage_path=tmp_path / "channel_queue.json")
+    orig_persist = queue._persist
+
+    def tracked_persist(*args, **kwargs):
+        persist_calls[0] += 1
+        return orig_persist(*args, **kwargs)
+
+    queue._persist = tracked_persist  # type: ignore[method-assign]
+
+    async def run():
+        await queue.stop()
+        first_count = persist_calls[0]
+        await queue.stop()
+        assert persist_calls[0] == first_count
+
+    asyncio.run(run())
+    assert persist_calls[0] == 1
+
+
+def test_from_env_parses_channel_operation_max_seconds(monkeypatch):
+    clear_bot_config_env(monkeypatch)
+    monkeypatch.setenv("OWNER_USER_ID", "11")
+    monkeypatch.delenv("WUWATERM_CHANNEL_OPERATION_MAX_SECONDS", raising=False)
+
+    assert BotConfig().channel_operation_max_seconds == 900.0
+    assert BotConfig.from_env().channel_operation_max_seconds == 900.0
+
+    monkeypatch.setenv("WUWATERM_CHANNEL_OPERATION_MAX_SECONDS", "120.5")
+    assert BotConfig.from_env().channel_operation_max_seconds == 120.5
+
+    monkeypatch.setenv("WUWATERM_CHANNEL_OPERATION_MAX_SECONDS", "0")
+    with pytest.raises(BotConfigError):
+        BotConfig.from_env()

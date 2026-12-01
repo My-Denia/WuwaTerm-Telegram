@@ -13,15 +13,17 @@ Supports two execution modes behind one clean contract:
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import logging
 import re
 import time
-from typing import Any, Callable, Literal, Mapping, Protocol, Sequence
+from typing import Any, Awaitable, Callable, Iterator, Literal, Mapping, Protocol, Sequence, TypeVar
 from urllib.parse import urlparse
 
 import httpx
 
+from wuwaterm import llm_transport
 from wuwaterm.application import (
     ContextBefore,
     KIND_ERROR,
@@ -48,6 +50,7 @@ from wuwaterm.segmentation import (
 )
 from wuwaterm.structural_checks import check_segment_structure
 
+from .channel_operations import add_budget_cancel_callback
 from .core_compat import CORE_VERSION, probe_local_core_capabilities
 from .review_backend import (
     CODE_INTERNAL,
@@ -536,6 +539,63 @@ def _extract_error_code(response: httpx.Response) -> str:
     return "invalid_request"
 
 
+_T = TypeVar("_T")
+
+
+def _resolve_execution_budget(
+    execution_budget: OperationExecutionBudget | None,
+) -> OperationExecutionBudget | None:
+    if execution_budget is not None:
+        return execution_budget
+    active = llm_transport.current_execution_budget()
+    return active if isinstance(active, OperationExecutionBudget) else None
+
+
+def _check_budget_before_call(
+    budget: OperationExecutionBudget | None,
+    *,
+    consume_slot: bool = True,
+) -> None:
+    if budget is None:
+        return
+    if not consume_slot or getattr(budget, "_in_attempt_depth", 0) > 0:
+        if budget.is_cancelled:
+            raise LLMTranslationError(
+                TRANSLATION_UNAVAILABLE_NOTICE, reason="cancelled"
+            )
+        if budget.deadline_expired():
+            raise LLMTranslationError(
+                TRANSLATION_UNAVAILABLE_NOTICE, reason="timeout"
+            )
+        return
+    budget.check_can_continue()
+
+
+@contextmanager
+def _budget_call_attempt(
+    budget: OperationExecutionBudget | None,
+) -> Iterator[None]:
+    if budget is None:
+        yield
+        return
+    if getattr(budget, "_in_attempt_depth", 0) > 0:
+        _check_budget_before_call(budget, consume_slot=False)
+        yield
+        return
+    with budget.call_attempt():
+        yield
+
+
+def _review_code_for_budget_reason(reason: str | None) -> str:
+    if reason == "cancelled":
+        return "aborted"
+    if reason in {"budget", "operation_budget"}:
+        return "llm_budget_exhausted"
+    if reason == "timeout":
+        return "timeout"
+    return CODE_UNAVAILABLE
+
+
 class HttpCoreBackend:
     """Service-consumption backend talking to WuwaTerm Core HTTP API (v1).
 
@@ -585,10 +645,16 @@ class HttpCoreBackend:
         self._capabilities_probe_ok = False
         self._last_probe_failed = False
         self._inflight_probe: asyncio.Task[CoreMeta] | None = None
+        self._inflight_probe_waiters: dict[asyncio.Task[CoreMeta], set[object]] = {}
+        self._probe_generation = 0
 
     @property
     def backend_kind(self) -> Literal["http", "local"]:
         return "http"
+
+    @property
+    def timeout_seconds(self) -> float:
+        return self._timeout_seconds
 
     @property
     def cached_meta(self) -> CoreMeta | None:
@@ -597,6 +663,221 @@ class HttpCoreBackend:
     @property
     def last_probe_failed(self) -> bool:
         return self._last_probe_failed
+
+    async def _run_owned_request_with_budget(
+        self,
+        coro_factory: Callable[[float], Awaitable[_T]],
+        *,
+        budget: OperationExecutionBudget | None,
+    ) -> _T:
+        remaining: float | None = None
+        if budget is not None:
+            _check_budget_before_call(budget, consume_slot=False)
+            remaining = budget.remaining_seconds()
+            if remaining is not None and remaining <= 0.0:
+                raise LLMTranslationError(
+                    TRANSLATION_UNAVAILABLE_NOTICE, reason="timeout"
+                )
+        req_timeout = (
+            min(self._timeout_seconds, remaining)
+            if remaining is not None
+            else self._timeout_seconds
+        )
+        task: asyncio.Task[_T] = asyncio.create_task(coro_factory(req_timeout))
+        cancelled_by_budget = False
+        timed_out_by_budget = False
+        remove_cb: Callable[[], None] | None = None
+        timer: asyncio.TimerHandle | None = None
+        outer_task = asyncio.current_task()
+        initial_cancelling = (
+            outer_task.cancelling() if outer_task is not None else 0
+        )
+
+        if budget is not None:
+            def _on_budget_cancel() -> None:
+                nonlocal cancelled_by_budget
+                cancelled_by_budget = True
+                if not task.done():
+                    task.cancel()
+
+            remove_cb = add_budget_cancel_callback(budget, _on_budget_cancel)
+
+        if remaining is not None:
+            loop = asyncio.get_running_loop()
+
+            def _on_deadline() -> None:
+                nonlocal timed_out_by_budget
+                timed_out_by_budget = True
+                if not task.done():
+                    task.cancel()
+
+            timer = loop.call_later(remaining, _on_deadline)
+
+        try:
+            try:
+                return await task
+            except asyncio.CancelledError:
+                outer_cancelled = (
+                    outer_task is not None
+                    and outer_task.cancelling() > initial_cancelling
+                )
+                if not task.done():
+                    task.cancel()
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        outer_cancelled = True
+                        if not task.done():
+                            task.cancel()
+                    except BaseException:
+                        break
+                else:
+                    if not task.cancelled():
+                        task.exception()
+                if outer_cancelled:
+                    raise
+                if cancelled_by_budget or (
+                    budget is not None and budget.is_cancelled
+                ):
+                    raise LLMTranslationError(
+                        TRANSLATION_UNAVAILABLE_NOTICE,
+                        reason="cancelled",
+                    ) from None
+                if timed_out_by_budget or (
+                    budget is not None and budget.deadline_expired()
+                ):
+                    raise LLMTranslationError(
+                        TRANSLATION_UNAVAILABLE_NOTICE,
+                        reason="timeout",
+                    ) from None
+                raise
+        finally:
+            if timer is not None:
+                timer.cancel()
+            if remove_cb is not None:
+                remove_cb()
+
+    async def _cancel_and_drain_probe(
+        self, task: asyncio.Task[CoreMeta]
+    ) -> None:
+        if self._inflight_probe is task:
+            self._inflight_probe = None
+        self._inflight_probe_waiters.pop(task, None)
+        if not task.done():
+            task.cancel()
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    if not task.done():
+                        task.cancel()
+                except BaseException:
+                    break
+        if task.done() and not task.cancelled():
+            task.exception()
+
+    async def _await_shared_probe_with_budget(
+        self,
+        shared_task: asyncio.Task[CoreMeta],
+        *,
+        budget: OperationExecutionBudget | None,
+    ) -> CoreMeta:
+        waiter_token = object()
+        self._inflight_probe_waiters.setdefault(shared_task, set()).add(
+            waiter_token
+        )
+        remove_cb: Callable[[], None] | None = None
+        timer: asyncio.TimerHandle | None = None
+        on_shared_done: Callable[[asyncio.Task[CoreMeta]], None] | None = None
+
+        try:
+            remaining: float | None = None
+            if budget is not None:
+                if budget.is_cancelled:
+                    raise CoreBackendError("cancelled")
+                if budget.deadline_expired():
+                    raise CoreBackendError("timeout")
+                remaining = budget.remaining_seconds()
+                if remaining is not None and remaining <= 0.0:
+                    raise CoreBackendError("timeout")
+            if shared_task.done():
+                return await asyncio.shield(shared_task)
+
+            loop = asyncio.get_running_loop()
+            waiter: asyncio.Future[CoreMeta] = loop.create_future()
+
+            def _on_shared_done(done_task: asyncio.Task[CoreMeta]) -> None:
+                if waiter.done():
+                    return
+                if done_task.cancelled():
+                    waiter.cancel()
+                    return
+                exc = done_task.exception()
+                if exc is not None:
+                    waiter.set_exception(exc)
+                else:
+                    waiter.set_result(done_task.result())
+
+            on_shared_done = _on_shared_done
+            shared_task.add_done_callback(_on_shared_done)
+            cancelled_by_budget = False
+            timed_out_by_budget = False
+
+            if budget is not None:
+                def _on_budget_cancel() -> None:
+                    nonlocal cancelled_by_budget
+                    cancelled_by_budget = True
+                    if not waiter.done():
+                        waiter.cancel()
+
+                remove_cb = add_budget_cancel_callback(budget, _on_budget_cancel)
+
+            if remaining is not None:
+                def _on_deadline() -> None:
+                    nonlocal timed_out_by_budget
+                    timed_out_by_budget = True
+                    if not waiter.done():
+                        waiter.cancel()
+
+                timer = loop.call_later(remaining, _on_deadline)
+
+            outer_task = asyncio.current_task()
+            initial_cancelling = (
+                outer_task.cancelling() if outer_task is not None else 0
+            )
+            try:
+                return await waiter
+            except asyncio.CancelledError:
+                outer_cancelled = (
+                    outer_task is not None
+                    and outer_task.cancelling() > initial_cancelling
+                )
+                if outer_cancelled:
+                    raise
+                if budget is not None and (
+                    cancelled_by_budget or budget.is_cancelled
+                ):
+                    raise CoreBackendError("cancelled") from None
+                if budget is not None and (
+                    timed_out_by_budget or budget.deadline_expired()
+                ):
+                    raise CoreBackendError("timeout") from None
+                raise
+        finally:
+            if timer is not None:
+                timer.cancel()
+            if remove_cb is not None:
+                remove_cb()
+            if on_shared_done is not None:
+                shared_task.remove_done_callback(on_shared_done)
+            waiters = self._inflight_probe_waiters.get(shared_task)
+            if waiters is not None:
+                waiters.discard(waiter_token)
+                if not waiters:
+                    self._inflight_probe_waiters.pop(shared_task, None)
+                    if not shared_task.done():
+                        await self._cancel_and_drain_probe(shared_task)
 
     def _effective_cache_ttl(self) -> float:
         if (
@@ -607,11 +888,36 @@ class HttpCoreBackend:
             return self._capability_ttl_seconds
         return min(self._capability_ttl_seconds, self._capability_retry_cooldown_seconds)
 
-    async def _run_probe_once(self) -> CoreMeta:
+    async def _run_probe_once(self, *, generation: int | None = None) -> CoreMeta:
+        if generation is None:
+            self._probe_generation += 1
+            my_gen = self._probe_generation
+        else:
+            my_gen = generation
+        prev_attempt_at = self._last_probe_attempt_at
         now = self._clock()
         self._last_probe_attempt_at = now
         try:
-            meta_resp = await self._client.get("/v1/meta")
+            return await asyncio.wait_for(
+                self._run_probe_once_body(now),
+                timeout=self._timeout_seconds,
+            )
+        except asyncio.CancelledError:
+            if self._probe_generation == my_gen:
+                self._last_probe_attempt_at = prev_attempt_at
+            raise
+        except asyncio.TimeoutError:
+            self._last_probe_failed = True
+            raise CoreBackendError("timeout") from None
+
+    async def _run_probe_once_body(self, now: float) -> CoreMeta:
+        try:
+            meta_resp = await self._client.get(
+                "/v1/meta", timeout=self._timeout_seconds
+            )
+        except httpx.TimeoutException as exc:
+            self._last_probe_failed = True
+            raise CoreBackendError("timeout") from exc
         except httpx.HTTPError as exc:
             self._last_probe_failed = True
             raise CoreBackendError("llm_unavailable") from exc
@@ -632,7 +938,9 @@ class HttpCoreBackend:
         # Primary capability channel: GET /v1/capabilities.
         # GET /v1/meta keeps its published exact-key contract for Web/Windows clients.
         try:
-            caps_resp = await self._client.get("/v1/capabilities")
+            caps_resp = await self._client.get(
+                "/v1/capabilities", timeout=self._timeout_seconds
+            )
         except httpx.HTTPError:
             caps_resp = None
         if caps_resp is not None and caps_resp.status_code == 200:
@@ -658,7 +966,9 @@ class HttpCoreBackend:
         dictionary_revision: str | None = None
         if CAP_DICTIONARY_IDENTITY in caps:
             try:
-                dict_resp = await self._client.get("/v1/dictionary")
+                dict_resp = await self._client.get(
+                    "/v1/dictionary", timeout=self._timeout_seconds
+                )
                 if dict_resp.status_code == 200:
                     dict_body = dict_resp.json()
                     if isinstance(dict_body, Mapping):
@@ -687,7 +997,22 @@ class HttpCoreBackend:
         self._last_probe_failed = False
         return meta
 
-    async def probe_capabilities(self, *, force: bool = False) -> CoreMeta:
+    async def probe_capabilities(
+        self,
+        *,
+        force: bool = False,
+        execution_budget: OperationExecutionBudget | None = None,
+    ) -> CoreMeta:
+        budget = _resolve_execution_budget(execution_budget)
+        if budget is not None:
+            if budget.is_cancelled:
+                raise CoreBackendError("cancelled")
+            if budget.deadline_expired():
+                raise CoreBackendError("timeout")
+            remaining = budget.remaining_seconds()
+            if remaining is not None and remaining <= 0.0:
+                raise CoreBackendError("timeout")
+
         now = self._clock()
         if (
             not force
@@ -699,22 +1024,41 @@ class HttpCoreBackend:
 
         inflight = self._inflight_probe
         if inflight is not None and not inflight.done():
-            return await asyncio.shield(inflight)
+            return await self._await_shared_probe_with_budget(
+                inflight, budget=budget
+            )
 
-        task = asyncio.create_task(self._run_probe_once())
+        self._probe_generation += 1
+        generation = self._probe_generation
+        task = asyncio.create_task(self._run_probe_once(generation=generation))
         self._inflight_probe = task
 
         def _cleanup(done_task: asyncio.Task[CoreMeta]) -> None:
             if self._inflight_probe is done_task:
                 self._inflight_probe = None
+            self._inflight_probe_waiters.pop(done_task, None)
             if not done_task.cancelled():
                 done_task.exception()
 
         task.add_done_callback(_cleanup)
-        return await asyncio.shield(task)
+        return await self._await_shared_probe_with_budget(task, budget=budget)
 
-    async def ensure_capabilities_fresh(self) -> CoreMeta | None:
+    async def ensure_capabilities_fresh(
+        self,
+        *,
+        execution_budget: OperationExecutionBudget | None = None,
+    ) -> CoreMeta | None:
         """Refresh cached metadata/capabilities with cooldown & single-flight dedup."""
+        budget = _resolve_execution_budget(execution_budget)
+        if budget is not None:
+            if budget.is_cancelled:
+                raise CoreBackendError("cancelled")
+            if budget.deadline_expired():
+                raise CoreBackendError("timeout")
+            remaining = budget.remaining_seconds()
+            if remaining is not None and remaining <= 0.0:
+                raise CoreBackendError("timeout")
+
         now = self._clock()
         if self._cached_meta is not None and self._cached_at is not None:
             if (now - self._cached_at) < self._effective_cache_ttl():
@@ -722,8 +1066,12 @@ class HttpCoreBackend:
         inflight = self._inflight_probe
         if inflight is not None and not inflight.done():
             try:
-                return await asyncio.shield(inflight)
-            except CoreBackendError:
+                return await self._await_shared_probe_with_budget(
+                    inflight, budget=budget
+                )
+            except CoreBackendError as exc:
+                if budget is not None and exc.code in {"cancelled", "timeout"}:
+                    raise
                 return self._cached_meta
         if (
             self._last_probe_attempt_at is not None
@@ -732,17 +1080,36 @@ class HttpCoreBackend:
         ):
             return self._cached_meta
         try:
-            return await self.probe_capabilities(force=True)
-        except CoreBackendError:
+            return await self.probe_capabilities(
+                force=True, execution_budget=budget
+            )
+        except CoreBackendError as exc:
+            if budget is not None and exc.code in {"cancelled", "timeout"}:
+                raise
             return self._cached_meta
 
     async def has_capability(self, capability: str) -> bool:
         meta = await self.probe_capabilities()
         return capability in meta.capabilities
 
-    async def lookup_terms(self, query: str) -> list[CoreTermMatch]:
+    async def lookup_terms(
+        self,
+        query: str,
+        *,
+        execution_budget: OperationExecutionBudget | None = None,
+    ) -> list[CoreTermMatch]:
+        budget = _resolve_execution_budget(execution_budget)
         try:
-            resp = await self._client.get("/v1/terms", params={"q": query})
+            resp = await self._run_owned_request_with_budget(
+                lambda req_timeout: self._client.get(
+                    "/v1/terms", params={"q": query}, timeout=req_timeout
+                ),
+                budget=budget,
+            )
+        except LLMTranslationError as exc:
+            raise CoreBackendError(exc.reason) from exc
+        except httpx.TimeoutException as exc:
+            raise CoreBackendError("timeout") from exc
         except httpx.HTTPError as exc:
             raise CoreBackendError("llm_unavailable") from exc
         if resp.status_code != 200:
@@ -762,7 +1129,11 @@ class HttpCoreBackend:
         ]
 
     async def lookup_exact(
-        self, query: str, *, to_chinese: bool = False
+        self,
+        query: str,
+        *,
+        to_chinese: bool = False,
+        execution_budget: OperationExecutionBudget | None = None,
     ) -> str | None:
         if (
             not query
@@ -772,7 +1143,9 @@ class HttpCoreBackend:
         ):
             return None
         try:
-            matches = await self.lookup_terms(query)
+            matches = await self.lookup_terms(
+                query, execution_budget=execution_budget
+            )
         except CoreBackendError as exc:
             if exc.code in {"invalid_request", "input_too_long"}:
                 return None
@@ -784,8 +1157,12 @@ class HttpCoreBackend:
                     return official
         return None
 
-    async def llm_available(self) -> bool:
-        meta = await self.probe_capabilities()
+    async def llm_available(
+        self,
+        *,
+        execution_budget: OperationExecutionBudget | None = None,
+    ) -> bool:
+        meta = await self.probe_capabilities(execution_budget=execution_budget)
         return meta.llm_configured
 
     async def _translate_single_text(
@@ -797,7 +1174,19 @@ class HttpCoreBackend:
         context: TranslationContext | None = None,
         allow_dictionary_fallback: bool = False,
         before_llm_call=None,
+        execution_budget: OperationExecutionBudget | None = None,
     ) -> TranslationOutcome:
+        budget = _resolve_execution_budget(execution_budget)
+        try:
+            _check_budget_before_call(budget, consume_slot=True)
+        except LLMTranslationError as exc:
+            return TranslationOutcome(
+                kind=KIND_ERROR,
+                text=TRANSLATION_UNAVAILABLE_NOTICE,
+                to_chinese=bool(to_chinese),
+                error_code=exc.reason,
+            )
+
         if before_llm_call is not None:
             result = before_llm_call()
             if asyncio.iscoroutine(result):
@@ -814,7 +1203,20 @@ class HttpCoreBackend:
             body["dictionary_fallback"] = True
 
         try:
-            resp = await self._client.post("/v1/translations", json=body)
+            with _budget_call_attempt(budget):
+                resp = await self._run_owned_request_with_budget(
+                    lambda req_timeout: self._client.post(
+                        "/v1/translations", json=body, timeout=req_timeout
+                    ),
+                    budget=budget,
+                )
+        except LLMTranslationError as exc:
+            return TranslationOutcome(
+                kind=KIND_ERROR,
+                text=TRANSLATION_UNAVAILABLE_NOTICE,
+                to_chinese=bool(to_chinese),
+                error_code=exc.reason,
+            )
         except httpx.TimeoutException:
             return TranslationOutcome(
                 kind=KIND_ERROR,
@@ -881,9 +1283,9 @@ class HttpCoreBackend:
         before_llm_call=None,
         execution_budget: OperationExecutionBudget | None = None,
     ) -> TranslationOutcome:
-        del execution_budget
+        budget = _resolve_execution_budget(execution_budget)
         try:
-            meta = await self.probe_capabilities()
+            meta = await self.probe_capabilities(execution_budget=budget)
         except CoreBackendError as exc:
             return TranslationOutcome(
                 kind=KIND_ERROR,
@@ -899,6 +1301,7 @@ class HttpCoreBackend:
                 context=context,
                 allow_dictionary_fallback=allow_dictionary_fallback,
                 before_llm_call=before_llm_call,
+                execution_budget=budget,
             )
         segments = segment_text(text, limit=SEGMENT_LIMIT)
         pieces: list[str] = []
@@ -921,6 +1324,7 @@ class HttpCoreBackend:
                 context=seg_ctx,
                 allow_dictionary_fallback=allow_dictionary_fallback,
                 before_llm_call=before_llm_call,
+                execution_budget=budget,
             )
             if outcome.failed:
                 return outcome
@@ -961,10 +1365,17 @@ class HttpCoreBackend:
         safely to plain text via ``POST /v1/translations`` and reports
         ``markup_used=False``.
         """
-        meta = await self.probe_capabilities()
+        budget = _resolve_execution_budget(execution_budget)
+        try:
+            meta = await self.probe_capabilities(execution_budget=budget)
+        except CoreBackendError as exc:
+            raise LLMTranslationError(
+                TRANSLATION_UNAVAILABLE_NOTICE, reason=exc.code
+            ) from exc
         normalized_html = normalize_telegram_html(html_text)
         if CAP_PROTECTED_TRANSLATION in meta.capabilities:
             protected = protect_telegram_html(normalized_html)
+            _check_budget_before_call(budget, consume_slot=True)
             if before_llm_call is not None:
                 result = before_llm_call()
                 if asyncio.iscoroutine(result):
@@ -985,7 +1396,13 @@ class HttpCoreBackend:
                 if serialized is not None:
                     body["context"] = serialized
             try:
-                resp = await self._client.post("/v1/translations", json=body)
+                with _budget_call_attempt(budget):
+                    resp = await self._run_owned_request_with_budget(
+                        lambda req_timeout: self._client.post(
+                            "/v1/translations", json=body, timeout=req_timeout
+                        ),
+                        budget=budget,
+                    )
             except httpx.TimeoutException as exc:
                 raise LLMTranslationError(
                     TRANSLATION_UNAVAILABLE_NOTICE, reason="timeout"
@@ -1037,7 +1454,7 @@ class HttpCoreBackend:
             to_chinese=to_chinese,
             context=context,
             before_llm_call=before_llm_call,
-            execution_budget=execution_budget,
+            execution_budget=budget,
         )
         if outcome.failed:
             raise LLMTranslationError(
@@ -1161,8 +1578,19 @@ class HttpCoreBackend:
         context_before: tuple[str, str] | None,
         execution_budget: OperationExecutionBudget | None = None,
     ) -> Mapping[str, Any]:
-        del execution_budget
-        meta = await self.ensure_capabilities_fresh()
+        budget = _resolve_execution_budget(execution_budget)
+        try:
+            _check_budget_before_call(budget, consume_slot=True)
+        except LLMTranslationError as exc:
+            raise ReviewBackendError(
+                _review_code_for_budget_reason(exc.reason)
+            ) from exc
+        try:
+            meta = await self.ensure_capabilities_fresh(execution_budget=budget)
+        except CoreBackendError as exc:
+            raise ReviewBackendError(
+                _review_code_for_budget_reason(exc.code)
+            ) from exc
         if (
             meta is None
             or self._last_probe_failed
@@ -1186,7 +1614,21 @@ class HttpCoreBackend:
                 }
             }
         try:
-            resp = await self._client.post("/v1/semantic-reviews", json=payload)
+            with _budget_call_attempt(budget):
+                resp = await self._run_owned_request_with_budget(
+                    lambda req_timeout: self._client.post(
+                        "/v1/semantic-reviews",
+                        json=payload,
+                        timeout=req_timeout,
+                    ),
+                    budget=budget,
+                )
+        except LLMTranslationError as exc:
+            raise ReviewBackendError(
+                _review_code_for_budget_reason(exc.reason)
+            ) from exc
+        except httpx.TimeoutException as exc:
+            raise ReviewBackendError("timeout") from exc
         except httpx.HTTPError as exc:
             raise ReviewBackendError(CODE_UNAVAILABLE) from exc
         if resp.status_code != 200:
@@ -1197,14 +1639,16 @@ class HttpCoreBackend:
         return data
 
     async def aclose(self) -> None:
-        inflight = self._inflight_probe
+        probes: list[asyncio.Task[CoreMeta]] = []
+        if self._inflight_probe is not None:
+            probes.append(self._inflight_probe)
+        for task in list(self._inflight_probe_waiters):
+            if task not in probes:
+                probes.append(task)
         self._inflight_probe = None
-        if inflight is not None and not inflight.done():
-            inflight.cancel()
-            try:
-                await inflight
-            except BaseException:
-                pass
+        self._inflight_probe_waiters.clear()
+        for task in probes:
+            await self._cancel_and_drain_probe(task)
         await self._client.aclose()
 
 
