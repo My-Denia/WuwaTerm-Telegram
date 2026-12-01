@@ -5007,7 +5007,8 @@ def test_t2_status_unknown_admin_controls_and_permission_gates(
     asyncio.run(status_command(upd_unauth, ctx_unauth))
     assert msg_unauth.replies == []
 
-    # 5. Authorized group admin sees ONLY current group (-2001) and cannot discard -2002.
+    # 5. Authorized group admin sees ONLY current group (-2001), NEVER global totals,
+    # and cannot discard -2002.
     upd_adm, msg_adm = fake_update(chat_id=-2001, chat_type="supergroup", user_id=66)
     ctx_adm = fake_context(
         sample_db, ["unknown", "list"], member_status="administrator"
@@ -5015,9 +5016,25 @@ def test_t2_status_unknown_admin_controls_and_permission_gates(
     ctx_adm.application.bot_data[CHANNEL_QUEUE_KEY] = queue
     asyncio.run(status_command(upd_adm, ctx_adm))
     assert len(msg_adm.replies) == 1
+    assert "本群未知投递记录 · 1" in msg_adm.replies[0][0]
     assert "8001" in msg_adm.replies[0][0]
     assert "8002" not in msg_adm.replies[0][0]
     assert "-2002" not in msg_adm.replies[0][0]
+    assert "总计" not in msg_adm.replies[0][0]
+    assert "2/2" not in msg_adm.replies[0][0]
+
+    # Empty chat view for a group admin (while other chats still have unknown records)
+    # must not reveal the global unknown count either.
+    upd_empty, msg_empty = fake_update(chat_id=-2003, chat_type="supergroup", user_id=66)
+    ctx_empty = fake_context(
+        sample_db, ["unknown", "list"], member_status="administrator"
+    )
+    ctx_empty.application.bot_data[CHAT_SETTINGS_KEY].allow(-2003)
+    ctx_empty.application.bot_data[CHANNEL_QUEUE_KEY] = queue
+    asyncio.run(status_command(upd_empty, ctx_empty))
+    assert "本群没有未知投递记录" in msg_empty.replies[0][0]
+    assert "2/2" not in msg_empty.replies[0][0]
+    assert "总计" not in msg_empty.replies[0][0]
 
     upd_cross, msg_cross = fake_update(
         chat_id=-2001, chat_type="supergroup", user_id=66
@@ -5151,3 +5168,41 @@ def test_t2_post_stop_cancels_direct_translating_and_marks_hung_direct_deliverin
     rec = queue.get_delivery_unknown(-2001, 8102)
     assert rec is not None
     assert rec.reason == "shutdown_timeout"
+
+
+def test_t2_status_unknown_reset_corrupt_owner_only(sample_db, tmp_path):
+    from wuwaterm_telegram.channel_queue import ChannelTaskQueue
+    from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
+
+    corrupt_path = tmp_path / "corrupt_queue.json"
+    corrupt_path.write_text("{broken", encoding="utf-8")
+    queue = ChannelTaskQueue(post_max_age_seconds=86400.0, storage_path=corrupt_path)
+    assert queue.is_persistence_corrupt() is True
+
+    # Group admin cannot run reset-corrupt (silent rejection).
+    upd_adm, msg_adm = fake_update(chat_id=-2001, chat_type="supergroup", user_id=66)
+    ctx_adm = fake_context(
+        sample_db, ["unknown", "reset-corrupt"], member_status="administrator"
+    )
+    ctx_adm.application.bot_data[CHANNEL_QUEUE_KEY] = queue
+    asyncio.run(status_command(upd_adm, ctx_adm))
+    assert msg_adm.replies == []
+    assert queue.is_persistence_corrupt() is True
+
+    # Group admin calling `/status unknown list` gets locked notice without paths.
+    upd_list, msg_list = fake_update(chat_id=-2001, chat_type="supergroup", user_id=66)
+    ctx_list = fake_context(
+        sample_db, ["unknown", "list"], member_status="administrator"
+    )
+    ctx_list.application.bot_data[CHANNEL_QUEUE_KEY] = queue
+    asyncio.run(status_command(upd_list, ctx_list))
+    assert "持久化状态异常" in msg_list.replies[0][0]
+    assert str(tmp_path) not in msg_list.replies[0][0]
+
+    # Owner calling `/status unknown reset-corrupt` backs up and clears lock.
+    upd_own, msg_own = fake_update(chat_id=1, chat_type="private", user_id=11)
+    ctx_own = fake_context(sample_db, ["unknown", "reset-corrupt"])
+    ctx_own.application.bot_data[CHANNEL_QUEUE_KEY] = queue
+    asyncio.run(status_command(upd_own, ctx_own))
+    assert queue.is_persistence_corrupt() is False
+    assert "已备份原损坏队列文件并重置队列" in msg_own.replies[0][0]

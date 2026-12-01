@@ -156,6 +156,9 @@ class ChannelQueueStats:
     dropped_unknown_cap: int = 0
     persist_failures: int = 0
     last_persist_ok: bool | None = None
+    persistence_corrupt: bool = False
+    persistence_error: str = ""
+    dropped_persistence_locked: int = 0
 
 
 @dataclass(frozen=True)
@@ -242,6 +245,7 @@ class ChannelTaskQueue:
         self._counts: Counter[str] = Counter()
         self._persist_failures = 0
         self._last_persist_ok: bool | None = None
+        self._load_error: str | None = None
         self._next_lease_id = 0
         self._wakeup = asyncio.Event()
         self._expiry_wakeup = asyncio.Event()
@@ -258,6 +262,57 @@ class ChannelTaskQueue:
 
     def persistence_enabled(self) -> bool:
         return self.storage_path is not None
+
+    def is_persistence_corrupt(self) -> bool:
+        """True when an existing queue file failed to load and delivery is fail-closed."""
+        return self._load_error is not None
+
+    def persistence_error(self) -> str | None:
+        return self._load_error
+
+    def reset_corrupt_persistence(self, *, backup: bool = True) -> tuple[bool, str]:
+        """Owner-explicit recovery from corrupt persistence: preserve backup, then reset."""
+        if self._load_error is None:
+            return False, "not_corrupt"
+        if self.storage_path is None:
+            self._load_error = None
+            return True, "reset"
+        prev_error = self._load_error
+        backup_path: Path | None = None
+        try:
+            if backup and self.storage_path.exists():
+                stamp = int(self._clock())
+                backup_path = self.storage_path.with_name(
+                    f"{self.storage_path.name}.corrupt.{stamp}.bak"
+                )
+                suffix = 1
+                while backup_path.exists():
+                    backup_path = self.storage_path.with_name(
+                        f"{self.storage_path.name}.corrupt.{stamp}.{suffix}.bak"
+                    )
+                    suffix += 1
+                os.replace(self.storage_path, backup_path)
+            elif self.storage_path.exists():
+                self.storage_path.unlink()
+        except OSError as exc:
+            LOGGER.error(
+                "channel_queue failed to archive corrupt persistence file error_type=%s",
+                safe_error_type(exc),
+            )
+            return False, "backup_failed"
+
+        self._load_error = None
+        if not self._persist():
+            # Restore original corrupt file if clean write fails so evidence is kept.
+            if backup_path is not None and backup_path.exists():
+                try:
+                    os.replace(backup_path, self.storage_path)
+                except OSError:
+                    pass
+            self._load_error = prev_error
+            return False, "persist_failed"
+        LOGGER.warning("channel_queue corrupt persistence archived and reset by owner")
+        return True, "reset"
 
     def backoff_delay(self, attempts: int) -> float:
         exponent = max(0, attempts - 1)
@@ -383,11 +438,11 @@ class ChannelTaskQueue:
         rec = self._deliveries.get(key)
         if rec is None:
             return None
+        if rec.state != ChannelTaskState.DELIVERY_UNKNOWN:
+            return None
         if rec.expires_at <= now:
             self._deliveries.pop(key, None)
             self._persist(now=now)
-            return None
-        if rec.state != ChannelTaskState.DELIVERY_UNKNOWN:
             return None
         return rec
 
@@ -399,7 +454,7 @@ class ChannelTaskQueue:
         rec = self._deliveries.get(key)
         if rec is None:
             return None
-        if rec.expires_at <= now:
+        if rec.state != ChannelTaskState.DELIVERING and rec.expires_at <= now:
             self._deliveries.pop(key, None)
             self._persist(now=now)
             return None
@@ -424,6 +479,8 @@ class ChannelTaskQueue:
         self, chat_id: int, message_id: int, *, now: float | None = None
     ) -> tuple[bool, str]:
         """Admin-explicit discard of one DELIVERY_UNKNOWN record (fail-closed)."""
+        if self._load_error is not None:
+            return False, "persistence_corrupt"
         now = self._clock() if now is None else now
         self.prune_expired(now=now)
         key = (chat_id, message_id)
@@ -486,6 +543,17 @@ class ChannelTaskQueue:
         If persistence fails, rolls back in-memory state and refuses sending.
         """
         now = self._clock() if now is None else now
+        if self._load_error is not None:
+            self._counts["dropped_persistence_locked"] += 1
+            LOGGER.error(
+                "channel_queue action=rejected_persistence_corrupt chat=%s message=%s "
+                "source=%s error=%s",
+                redact_id(chat_id),
+                redact_id(message_id),
+                source,
+                self._load_error,
+            )
+            return DeliveryStartResult(False, "persistence_corrupt")
         self.prune_expired(now=now)
         key = (chat_id, message_id)
 
@@ -756,6 +824,15 @@ class ChannelTaskQueue:
     ) -> ChannelTask | None:
         """Enqueue a channel post or merge a newer version for the same post."""
         now = self._clock()
+        if self._load_error is not None:
+            self._counts["dropped_persistence_locked"] += 1
+            LOGGER.error(
+                "channel_queue action=rejected_enqueue_persistence_corrupt chat=%s message=%s error=%s",
+                redact_id(chat_id),
+                redact_id(message_id),
+                self._load_error,
+            )
+            return None
         self.prune_expired(now=now)
         key = (chat_id, message_id)
         if self.has_delivery_unknown(chat_id, message_id, now=now):
@@ -953,13 +1030,18 @@ class ChannelTaskQueue:
         return self._pending_supersede.get((chat_id, message_id))
 
     def prune_expired(self, *, now: float | None = None) -> int:
-        """Expire PENDING/TRANSLATING tasks, buffered supersedes, and expired deliveries."""
+        """Expire PENDING/TRANSLATING tasks, buffered supersedes, and expired unknown records.
+
+        Never drops an active ``DELIVERING`` record or promotes a ``supersede``
+        while ``DELIVERING`` or non-expired ``DELIVERY_UNKNOWN`` exists for the
+        same post key.
+        """
         now = self._clock() if now is None else now
         expired_count = 0
         expired_deliveries = [
             key
             for key, rec in self._deliveries.items()
-            if rec.expires_at <= now
+            if rec.state != ChannelTaskState.DELIVERING and rec.expires_at <= now
         ]
         for key in expired_deliveries:
             self._deliveries.pop(key, None)
@@ -971,8 +1053,19 @@ class ChannelTaskQueue:
             if task.expires_at <= now
         ]
         for key in expired_keys:
-            # Wipe body immediately for privacy; any body-free delivery record
-            # in self._deliveries stays retained until post horizon if valid.
+            task = self._tasks[key]
+            active_rec = self._deliveries.get(key)
+            if task.state == ChannelTaskState.DELIVERING or (
+                active_rec is not None
+                and active_rec.state == ChannelTaskState.DELIVERING
+            ):
+                # Never evict an active DELIVERING task before its Bot API call
+                # settles; wipe its in-memory body for privacy while keeping the
+                # slot and DELIVERING record intact.
+                if task.plain or task.html is not None:
+                    task.plain = ""
+                    task.html = None
+                continue
             self._wipe_and_remove(key, ChannelTaskState.EXPIRED, count_key="expired")
             expired_count += 1
 
@@ -987,8 +1080,8 @@ class ChannelTaskQueue:
             self._counts["expired"] += 1
             expired_count += 1
 
-        # If an active task expired while a non-expired newer supersede exists,
-        # promote that newer version right away unless blocked by DELIVERY_UNKNOWN.
+        # Promote buffered supersedes only when no active task AND no active
+        # DELIVERING / valid DELIVERY_UNKNOWN record exists for the same key.
         for key in list(self._pending_supersede):
             if key not in self._tasks:
                 self._promote_supersede(key, now=now)
@@ -999,21 +1092,35 @@ class ChannelTaskQueue:
         return expired_count
 
     def _promote_supersede(self, key: tuple[int, int], *, now: float) -> bool:
+        existing_rec = self._deliveries.get(key)
+        if existing_rec is not None:
+            if existing_rec.state == ChannelTaskState.DELIVERING:
+                LOGGER.info(
+                    "channel_queue action=supersede_deferred_while_delivering "
+                    "chat=%s message=%s",
+                    redact_id(key[0]),
+                    redact_id(key[1]),
+                )
+                return False
+            if existing_rec.state == ChannelTaskState.DELIVERY_UNKNOWN:
+                if existing_rec.expires_at > now:
+                    buffered = self._pending_supersede.pop(key, None)
+                    if buffered is not None:
+                        _wipe_task(buffered, ChannelTaskState.DELIVERY_UNKNOWN)
+                        LOGGER.warning(
+                            "channel_queue action=supersede_blocked_by_unknown "
+                            "chat=%s message=%s",
+                            redact_id(key[0]),
+                            redact_id(key[1]),
+                        )
+                    return False
+                self._deliveries.pop(key, None)
         buffered = self._pending_supersede.pop(key, None)
         if buffered is None:
             return False
         if buffered.expires_at <= now:
             _wipe_task(buffered, ChannelTaskState.EXPIRED)
             self._counts["expired"] += 1
-            return False
-        existing_rec = self._deliveries.get(key)
-        if existing_rec is not None and existing_rec.state == ChannelTaskState.DELIVERY_UNKNOWN:
-            _wipe_task(buffered, ChannelTaskState.DELIVERY_UNKNOWN)
-            LOGGER.warning(
-                "channel_queue action=supersede_blocked_by_unknown chat=%s message=%s",
-                redact_id(key[0]),
-                redact_id(key[1]),
-            )
             return False
         buffered.state = ChannelTaskState.PENDING
         buffered.updated_at = now
@@ -1039,7 +1146,7 @@ class ChannelTaskQueue:
 
     def lease_due(self, *, now: float | None = None) -> ChannelTask | None:
         """Transition the earliest due pending task to TRANSLATING with a unique lease_id."""
-        if self._stop_requested:
+        if self._stop_requested or self._load_error is not None:
             return None
         now = self._clock() if now is None else now
         self.prune_expired(now=now)
@@ -1048,7 +1155,7 @@ class ChannelTaskQueue:
             for task in self._tasks.values()
             if task.state == ChannelTaskState.PENDING
             and task.next_attempt_at <= now
-            and not self.has_delivery_unknown(task.chat_id, task.message_id, now=now)
+            and task.post_key not in self._deliveries
         ]
         if not due:
             return None
@@ -1501,8 +1608,9 @@ class ChannelTaskQueue:
                     except asyncio.CancelledError:
                         pass
 
-            self.prune_expired()
-            self._persist()
+            if self._load_error is None:
+                self.prune_expired()
+                self._persist()
             self._stopped = True
 
     async def _run_expiry_sweeper(self, *, poll_interval_seconds: float) -> None:
@@ -1648,6 +1756,9 @@ class ChannelTaskQueue:
             dropped_unknown_cap=self._counts["dropped_unknown_cap"],
             persist_failures=self._persist_failures,
             last_persist_ok=self._last_persist_ok,
+            persistence_corrupt=self._load_error is not None,
+            persistence_error=self._load_error or "",
+            dropped_persistence_locked=self._counts["dropped_persistence_locked"],
         )
 
     def _wipe_and_remove(
@@ -1880,43 +1991,98 @@ class ChannelTaskQueue:
             self._counts["delivery_unknown_recorded"] += 1
         return True
 
+    def _lock_corrupt_persistence(self, error_code: str, message: str) -> None:
+        self._tasks.clear()
+        self._pending_supersede.clear()
+        self._deliveries.clear()
+        self._load_error = error_code
+        LOGGER.error(
+            "channel_queue persistence fail-closed lock error=%s detail=%s",
+            error_code,
+            message,
+        )
+
     def _load(self) -> None:
-        if self.storage_path is None or not self.storage_path.exists():
+        if self.storage_path is None:
+            return
+        try:
+            exists = self.storage_path.exists()
+        except OSError as exc:
+            self._lock_corrupt_persistence(
+                "persistence_unreadable", safe_error_type(exc)
+            )
+            return
+        if not exists:
             return
         try:
             raw = json.loads(self.storage_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            LOGGER.warning("channel_queue persistence file unreadable, starting empty")
+        except OSError as exc:
+            self._lock_corrupt_persistence(
+                "persistence_unreadable", safe_error_type(exc)
+            )
+            return
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            self._lock_corrupt_persistence(
+                "persistence_corrupt_json", safe_error_type(exc)
+            )
             return
         if not isinstance(raw, dict) or raw.get("version") != QUEUE_SCHEMA_VERSION:
-            LOGGER.warning("channel_queue persistence schema invalid, starting empty")
+            self._lock_corrupt_persistence(
+                "persistence_invalid_schema", "unsupported_or_invalid_version"
+            )
             return
         entries = raw.get("tasks")
         if not isinstance(entries, list):
+            self._lock_corrupt_persistence(
+                "persistence_invalid_tasks", "tasks_not_a_list"
+            )
             return
+        delivery_entries = raw.get("deliveries")
+        if delivery_entries is not None and not isinstance(delivery_entries, list):
+            self._lock_corrupt_persistence(
+                "persistence_invalid_deliveries", "deliveries_not_a_list"
+            )
+            return
+        supersede_entries = raw.get("supersede")
+        if supersede_entries is not None and not isinstance(supersede_entries, list):
+            self._lock_corrupt_persistence(
+                "persistence_invalid_schema", "supersede_not_a_list"
+            )
+            return
+        delivery_supersede_entries = raw.get("delivery_supersede")
+        if delivery_supersede_entries is not None and not isinstance(
+            delivery_supersede_entries, list
+        ):
+            self._lock_corrupt_persistence(
+                "persistence_invalid_schema", "delivery_supersede_not_a_list"
+            )
+            return
+
         now = self._clock()
         changed = False
 
         # 1. Load & reconcile body-free delivery / unknown records first.
-        delivery_entries = raw.get("deliveries")
+        # Corrupt delivery rows fail closed because they could hide DELIVERY_UNKNOWN.
         if isinstance(delivery_entries, list):
             for item in delivery_entries:
                 if not isinstance(item, dict):
-                    changed = True
-                    continue
+                    self._lock_corrupt_persistence(
+                        "persistence_invalid_deliveries", "delivery_entry_not_dict"
+                    )
+                    return
                 try:
                     rec, mutated = self._deserialize_delivery(item, now=now)
-                except (KeyError, TypeError, ValueError):
-                    changed = True
-                    continue
+                except (KeyError, TypeError, ValueError) as exc:
+                    self._lock_corrupt_persistence(
+                        "persistence_invalid_deliveries", safe_error_type(exc)
+                    )
+                    return
                 if mutated:
                     changed = True
                 if rec is None:
                     continue
                 # Never evict valid unknown records on load.
                 self._deliveries[rec.post_key] = rec
-        elif delivery_entries is not None:
-            changed = True
 
         # 2. Load tasks: convert legacy in_flight without complete reply to DELIVERY_UNKNOWN.
         for item in entries:
@@ -1962,47 +2128,51 @@ class ChannelTaskQueue:
                 continue
             self._tasks[key] = task
 
-        # 3. Load buffered supersede edits: check unknown records before promoting.
-        supersede_entries = raw.get("supersede")
+        # 3. Load buffered supersede edits (both regular `supersede` and
+        # delivery-isolated `delivery_supersede`): check unknown records first.
+        combined_supersedes: list[object] = []
         if isinstance(supersede_entries, list):
-            for item in supersede_entries:
-                if not isinstance(item, dict):
-                    changed = True
-                    continue
-                try:
-                    task = self._deserialize_task(item, now=now)
-                except (KeyError, TypeError, ValueError):
-                    changed = True
-                    continue
-                if task is None:
-                    self._counts["expired"] += 1
-                    changed = True
-                    continue
-                key = task.post_key
-                if key in self._deliveries:
-                    # Unknown record exists: never auto-send buffered edit on recovery.
-                    _wipe_task(task, ChannelTaskState.DELIVERY_UNKNOWN)
-                    LOGGER.warning(
-                        "channel_queue action=recovery_supersede_blocked_by_unknown "
-                        "chat=%s message=%s",
-                        redact_id(task.chat_id),
-                        redact_id(task.message_id),
-                    )
-                    changed = True
-                    continue
-                existing = self._tasks.get(key)
-                if existing is not None:
-                    if not _is_older_or_same_version(task.update_id, existing.update_id):
-                        _wipe_task(existing, ChannelTaskState.COMPLETED)
-                        self._tasks[key] = task
-                    changed = True
-                    continue
-                if len(self._tasks) >= self.max_size:
-                    self._counts["dropped_overflow"] += 1
-                    changed = True
-                    continue
-                self._tasks[key] = task
+            combined_supersedes.extend(supersede_entries)
+        if isinstance(delivery_supersede_entries, list):
+            combined_supersedes.extend(delivery_supersede_entries)
+        for item in combined_supersedes:
+            if not isinstance(item, dict):
                 changed = True
+                continue
+            try:
+                task = self._deserialize_task(item, now=now)
+            except (KeyError, TypeError, ValueError):
+                changed = True
+                continue
+            if task is None:
+                self._counts["expired"] += 1
+                changed = True
+                continue
+            key = task.post_key
+            if key in self._deliveries:
+                # Unknown record exists: never auto-send buffered edit on recovery.
+                _wipe_task(task, ChannelTaskState.DELIVERY_UNKNOWN)
+                LOGGER.warning(
+                    "channel_queue action=recovery_supersede_blocked_by_unknown "
+                    "chat=%s message=%s",
+                    redact_id(task.chat_id),
+                    redact_id(task.message_id),
+                )
+                changed = True
+                continue
+            existing = self._tasks.get(key)
+            if existing is not None:
+                if not _is_older_or_same_version(task.update_id, existing.update_id):
+                    _wipe_task(existing, ChannelTaskState.COMPLETED)
+                    self._tasks[key] = task
+                changed = True
+                continue
+            if len(self._tasks) >= self.max_size:
+                self._counts["dropped_overflow"] += 1
+                changed = True
+                continue
+            self._tasks[key] = task
+            changed = True
 
         if changed:
             self._persist(now=now)
@@ -2010,28 +2180,52 @@ class ChannelTaskQueue:
     def _persist(self, *, now: float | None = None) -> bool:
         if self.storage_path is None:
             return True
+        if self._load_error is not None:
+            # Fail-closed: preserve corrupt file intact instead of overwriting it.
+            self._persist_failures += 1
+            self._last_persist_ok = False
+            return False
         now = self._clock() if now is None else now
-        payload = {
+        persisted_deliveries = [
+            rec
+            for rec in self._deliveries.values()
+            if (
+                rec.state == ChannelTaskState.DELIVERING
+                or (
+                    rec.state == ChannelTaskState.DELIVERY_UNKNOWN
+                    and rec.expires_at > now
+                )
+            )
+        ]
+        active_delivery_keys = {rec.post_key for rec in persisted_deliveries}
+        # Keys present in `deliveries` MUST NEVER appear in top-level `supersede`
+        # because v0.7.0 ignores `deliveries` and replays top-level `supersede`.
+        regular_supersede = [
+            self._serialize_task(task)
+            for task in self._pending_supersede.values()
+            if task.expires_at > now and task.post_key not in active_delivery_keys
+        ]
+        delivery_supersede = [
+            self._serialize_task(task)
+            for task in self._pending_supersede.values()
+            if task.expires_at > now and task.post_key in active_delivery_keys
+        ]
+        payload: dict[str, object] = {
             "version": QUEUE_SCHEMA_VERSION,
             "tasks": [
                 self._serialize_task(task)
                 for task in self._tasks.values()
                 if task.state in {ChannelTaskState.PENDING, ChannelTaskState.TRANSLATING}
                 and task.expires_at > now
+                and task.post_key not in active_delivery_keys
             ],
-            "supersede": [
-                self._serialize_task(task)
-                for task in self._pending_supersede.values()
-                if task.expires_at > now
-            ],
+            "supersede": regular_supersede,
             "deliveries": [
-                self._serialize_delivery(rec)
-                for rec in self._deliveries.values()
-                if rec.state
-                in {ChannelTaskState.DELIVERING, ChannelTaskState.DELIVERY_UNKNOWN}
-                and rec.expires_at > now
+                self._serialize_delivery(rec) for rec in persisted_deliveries
             ],
         }
+        if delivery_supersede:
+            payload["delivery_supersede"] = delivery_supersede
         try:
             self.storage_path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(

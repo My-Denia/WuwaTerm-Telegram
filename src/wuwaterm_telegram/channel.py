@@ -107,7 +107,11 @@ FLOOD_RETRY_MAX_SLEEP_SECONDS = 60.0
 # not degradation.
 CAPACITY_SKIP_REASONS = frozenset({"queue_full", "llm_budget"})
 MANUAL_INTERVENTION_REASONS = frozenset(
-    {"delivery_unknown_blocked", "delivery_unknown_cap"}
+    {
+        "delivery_unknown_blocked",
+        "delivery_unknown_cap",
+        "queue_persistence_corrupt",
+    }
 )
 CHANNEL_MANUAL_NOTIFIER_KEY = "wuwaterm_channel_manual_notifier"
 # Transient failure reasons eligible for bounded background queue recovery,
@@ -306,9 +310,9 @@ async def _notify_owner_manual_intervention(
     total = sum(counts.values())
     breakdown = "、".join(f"{name} ×{n}" for name, n in sorted(counts.items()))
     text = (
-        f"频道自动翻译有 {total} 次投递因存在未知投递记录或未知上限已满被暂停"
+        f"频道自动翻译有 {total} 次投递因存在未知投递记录、未知上限已满或持久化文件损坏被暂停"
         f"（{breakdown}），系统不会自动重发。"
-        "请用 /status 查看统计，或用 /status unknown 查看并显式重发/丢弃。"
+        "请用 /status 查看统计，或用 /status unknown 查看并显式处置。"
     )
     try:
         await context.bot.send_message(chat_id=owner_user_id, text=text)
@@ -1192,6 +1196,27 @@ async def _handle_channel_post(
         CHANNEL_REPLY_INDEX_KEY
     ]
     queue = _channel_queue(context, config)
+    if queue.is_persistence_corrupt():
+        LOGGER.error(
+            "channel autotranslate blocked: queue persistence corrupt error=%s "
+            "chat=%s incoming_message=%s",
+            queue.persistence_error(),
+            redact_id(chat_id),
+            redact_id(message.message_id),
+        )
+        _channel_event(
+            runtime,
+            stage="delivery",
+            reason="queue_persistence_corrupt",
+            message=message,
+            chat_id=chat_id,
+            is_edit=is_edit,
+            text_len=safe_text_len(initial_text),
+        )
+        await _notify_owner_manual_intervention(
+            context, config, "queue_persistence_corrupt"
+        )
+        return ChannelPostOutcome("permanent_skip", "queue_persistence_corrupt")
     op_registry = _channel_operations(context)
     raw_update_id = getattr(update, "update_id", None)
     incoming_update_id = raw_update_id if isinstance(raw_update_id, int) else None
@@ -1800,9 +1825,9 @@ async def _handle_channel_post(
                 else:
                     session.finish_clean()
 
-            if outcome.reason == "delivery_unknown_cap":
+            if outcome.reason in {"delivery_unknown_cap", "queue_persistence_corrupt"}:
                 await _notify_owner_manual_intervention(
-                    context, config, "delivery_unknown_cap"
+                    context, config, outcome.reason
                 )
 
             if chat_id is None or from_queue:
@@ -2829,6 +2854,18 @@ def _outcome_for_pre_send_reject(
             mode=mode,
         )
         return ChannelPostOutcome("retryable_failure", "delivery_persist_failed")
+    if reject_reason == "persistence_corrupt":
+        _channel_event(
+            runtime,
+            stage="delivery",
+            reason="queue_persistence_corrupt",
+            message=message,
+            chat_id=chat_id,
+            is_edit=is_edit,
+            text_len=safe_text_len(text),
+            mode=mode,
+        )
+        return ChannelPostOutcome("permanent_skip", "queue_persistence_corrupt")
     if reject_reason == "unknown_cap_reached":
         _channel_event(
             runtime,
@@ -3011,6 +3048,7 @@ async def _emit(
             "aborted",
             "lease_invalid",
             "persist_failed",
+            "persistence_corrupt",
             "unknown_cap_reached",
             "delivery_unknown_blocked",
             "uncertain_delivery",
@@ -3036,6 +3074,8 @@ async def _emit(
             text_len=safe_text_len(text),
             mode=mode,
         )
+        if delivery_session.any_chunk_uncertain:
+            return ChannelPostOutcome("uncertain_delivery", outcome)
         if outcome == "edit_target_unavailable":
             return ChannelPostOutcome("permanent_skip", outcome)
         return ChannelPostOutcome("delivered", outcome)
@@ -3455,13 +3495,26 @@ async def _delete_reply_chunks(
                     redact_id(message.message_id),
                     redact_id(reply_message_id),
                 )
-            except TelegramError:
+            except RetryAfter:
                 failed_reply_message_ids.append(reply_message_id)
                 LOGGER.info(
-                    "channel edit extra chunk delete skipped "
+                    "channel edit extra chunk delete rate-limited "
                     "incoming_message=%s reply_message=%s",
                     redact_id(message.message_id),
                     redact_id(reply_message_id),
+                )
+            except (TimedOut, TelegramError) as exc:
+                failed_reply_message_ids.append(reply_message_id)
+                # Timeout / network / unknown TelegramError means the delete
+                # outcome is unknown; record DELIVERY_UNKNOWN instead of
+                # clearing DELIVERING as delivered.
+                delivery_session.mark_uncertain(safe_error_type(exc))
+                LOGGER.warning(
+                    "channel edit extra chunk delete uncertain "
+                    "incoming_message=%s reply_message=%s error_type=%s",
+                    redact_id(message.message_id),
+                    redact_id(reply_message_id),
+                    safe_error_type(exc),
                 )
     finally:
         if owned_session:

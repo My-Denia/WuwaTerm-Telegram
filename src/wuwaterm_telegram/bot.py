@@ -2060,6 +2060,49 @@ async def _unknown_deliveries_command(
     action = sub_args[0].lower() if sub_args else "list"
     rest = sub_args[1:] if sub_args else []
 
+    if action == "reset-corrupt":
+        if not is_owner:
+            return
+        ok, status = queue.reset_corrupt_persistence(backup=True)
+        if not ok:
+            if status == "not_corrupt":
+                await reply_to_user(
+                    update,
+                    "队列持久化文件当前正常，无需重置。\n"
+                    "Queue persistence is healthy; no reset needed.",
+                )
+            else:
+                await reply_to_user(
+                    update,
+                    f"重置损坏的持久化文件失败（{status}），原文件已保留且投递仍处于锁定状态。\n"
+                    f"Failed to reset corrupt persistence ({status}); original file kept and delivery stays locked.",
+                )
+            return
+        await reply_to_user(
+            update,
+            "已备份原损坏队列文件并重置队列，频道投递锁定已解除。\n"
+            "Corrupt queue file backed up and queue reset; channel delivery lock cleared.",
+        )
+        return
+
+    if queue.is_persistence_corrupt():
+        err_code = queue.persistence_error() or "persistence_corrupt"
+        if is_owner:
+            await reply_to_user(
+                update,
+                f"频道队列持久化文件损坏（{err_code}），为防止重复投递已锁定所有频道投递且未覆盖原文件。"
+                "请先核查/备份持久化文件，确认后可发送 /status unknown reset-corrupt 备份并重置队列。\n"
+                f"Channel queue persistence is corrupt ({err_code}); all channel deliveries are fail-closed "
+                "and the original file was preserved. Inspect it, then run /status unknown reset-corrupt.",
+            )
+        else:
+            await reply_to_user(
+                update,
+                "频道队列持久化状态异常，已暂停频道自动投递，请联系 bot 主人核查。\n"
+                "Channel queue persistence is locked due to a storage error; contact the bot owner.",
+            )
+        return
+
     if action == "list":
         scope_chat_id = None if (is_owner and not is_group_chat(update)) else current_chat_id
         if is_owner and rest:
@@ -2074,15 +2117,26 @@ async def _unknown_deliveries_command(
         records = queue.list_delivery_unknown(chat_id=scope_chat_id)
         qstats = queue.stats()
         if not records:
-            await reply_to_user(
-                update,
-                f"当前没有未知投递记录（总计 {qstats.delivery_unknown}/{qstats.unknown_cap}）。\n"
-                f"No unknown delivery records (total {qstats.delivery_unknown}/{qstats.unknown_cap}).",
-            )
+            if is_owner:
+                await reply_to_user(
+                    update,
+                    f"当前没有未知投递记录（总计 {qstats.delivery_unknown}/{qstats.unknown_cap}）。\n"
+                    f"No unknown delivery records (total {qstats.delivery_unknown}/{qstats.unknown_cap}).",
+                )
+            else:
+                await reply_to_user(
+                    update,
+                    "当前本群没有未知投递记录。\n"
+                    "No unknown delivery records for this chat.",
+                )
             return
         now = queue._clock()
+        if is_owner:
+            header = f"未知投递记录 · {len(records)}（总计 {qstats.delivery_unknown}/{qstats.unknown_cap}）"
+        else:
+            header = f"本群未知投递记录 · {len(records)}"
         lines = [
-            f"未知投递记录 · {len(records)}（总计 {qstats.delivery_unknown}/{qstats.unknown_cap}）",
+            header,
             "Unknown deliveries (body never stored):",
         ]
         for index, rec in enumerate(records[:20], start=1):
@@ -2150,12 +2204,20 @@ async def _unknown_deliveries_command(
                     f"Unknown delivery record not found (msg={target_msg_id}).",
                 )
             return
-        qstats = queue.stats()
-        await reply_to_user(
-            update,
-            f"已显式丢弃未知投递记录（msg={target_msg_id}），当前剩余 {qstats.delivery_unknown}/{qstats.unknown_cap}。\n"
-            f"Discarded unknown delivery record (msg={target_msg_id}); remaining {qstats.delivery_unknown}/{qstats.unknown_cap}.",
-        )
+        if is_owner:
+            qstats = queue.stats()
+            await reply_to_user(
+                update,
+                f"已显式丢弃未知投递记录（msg={target_msg_id}），当前剩余 {qstats.delivery_unknown}/{qstats.unknown_cap}。\n"
+                f"Discarded unknown delivery record (msg={target_msg_id}); remaining {qstats.delivery_unknown}/{qstats.unknown_cap}.",
+            )
+        else:
+            chat_remaining = len(queue.list_delivery_unknown(chat_id=current_chat_id))
+            await reply_to_user(
+                update,
+                f"已显式丢弃本群未知投递记录（msg={target_msg_id}），本群剩余 {chat_remaining} 条。\n"
+                f"Discarded unknown delivery record (msg={target_msg_id}); {chat_remaining} remaining in this chat.",
+            )
         return
 
     if action == "resend":
@@ -2350,6 +2412,12 @@ def _status_text(
     if channel_queue is not None:
         qstats = channel_queue.stats()
         queue_persist = "on" if qstats.persistence_enabled else "off"
+        if not qstats.persistence_enabled:
+            queue_persist_health = "not configured"
+        elif qstats.persistence_corrupt:
+            queue_persist_health = f"corrupt ({qstats.persistence_error})"
+        else:
+            queue_persist_health = "ok"
         unknown_reasons = (
             ",".join(f"{name}={count}" for name, count in qstats.unknown_reasons)
             or "none"
@@ -2357,6 +2425,7 @@ def _status_text(
         unknown_full = "yes" if qstats.unknown_full else "no"
         queue_lines = (
             f"Channel queue persistence: {queue_persist}\n"
+            f"Channel queue persistence health: {queue_persist_health}\n"
             f"Channel queue pending: {qstats.pending}\n"
             f"Channel queue in-flight: {qstats.in_flight}\n"
             f"Channel queue translating: {qstats.translating}\n"
@@ -2366,12 +2435,14 @@ def _status_text(
             f"Channel queue delivery unknown full: {unknown_full}\n"
             f"Channel queue delivery unknown reasons: {unknown_reasons}\n"
             f"Channel queue dropped unknown cap: {qstats.dropped_unknown_cap}\n"
+            f"Channel queue dropped persistence locked: {qstats.dropped_persistence_locked}\n"
             f"Channel queue failed: {qstats.failed}\n"
             f"Channel queue expired: {qstats.expired}\n"
         )
     else:
         queue_lines = (
             "Channel queue persistence: off\n"
+            "Channel queue persistence health: not configured\n"
             "Channel queue pending: 0\n"
             "Channel queue in-flight: 0\n"
             "Channel queue translating: 0\n"
@@ -2381,6 +2452,7 @@ def _status_text(
             "Channel queue delivery unknown full: no\n"
             "Channel queue delivery unknown reasons: none\n"
             "Channel queue dropped unknown cap: 0\n"
+            "Channel queue dropped persistence locked: 0\n"
             "Channel queue failed: 0\n"
             "Channel queue expired: 0\n"
         )

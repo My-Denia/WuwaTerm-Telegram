@@ -5240,3 +5240,94 @@ def test_t2_unified_pre_send_hook_enforces_lease_and_delete_gate(
     )
     assert failed_ids == (9501, 9502)
     assert bot.deleted_messages == []
+
+
+def test_t2_stale_chunk_delete_timeout_marks_delivery_unknown_not_delivered(
+    monkeypatch, sample_db
+):
+    from telegram.error import RetryAfter, TimedOut
+    from wuwaterm_telegram.channel import _handle_channel_post, execute_queued_channel_task
+    from wuwaterm_telegram.channel_queue import ChannelTaskQueue
+    from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
+
+    responses = iter(
+        [
+            "K" * (TELEGRAM_TEXT_MESSAGE_LIMIT + 8),  # original: 2 chunks
+            "short edited translation",  # edit 1: 1 chunk -> delete chunk 2 times out
+            "K" * (TELEGRAM_TEXT_MESSAGE_LIMIT + 8),  # original for post 2: 2 chunks
+            "short edited translation 2",  # edit 2: delete chunk 2 gets explicit 429
+        ]
+    )
+    calls = []
+    enable_mock_llm(monkeypatch, calls, lambda _t, _l: next(responses))
+
+    # 1. Timeout on stale extra-chunk delete MUST record DELIVERY_UNKNOWN, never delivered.
+    bot1 = FakeBot(delete_raises=lambda _c, _m: TimedOut("delete timed out"))
+    queue1 = ChannelTaskQueue(post_max_age_seconds=86400.0)
+    ctx1 = make_context(sample_db, bot=bot1)
+    ctx1.application.bot = bot1
+    ctx1.application.bot_data[CHANNEL_QUEUE_KEY] = queue1
+
+    orig_upd, orig_msg = channel_update(text=CN_TEXT, message_id=8301)
+    assert asyncio.run(_handle_channel_post(orig_upd, ctx1)).kind == "delivered"
+    assert len(orig_msg.replies) == 2
+
+    edit_upd, _ = channel_update(
+        text=f"{CN_TEXT}缩短",
+        message_id=8301,
+        update_id=8302,
+        edit_date=datetime.now(timezone.utc),
+    )
+    edit_outcome = asyncio.run(_handle_channel_post(edit_upd, ctx1))
+    assert edit_outcome.kind == "uncertain_delivery"
+    assert edit_outcome.reason == "stale_chunks_retained"
+    assert queue1.has_delivery_unknown(-2001, 8301) is True
+    assert queue1.get_delivery_unknown(-2001, 8301).reason == "TimedOut"
+
+    # Also verify queued edit maps stale-chunk delete timeout to delivery_unknown (not completed).
+    bot_q = FakeBot(delete_raises=lambda _c, _m: TimedOut("delete timed out"))
+    queue_q = ChannelTaskQueue(base_backoff_seconds=0.0, post_max_age_seconds=86400.0)
+    ctx_q = make_context(sample_db, bot=bot_q)
+    ctx_q.application.bot = bot_q
+    ctx_q.application.bot_data[CHANNEL_QUEUE_KEY] = queue_q
+    ctx_q.application.bot_data[CHANNEL_REPLY_INDEX_KEY].remember_many(
+        -2001, 8305, (9305, 9306), complete=True, expected_chunks=2
+    )
+    enable_mock_llm(monkeypatch, calls, lambda _t, _l: "short queued edit")
+    queue_q.enqueue(
+        chat_id=-2001,
+        message_id=8305,
+        chat_type="supergroup",
+        plain=CN_TEXT,
+        html=None,
+        is_edit=True,
+        update_id=8306,
+        message_date_ts=datetime.now(timezone.utc).timestamp(),
+        length_limit=4096,
+        reason="timeout",
+        initial_delay_seconds=0.0,
+    )
+    asyncio.run(
+        queue_q.process_once(lambda t: execute_queued_channel_task(ctx_q.application, t))
+    )
+    assert queue_q.stats().completed == 0
+    assert queue_q.has_delivery_unknown(-2001, 8305) is True
+
+    # 2. Explicit RetryAfter (429) on extra-chunk delete is NOT uncertain (request not executed).
+    enable_mock_llm(monkeypatch, calls, lambda _t, _l: next(responses))
+    bot2 = FakeBot(delete_raises=lambda _c, _m: RetryAfter(0.0))
+    queue2 = ChannelTaskQueue(post_max_age_seconds=86400.0)
+    ctx2 = make_context(sample_db, bot=bot2)
+    ctx2.application.bot_data[CHANNEL_QUEUE_KEY] = queue2
+    orig_upd2, _ = channel_update(text=CN_TEXT, message_id=8302)
+    assert asyncio.run(_handle_channel_post(orig_upd2, ctx2)).kind == "delivered"
+    edit_upd2, _ = channel_update(
+        text=f"{CN_TEXT}缩短2",
+        message_id=8302,
+        update_id=8303,
+        edit_date=datetime.now(timezone.utc),
+    )
+    edit_outcome2 = asyncio.run(_handle_channel_post(edit_upd2, ctx2))
+    assert edit_outcome2.kind == "delivered"
+    assert edit_outcome2.reason == "stale_chunks_retained"
+    assert queue2.has_delivery_unknown(-2001, 8302) is False

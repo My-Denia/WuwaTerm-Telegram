@@ -2785,3 +2785,409 @@ else:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_t2_active_delivering_never_pruned_and_blocks_supersede_promotion(tmp_path):
+    now = [1000.0]
+    storage = tmp_path / "active_delivering_supersede.json"
+    queue = ChannelTaskQueue(
+        max_size=4,
+        ttl_seconds=60.0,
+        post_max_age_seconds=300.0,
+        base_backoff_seconds=0.0,
+        storage_path=storage,
+        clock=lambda: now[0],
+    )
+    task = queue.enqueue(
+        chat_id=-2001,
+        message_id=6700,
+        chat_type="supergroup",
+        plain="ORIGINAL_BODY_SECRET",
+        html=None,
+        is_edit=False,
+        update_id=10,
+        message_date_ts=now[0],
+        length_limit=4096,
+        reason="timeout",
+        initial_delay_seconds=0.0,
+    )
+    assert task is not None
+    leased = queue.lease_due(now=now[0])
+    assert leased is task
+    started = queue.begin_delivery(
+        chat_id=-2001,
+        message_id=6700,
+        is_edit=False,
+        update_id=10,
+        message_date_ts=now[0],
+        expected_chunks=1,
+        lease_id=leased.lease_id,
+        source="queue",
+        now=now[0],
+    )
+    assert started.ok is True
+
+    # Newer edit arrives while DELIVERING (with a longer TTL).
+    now[0] = 1020.0
+    queue.enqueue(
+        chat_id=-2001,
+        message_id=6700,
+        chat_type="supergroup",
+        plain="NEWER_EDIT_WHILE_DELIVERING",
+        html=None,
+        is_edit=True,
+        update_id=11,
+        message_date_ts=now[0],
+        length_limit=4096,
+        reason="timeout",
+        initial_delay_seconds=0.0,
+    )
+    assert queue.get_buffered_supersede(-2001, 6700) is not None
+
+    # Advance past original task's queue TTL (1060): prune_expired must NOT drop
+    # active DELIVERING and must NOT promote buffered supersede while DELIVERING.
+    now[0] = 1070.0
+    queue.prune_expired(now=now[0])
+    active_rec = queue.get_delivery_record(-2001, 6700, now=now[0])
+    assert active_rec is not None
+    assert active_rec.state == ChannelTaskState.DELIVERING
+    assert leased.plain == ""  # expired in-memory body wiped for privacy
+    assert queue.get_buffered_supersede(-2001, 6700) is not None
+    assert queue.lease_due(now=now[0]) is None
+    # Explicit _promote_supersede also defers while DELIVERING.
+    assert queue._promote_supersede((-2001, 6700), now=now[0]) is False
+    assert queue.get_buffered_supersede(-2001, 6700) is not None
+
+    # Even past post_max_age_seconds while DELIVERING is still active, record stays until settled.
+    now[0] = 1400.0
+    queue.prune_expired(now=now[0])
+    assert queue.get_delivery_record(-2001, 6700, now=now[0]) is not None
+    assert queue.get_delivery_record(-2001, 6700, now=now[0]).state == ChannelTaskState.DELIVERING
+
+    # Part 2: When DELIVERING settles cleanly via complete(), non-expired supersede promotes.
+    now2 = [2000.0]
+    queue2 = ChannelTaskQueue(
+        max_size=4,
+        ttl_seconds=60.0,
+        post_max_age_seconds=300.0,
+        base_backoff_seconds=0.0,
+        clock=lambda: now2[0],
+    )
+    t2 = queue2.enqueue(
+        chat_id=-2001,
+        message_id=6705,
+        chat_type="supergroup",
+        plain="v1",
+        html=None,
+        is_edit=False,
+        update_id=20,
+        message_date_ts=now2[0],
+        length_limit=4096,
+        reason="timeout",
+        initial_delay_seconds=0.0,
+    )
+    l2 = queue2.lease_due(now=now2[0])
+    assert l2 is t2
+    assert queue2.begin_delivery(
+        chat_id=-2001,
+        message_id=6705,
+        is_edit=False,
+        update_id=20,
+        message_date_ts=now2[0],
+        expected_chunks=1,
+        lease_id=l2.lease_id,
+        source="queue",
+        now=now2[0],
+    ).ok
+    queue2.enqueue(
+        chat_id=-2001,
+        message_id=6705,
+        chat_type="supergroup",
+        plain="v2-edit",
+        html=None,
+        is_edit=True,
+        update_id=21,
+        message_date_ts=now2[0],
+        length_limit=4096,
+        reason="timeout",
+        initial_delay_seconds=0.0,
+    )
+    assert queue2._promote_supersede((-2001, 6705), now=now2[0]) is False
+    queue2.complete(-2001, 6705, now=now2[0], lease_id=l2.lease_id)
+    promoted = queue2.get(-2001, 6705)
+    assert promoted is not None
+    assert promoted.state == ChannelTaskState.PENDING
+    assert promoted.update_id == 21
+
+
+def test_t2_delivering_supersede_isolated_from_v070_top_level_supersede(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    now = [4000.0]
+    queue_path = tmp_path / "v070_supersede_isolation.json"
+    reply_path = tmp_path / "v070_replies.json"
+    queue = ChannelTaskQueue(
+        max_size=8,
+        ttl_seconds=3600.0,
+        post_max_age_seconds=86400.0,
+        base_backoff_seconds=0.0,
+        storage_path=queue_path,
+        clock=lambda: now[0],
+    )
+
+    # Post 6710: enters DELIVERING and then receives a newer buffered edit.
+    t_del = queue.enqueue(
+        chat_id=-2001,
+        message_id=6710,
+        chat_type="supergroup",
+        plain="POST_6710_ORIGINAL",
+        html=None,
+        is_edit=False,
+        update_id=100,
+        message_date_ts=now[0],
+        length_limit=4096,
+        reason="timeout",
+        initial_delay_seconds=0.0,
+    )
+    l_del = queue.lease_due(now=now[0])
+    assert l_del is t_del
+    assert queue.begin_delivery(
+        chat_id=-2001,
+        message_id=6710,
+        is_edit=False,
+        update_id=100,
+        message_date_ts=now[0],
+        expected_chunks=1,
+        lease_id=l_del.lease_id,
+        source="queue",
+        now=now[0],
+    ).ok
+    queue.enqueue(
+        chat_id=-2001,
+        message_id=6710,
+        chat_type="supergroup",
+        plain="POST_6710_BUFFERED_EDIT",
+        html=None,
+        is_edit=True,
+        update_id=101,
+        message_date_ts=now[0],
+        length_limit=4096,
+        reason="timeout",
+        initial_delay_seconds=0.0,
+    )
+
+    # Post 6711: stays in TRANSLATING (never called Bot API) and receives a newer buffered edit.
+    t_tr = queue.enqueue(
+        chat_id=-2001,
+        message_id=6711,
+        chat_type="supergroup",
+        plain="POST_6711_ORIGINAL",
+        html=None,
+        is_edit=False,
+        update_id=200,
+        message_date_ts=now[0],
+        length_limit=4096,
+        reason="timeout",
+        initial_delay_seconds=0.0,
+    )
+    l_tr = queue.lease_due(now=now[0])
+    assert l_tr is t_tr
+    queue.enqueue(
+        chat_id=-2001,
+        message_id=6711,
+        chat_type="supergroup",
+        plain="POST_6711_BUFFERED_EDIT",
+        html=None,
+        is_edit=True,
+        update_id=201,
+        message_date_ts=now[0],
+        length_limit=4096,
+        reason="timeout",
+        initial_delay_seconds=0.0,
+    )
+
+    # Disk contract: 6710 (in deliveries) MUST NOT appear in top-level `supersede`!
+    original_payload = queue_path.read_text(encoding="utf-8")
+    disk = json.loads(original_payload)
+    assert disk["version"] == 1
+    assert [item["message_id"] for item in disk["deliveries"]] == [6710]
+    assert [item["message_id"] for item in disk["supersede"]] == [6711]
+    assert [item["message_id"] for item in disk["delivery_supersede"]] == [6710]
+
+    # Real v0.7.0 loader MUST NOT replay 6710 or its buffered edit, while keeping 6711!
+    repo_root = os.path.dirname(os.path.dirname(__file__))
+    git_show = subprocess.run(
+        ["git", "show", "v0.7.0:src/wuwaterm_telegram/channel_queue.py"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if git_show.returncode == 0 and "class ChannelTaskQueue" in git_show.stdout:
+        v070_copy = tmp_path / "v070_reload.json"
+        v070_copy.write_text(original_payload, encoding="utf-8")
+        v070_file = tmp_path / "v070_cq_supersede.py"
+        v070_file.write_text(git_show.stdout, encoding="utf-8")
+        probe = (
+            "import importlib.util, json, sys\n"
+            "spec = importlib.util.spec_from_file_location('v070_cq2', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "sys.modules['v070_cq2'] = mod\n"
+            "spec.loader.exec_module(mod)\n"
+            "q = mod.ChannelTaskQueue(storage_path=sys.argv[2], post_max_age_seconds=86400.0, clock=lambda: 4002.0)\n"
+            "keys = sorted(list(q._tasks.keys()))\n"
+            "updates = {k[1]: t.update_id for k, t in q._tasks.items()}\n"
+            "print(json.dumps({'keys': keys, 'updates': updates}))\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe, str(v070_file), str(v070_copy)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        res = json.loads(proc.stdout.strip())
+        assert res["keys"] == [[-2001, 6711]]
+        assert res["updates"] == {"6711": 201}
+
+    # New version recovery without complete reply -> 6710 becomes DELIVERY_UNKNOWN
+    # and its delivery_supersede edit is blocked & wiped (never auto-sent).
+    copy_unknown = tmp_path / "reload_unknown.json"
+    copy_unknown.write_text(original_payload, encoding="utf-8")
+    reloaded_unknown = ChannelTaskQueue(
+        post_max_age_seconds=86400.0,
+        storage_path=copy_unknown,
+        clock=lambda: now[0] + 1.0,
+    )
+    assert reloaded_unknown.has_delivery_unknown(-2001, 6710) is True
+    assert reloaded_unknown.get(-2001, 6710) is None
+    assert reloaded_unknown.get(-2001, 6711) is not None
+    assert reloaded_unknown.get(-2001, 6711).update_id == 201
+    assert "POST_6710_BUFFERED_EDIT" not in copy_unknown.read_text(encoding="utf-8")
+
+    # New version recovery WITH complete reply in reply_index -> 6710 original
+    # reconciles to COMPLETED, so its delivery_supersede edit safely promotes!
+    reply_index = ChannelReplyIndex(
+        ttl_seconds=86400.0, storage_path=reply_path, clock=lambda: now[0]
+    )
+    reply_index.remember_many(
+        -2001, 6710, (9710,), complete=True, expected_chunks=1, now=now[0]
+    )
+    copy_complete = tmp_path / "reload_complete.json"
+    copy_complete.write_text(original_payload, encoding="utf-8")
+    reloaded_complete = ChannelTaskQueue(
+        post_max_age_seconds=86400.0,
+        storage_path=copy_complete,
+        reply_index=reply_index,
+        clock=lambda: now[0] + 1.0,
+    )
+    assert reloaded_complete.has_delivery_unknown(-2001, 6710) is False
+    assert reloaded_complete.stats().completed == 1
+    promoted_edit = reloaded_complete.get(-2001, 6710)
+    assert promoted_edit is not None
+    assert promoted_edit.is_edit is True
+    assert promoted_edit.update_id == 101
+
+
+@pytest.mark.parametrize(
+    "raw_content,expected_error",
+    [
+        ("{corrupt json", "persistence_corrupt_json"),
+        ('{"version":99,"tasks":[]}', "persistence_invalid_schema"),
+        ('{"version":1,"tasks":{}}', "persistence_invalid_tasks"),
+        ('{"version":1,"tasks":[],"deliveries":[{"bad":"row"}]}', "persistence_invalid_deliveries"),
+    ],
+)
+def test_t2_corrupt_queue_file_fails_closed_preserves_file_and_blocks_delivery(
+    sample_db, tmp_path, raw_content, expected_error
+):
+    # First-boot empty directory (missing file) MUST NOT lock.
+    fresh_queue = ChannelTaskQueue(
+        post_max_age_seconds=86400.0,
+        storage_path=tmp_path / "nonexistent_queue.json",
+    )
+    assert fresh_queue.is_persistence_corrupt() is False
+    assert fresh_queue.stats().persistence_corrupt is False
+
+    # Existing corrupt/invalid file fails closed and preserves original bytes untouched.
+    corrupt_path = tmp_path / "channel_queue.json"
+    corrupt_path.write_text(raw_content, encoding="utf-8")
+
+    queue = ChannelTaskQueue(
+        post_max_age_seconds=86400.0,
+        storage_path=corrupt_path,
+    )
+    assert queue.is_persistence_corrupt() is True
+    assert queue.persistence_error() == expected_error
+    assert corrupt_path.read_text(encoding="utf-8") == raw_content
+
+    # Queue operations fail closed and never overwrite the corrupt file.
+    assert (
+        queue.enqueue(
+            chat_id=-2001,
+            message_id=6801,
+            chat_type="supergroup",
+            plain="今汐",
+            html=None,
+            is_edit=False,
+            update_id=1,
+            message_date_ts=time.time(),
+            length_limit=4096,
+            reason="timeout",
+        )
+        is None
+    )
+    assert queue.lease_due() is None
+    start_res = queue.begin_delivery(
+        chat_id=-2001,
+        message_id=6801,
+        is_edit=False,
+        update_id=1,
+        message_date_ts=time.time(),
+        expected_chunks=1,
+        source="direct",
+    )
+    assert start_res.ok is False
+    assert start_res.reason == "persistence_corrupt"
+    assert queue._persist() is False
+    asyncio.run(queue.stop())
+    assert corrupt_path.read_text(encoding="utf-8") == raw_content
+
+    # Direct channel post (even exact dictionary hit) is blocked with 0 channel sends.
+    bot = _FakeBot()
+    context = _make_context(sample_db, bot=bot, queue=queue)
+    msg = _FakeMessage(6802, "今汐")
+    msg.text_html = None
+    upd = SimpleNamespace(
+        update_id=2,
+        effective_message=msg,
+        effective_chat=SimpleNamespace(id=-2001, type="supergroup"),
+        effective_user=None,
+    )
+    asyncio.run(channel_post_handler(upd, context))
+    assert msg.replies == []
+    assert not any(chat_id == -2001 for chat_id, _, _, _ in bot.sent)
+
+    # /status surfaces corrupt state without leaking filesystem paths.
+    status_msg = _FakeMessage(6803, "/status")
+    status_upd = SimpleNamespace(
+        effective_message=status_msg,
+        effective_chat=SimpleNamespace(id=11, type="private"),
+        effective_user=SimpleNamespace(id=11),
+    )
+    asyncio.run(status_command(status_upd, context))
+    reply = status_msg.replies[0][0]
+    assert f"Channel queue persistence health: corrupt ({expected_error})" in reply
+    assert str(tmp_path) not in reply
+    assert corrupt_path.name not in reply
+
+    # Explicit owner recovery archives corrupt file as backup and unlocks delivery.
+    ok, reset_status = queue.reset_corrupt_persistence(backup=True)
+    assert ok is True and reset_status == "reset"
+    assert queue.is_persistence_corrupt() is False
+    backups = list(tmp_path.glob("channel_queue.json.corrupt.*.bak"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == raw_content
+    asyncio.run(channel_post_handler(upd, context))
+    assert len(msg.replies) == 1
