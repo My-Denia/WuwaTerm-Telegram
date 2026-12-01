@@ -4922,3 +4922,232 @@ def test_from_env_parses_channel_operation_max_seconds(monkeypatch):
     monkeypatch.setenv("WUWATERM_CHANNEL_OPERATION_MAX_SECONDS", "0")
     with pytest.raises(BotConfigError):
         BotConfig.from_env()
+
+
+def test_t2_from_env_parses_unknown_cap_and_shutdown_grace(monkeypatch):
+    clear_bot_config_env(monkeypatch)
+    monkeypatch.setenv("OWNER_USER_ID", "11")
+    monkeypatch.delenv("WUWATERM_CHANNEL_QUEUE_UNKNOWN_MAX_SIZE", raising=False)
+    monkeypatch.delenv("WUWATERM_CHANNEL_SHUTDOWN_DELIVERY_GRACE_SECONDS", raising=False)
+
+    default_cfg = BotConfig.from_env()
+    assert default_cfg.channel_queue_unknown_max_size == 256
+    assert default_cfg.channel_shutdown_delivery_grace_seconds == 5.0
+
+    monkeypatch.setenv("WUWATERM_CHANNEL_QUEUE_UNKNOWN_MAX_SIZE", "64")
+    monkeypatch.setenv("WUWATERM_CHANNEL_SHUTDOWN_DELIVERY_GRACE_SECONDS", "4.5")
+    custom_cfg = BotConfig.from_env()
+    assert custom_cfg.channel_queue_unknown_max_size == 64
+    assert custom_cfg.channel_shutdown_delivery_grace_seconds == 4.5
+
+    # Shutdown delivery grace must stay strictly below Docker's 10s stop grace.
+    monkeypatch.setenv("WUWATERM_CHANNEL_SHUTDOWN_DELIVERY_GRACE_SECONDS", "10.0")
+    with pytest.raises(BotConfigError):
+        BotConfig.from_env()
+
+    monkeypatch.setenv("WUWATERM_CHANNEL_SHUTDOWN_DELIVERY_GRACE_SECONDS", "5.0")
+    monkeypatch.setenv("WUWATERM_CHANNEL_QUEUE_UNKNOWN_MAX_SIZE", "0")
+    with pytest.raises(BotConfigError):
+        BotConfig.from_env()
+
+
+def test_t2_status_unknown_admin_controls_and_permission_gates(
+    monkeypatch, sample_db, tmp_path
+):
+    from datetime import datetime, timezone
+    import time
+    from wuwaterm_telegram.channel_queue import ChannelTaskQueue
+    from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
+
+    storage = tmp_path / "admin_unknown_queue.json"
+    now = [time.time()]
+    queue = ChannelTaskQueue(
+        post_max_age_seconds=86400.0,
+        unknown_max_size=2,
+        storage_path=storage,
+        clock=lambda: now[0],
+    )
+    queue.mark_delivery_unknown(
+        -2001, 8001, reason="TimedOut", message_date_ts=now[0], now=now[0]
+    )
+    queue.mark_delivery_unknown(
+        -2002, 8002, reason="NetworkError", message_date_ts=now[0], now=now[0]
+    )
+
+    # 1. Non-owner in private chat -> silent rejection.
+    upd_priv, msg_priv = fake_update(chat_id=99, chat_type="private", user_id=22)
+    ctx_priv = fake_context(sample_db, ["unknown", "list"])
+    ctx_priv.application.bot_data[CHANNEL_QUEUE_KEY] = queue
+    asyncio.run(status_command(upd_priv, ctx_priv))
+    assert msg_priv.replies == []
+
+    # 2. Ordinary group member -> silent rejection.
+    upd_mem, msg_mem = fake_update(chat_id=-2001, chat_type="supergroup", user_id=33)
+    ctx_mem = fake_context(sample_db, ["unknown", "list"], member_status="member")
+    ctx_mem.application.bot_data[CHANNEL_QUEUE_KEY] = queue
+    asyncio.run(status_command(upd_mem, ctx_mem))
+    assert msg_mem.replies == []
+
+    # 3. Revoked group admin (positive stale cache, fresh getChatMember returns member) -> rejected.
+    upd_rev, msg_rev = fake_update(chat_id=-2001, chat_type="supergroup", user_id=44)
+    ctx_rev = fake_context(sample_db, ["unknown", "list"], member_status="member")
+    ctx_rev.application.bot_data[CHANNEL_QUEUE_KEY] = queue
+    ctx_rev.application.bot_data[ADMIN_CACHE_KEY].put(-2001, 44, True)
+    asyncio.run(status_command(upd_rev, ctx_rev))
+    assert msg_rev.replies == []
+
+    # 4. Unauthorized group admin -> silent rejection.
+    upd_unauth, msg_unauth = fake_update(
+        chat_id=-9999, chat_type="supergroup", user_id=55
+    )
+    ctx_unauth = fake_context(
+        sample_db, ["unknown", "list"], member_status="administrator"
+    )
+    ctx_unauth.application.bot_data[CHANNEL_QUEUE_KEY] = queue
+    asyncio.run(status_command(upd_unauth, ctx_unauth))
+    assert msg_unauth.replies == []
+
+    # 5. Authorized group admin sees ONLY current group (-2001) and cannot discard -2002.
+    upd_adm, msg_adm = fake_update(chat_id=-2001, chat_type="supergroup", user_id=66)
+    ctx_adm = fake_context(
+        sample_db, ["unknown", "list"], member_status="administrator"
+    )
+    ctx_adm.application.bot_data[CHANNEL_QUEUE_KEY] = queue
+    asyncio.run(status_command(upd_adm, ctx_adm))
+    assert len(msg_adm.replies) == 1
+    assert "8001" in msg_adm.replies[0][0]
+    assert "8002" not in msg_adm.replies[0][0]
+    assert "-2002" not in msg_adm.replies[0][0]
+
+    upd_cross, msg_cross = fake_update(
+        chat_id=-2001, chat_type="supergroup", user_id=66
+    )
+    ctx_cross = fake_context(
+        sample_db, ["unknown", "discard", "-2002", "8002"], member_status="administrator"
+    )
+    ctx_cross.application.bot_data[CHANNEL_QUEUE_KEY] = queue
+    asyncio.run(status_command(upd_cross, ctx_cross))
+    assert queue.has_delivery_unknown(-2002, 8002) is True
+    assert "无权" in msg_cross.replies[0][0]
+
+    # 6. Owner in private sees all chats and can explicitly discard -2002:8002.
+    upd_own, msg_own = fake_update(chat_id=1, chat_type="private", user_id=11)
+    ctx_own = fake_context(sample_db, ["unknown", "list"])
+    ctx_own.application.bot_data[CHANNEL_QUEUE_KEY] = queue
+    asyncio.run(status_command(upd_own, ctx_own))
+    assert "8001" in msg_own.replies[0][0]
+    assert "8002" in msg_own.replies[0][0]
+
+    # Discard persistence failure rolls back cleanly without losing record.
+    orig_persist = queue._persist
+    monkeypatch.setattr(queue, "_persist", lambda *, now=None: False)
+    upd_df, msg_df = fake_update(chat_id=1, chat_type="private", user_id=11)
+    ctx_df = fake_context(sample_db, ["unknown", "discard", "-2002", "8002"])
+    ctx_df.application.bot_data[CHANNEL_QUEUE_KEY] = queue
+    asyncio.run(status_command(upd_df, ctx_df))
+    assert queue.has_delivery_unknown(-2002, 8002) is True
+    assert "持久化" in msg_df.replies[0][0]
+    monkeypatch.setattr(queue, "_persist", orig_persist)
+
+    upd_d, msg_d = fake_update(chat_id=1, chat_type="private", user_id=11)
+    ctx_d = fake_context(sample_db, ["unknown", "discard", "-2002", "8002"])
+    ctx_d.application.bot_data[CHANNEL_QUEUE_KEY] = queue
+    asyncio.run(status_command(upd_d, ctx_d))
+    assert queue.has_delivery_unknown(-2002, 8002) is False
+    assert "已显式丢弃" in msg_d.replies[0][0]
+
+    # 7. Resend without replying to original post refuses without clearing unknown record.
+    upd_nr, msg_nr = fake_update(chat_id=-2001, chat_type="supergroup", user_id=66)
+    ctx_nr = fake_context(
+        sample_db, ["unknown", "resend", "8001"], member_status="administrator"
+    )
+    ctx_nr.application.bot_data[CHANNEL_QUEUE_KEY] = queue
+    asyncio.run(status_command(upd_nr, ctx_nr))
+    assert queue.has_delivery_unknown(-2001, 8001) is True
+    assert "不保存帖子正文" in msg_nr.replies[0][0]
+
+    # 8. Resend in-group replying to the original channel post executes explicit resend!
+    replied_orig = FakeMessage(message_id=8001)
+    replied_orig.text = "今汐"
+    replied_orig.date = datetime.now(timezone.utc)
+    replied_orig.text_html = None
+    replied_orig.caption = None
+    replied_orig.caption_html = None
+    replied_orig.edit_date = None
+    upd_rs, msg_rs = fake_update(
+        chat_id=-2001,
+        chat_type="supergroup",
+        user_id=66,
+    )
+    msg_rs.reply_to_message = replied_orig
+    ctx_rs = fake_context(
+        sample_db, ["unknown", "resend"], member_status="administrator"
+    )
+    ctx_rs.application.bot_data[CHANNEL_QUEUE_KEY] = queue
+    asyncio.run(status_command(upd_rs, ctx_rs))
+    assert len(replied_orig.replies) == 1
+    assert queue.has_delivery_unknown(-2001, 8001) is False
+    assert "显式重发已完成" in msg_rs.replies[0][0]
+
+
+def test_t2_post_stop_cancels_direct_translating_and_marks_hung_direct_delivering_unknown(
+    sample_db, tmp_path
+):
+    import time
+    from wuwaterm_telegram.channel_operations import (
+        CHANNEL_OPERATIONS_KEY,
+        ChannelOperation,
+        ChannelOperationBudget,
+    )
+    from wuwaterm_telegram.channel_queue import ChannelTaskQueue
+    from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
+
+    storage = tmp_path / "direct_shutdown_queue.json"
+    app = create_application(
+        "123:ABC",
+        sample_db,
+        config=BotConfig(
+            channel_queue_persist=True,
+            channel_queue_path=str(storage),
+            channel_shutdown_delivery_grace_seconds=0.1,
+        ),
+    )
+    registry = app.bot_data[CHANNEL_OPERATIONS_KEY]
+    queue: ChannelTaskQueue = app.bot_data[CHANNEL_QUEUE_KEY]
+
+    tr_op = ChannelOperation(
+        operation_id="op-tr",
+        post_key=(-2001, 8101),
+        update_id=1,
+        kind="original",
+        content_key="k1",
+        budget=ChannelOperationBudget(max_total_calls=1),
+        phase="translating",
+    )
+    del_op = ChannelOperation(
+        operation_id="op-del",
+        post_key=(-2001, 8102),
+        update_id=2,
+        kind="original",
+        content_key="k2",
+        budget=ChannelOperationBudget(max_total_calls=1),
+        phase="delivering",
+    )
+    registry.register(tr_op)
+    registry.register(del_op)
+    started = queue.begin_delivery(
+        chat_id=-2001,
+        message_id=8102,
+        is_edit=False,
+        update_id=2,
+        message_date_ts=time.time(),
+        expected_chunks=1,
+        source="direct",
+    )
+    assert started.ok is True
+
+    asyncio.run(app.post_stop(app))
+    assert tr_op.budget.is_cancelled is True
+    rec = queue.get_delivery_unknown(-2001, 8102)
+    assert rec is not None
+    assert rec.reason == "shutdown_timeout"

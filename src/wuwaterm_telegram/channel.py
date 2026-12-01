@@ -50,7 +50,13 @@ from .channel_operations import (
     compute_content_key,
     new_operation_id,
 )
-from .channel_queue import ChannelTask, ChannelTaskQueue, TaskExecutionOutcome
+from .channel_queue import (
+    ChannelTask,
+    ChannelTaskQueue,
+    DEFAULT_DELIVERY_UNKNOWN_MAX_SIZE,
+    DEFAULT_SHUTDOWN_DELIVERY_GRACE_SECONDS,
+    TaskExecutionOutcome,
+)
 from .channel_reply_index import ChannelReplyIndex, OriginalPostClaim
 from .channel_runtime import ChannelRuntime
 from .core_backend import (
@@ -100,6 +106,10 @@ FLOOD_RETRY_MAX_SLEEP_SECONDS = 60.0
 # length, staleness, authorization) stay silent by design - they are policy,
 # not degradation.
 CAPACITY_SKIP_REASONS = frozenset({"queue_full", "llm_budget"})
+MANUAL_INTERVENTION_REASONS = frozenset(
+    {"delivery_unknown_blocked", "delivery_unknown_cap"}
+)
+CHANNEL_MANUAL_NOTIFIER_KEY = "wuwaterm_channel_manual_notifier"
 # Transient failure reasons eligible for bounded background queue recovery,
 # aligned with Core 0.16.0's wuwaterm.llm_transport reason vocabulary.
 RECOVERABLE_CHANNEL_REASONS = frozenset(
@@ -271,6 +281,250 @@ async def _notify_owner_capacity_skip(
     notifier.mark_result(True, counted=counts)
 
 
+def _manual_notifier(context: ContextTypes.DEFAULT_TYPE) -> CapacitySkipNotifier:
+    notifier = context.application.bot_data.get(CHANNEL_MANUAL_NOTIFIER_KEY)
+    if isinstance(notifier, CapacitySkipNotifier):
+        return notifier
+    notifier = CapacitySkipNotifier()
+    context.application.bot_data[CHANNEL_MANUAL_NOTIFIER_KEY] = notifier
+    return notifier
+
+
+async def _notify_owner_manual_intervention(
+    context: ContextTypes.DEFAULT_TYPE, config: "BotConfig", reason: str
+) -> None:
+    """Rate-limited sanitized owner DM when unknown deliveries require manual action."""
+    if reason not in MANUAL_INTERVENTION_REASONS:
+        return
+    owner_user_id = getattr(config, "owner_user_id", None)
+    if not owner_user_id:
+        return
+    notifier = _manual_notifier(context)
+    should_notify, counts = notifier.note_skip(reason)
+    if not should_notify:
+        return
+    total = sum(counts.values())
+    breakdown = "、".join(f"{name} ×{n}" for name, n in sorted(counts.items()))
+    text = (
+        f"频道自动翻译有 {total} 次投递因存在未知投递记录或未知上限已满被暂停"
+        f"（{breakdown}），系统不会自动重发。"
+        "请用 /status 查看统计，或用 /status unknown 查看并显式重发/丢弃。"
+    )
+    try:
+        await context.bot.send_message(chat_id=owner_user_id, text=text)
+    except Exception as exc:
+        notifier.mark_result(False)
+        LOGGER.info(
+            "channel manual-intervention notice to owner failed: %s",
+            safe_error_type(exc),
+        )
+        return
+    notifier.mark_result(True, counted=counts)
+
+
+@dataclass
+class _DeliverySession:
+    """Unified pre-send hook for new posts, edits, deletes, HTML fallback & dictionary hits.
+
+    Every Bot API send/edit/delete call — including flood-wait retries — passes
+    through ``prepare_send`` so freshness, authorization, T1 operation phase,
+    edit version, queue lease, unknown-record cap, and write-ahead ``DELIVERING``
+    persistence are verified uniformly before any Telegram request goes out.
+    """
+
+    context: ContextTypes.DEFAULT_TYPE
+    config: "BotConfig"
+    runtime: ChannelRuntime
+    queue: ChannelTaskQueue | None
+    reply_index: ChannelReplyIndex
+    op_registry: ChannelOperationRegistry
+    operation: ChannelOperation | None
+    message: object
+    chat_id: int | None
+    chat_type: str
+    is_edit: bool
+    update_id: int | None
+    length_limit: int
+    edit_work_token: int | None = None
+    lease_id: int | None = None
+    from_queue: bool = False
+    allow_known_edit: bool = False
+    allow_explicit_resend: bool = False
+    delivering_persisted: bool = False
+    any_chunk_uncertain: bool = False
+    any_api_attempted: bool = False
+    last_expected_chunks: int | None = None
+    last_reject_reason: str = ""
+    prior_unknown_reason: str | None = None
+    prior_unknown_is_edit: bool = False
+
+    def _message_date_ts(self) -> float | None:
+        message_date = getattr(self.message, "date", None)
+        return message_date.timestamp() if message_date is not None else None
+
+    def prepare_send(
+        self,
+        *,
+        action: str,
+        text: str,
+        mode: str,
+        expected_chunks: int | None = None,
+    ) -> tuple[bool, str]:
+        """Synchronous pre-send hook called right before every Bot API request."""
+        if self.any_chunk_uncertain:
+            self.last_reject_reason = "uncertain_delivery"
+            return False, "uncertain_delivery"
+
+        if not _passes_final_delivery_gate(
+            self.context,
+            message=self.message,
+            chat_id=self.chat_id,
+            is_edit=self.is_edit,
+            text=text,
+            mode=mode,
+        ):
+            self.last_reject_reason = "gated"
+            return False, "gated"
+
+        # Synchronize with T1 operation phase (no await between cancel check & phase switch).
+        if self.operation is not None:
+            if self.operation.phase == "translating":
+                if not self.op_registry.enter_delivering(self.operation):
+                    self.last_reject_reason = "aborted"
+                    return False, "aborted"
+            elif not self.op_registry.is_delivering(self.operation):
+                self.last_reject_reason = "aborted"
+                return False, "aborted"
+
+        # Verify latest edit token & queue lease on every API call.
+        if (
+            self.is_edit
+            and self.chat_id is not None
+            and self.edit_work_token is not None
+            and not self.reply_index.is_latest_edit(
+                self.chat_id, self.message.message_id, self.edit_work_token
+            )
+        ):
+            self.last_reject_reason = "stale_edit"
+            return False, "stale_edit"
+
+        if (
+            self.queue is not None
+            and self.chat_id is not None
+            and self.lease_id is not None
+            and not self.queue.is_delivery_lease_valid(
+                self.chat_id, self.message.message_id, lease_id=self.lease_id
+            )
+        ):
+            self.last_reject_reason = "lease_invalid"
+            return False, "lease_invalid"
+
+        # Write-ahead DELIVERING persistence before the first Bot API call.
+        if self.queue is not None and self.chat_id is not None:
+            if not self.delivering_persisted:
+                existing_unknown = self.queue.get_delivery_unknown(
+                    self.chat_id, self.message.message_id
+                )
+                if existing_unknown is not None:
+                    self.prior_unknown_reason = existing_unknown.reason
+                    self.prior_unknown_is_edit = existing_unknown.is_edit
+                start = self.queue.begin_delivery(
+                    chat_id=self.chat_id,
+                    message_id=self.message.message_id,
+                    is_edit=self.is_edit,
+                    update_id=self.update_id,
+                    message_date_ts=self._message_date_ts(),
+                    expected_chunks=expected_chunks,
+                    lease_id=self.lease_id,
+                    source="queue" if self.from_queue else "direct",
+                    chat_type=self.chat_type,
+                    length_limit=self.length_limit,
+                    allow_known_edit=self.allow_known_edit,
+                    allow_explicit_resend=self.allow_explicit_resend,
+                )
+                if not start.ok:
+                    self.last_reject_reason = start.reason
+                    return False, start.reason
+                self.delivering_persisted = True
+                self.last_expected_chunks = expected_chunks
+            elif (
+                expected_chunks is not None
+                and expected_chunks != self.last_expected_chunks
+                and action in {"send", "edit"}
+            ):
+                if not self.queue.update_delivery_expected_chunks(
+                    self.chat_id,
+                    self.message.message_id,
+                    expected_chunks,
+                    lease_id=self.lease_id,
+                ):
+                    self.last_reject_reason = "persist_failed"
+                    return False, "persist_failed"
+                self.last_expected_chunks = expected_chunks
+
+        self.any_api_attempted = True
+        return True, "ok"
+
+    def mark_uncertain(self, reason: str) -> None:
+        """Immediately record DELIVERY_UNKNOWN (before any finally observed-without-reply)."""
+        self.any_chunk_uncertain = True
+        if self.queue is None or self.chat_id is None:
+            return
+        self.queue.mark_delivery_unknown(
+            self.chat_id,
+            self.message.message_id,
+            reason=reason or "delivery_unknown",
+            is_edit=self.is_edit,
+            update_id=self.update_id,
+            message_date_ts=self._message_date_ts(),
+            expected_chunks=self.last_expected_chunks,
+            lease_id=self.lease_id,
+            source="queue" if self.from_queue else "direct",
+            chat_type=self.chat_type,
+            length_limit=self.length_limit,
+        )
+
+    def finish_clean(self, *, clear_unknown: bool = False) -> None:
+        """Clear direct-path DELIVERING marker once outcome is definitely known."""
+        if (
+            self.from_queue
+            or self.queue is None
+            or self.chat_id is None
+            or self.any_chunk_uncertain
+        ):
+            return
+        self.queue.finish_direct_delivery(
+            self.chat_id,
+            self.message.message_id,
+            clear_unknown=clear_unknown,
+        )
+
+    def restore_prior_unknown_if_not_delivered(self) -> None:
+        """Keep original unknown tombstone if an explicit resend did not deliver."""
+        if (
+            self.from_queue
+            or self.queue is None
+            or self.chat_id is None
+            or self.prior_unknown_reason is None
+            or not self.delivering_persisted
+            or self.any_chunk_uncertain
+        ):
+            return
+        self.queue.mark_delivery_unknown(
+            self.chat_id,
+            self.message.message_id,
+            reason=self.prior_unknown_reason,
+            is_edit=self.prior_unknown_is_edit,
+            update_id=self.update_id,
+            message_date_ts=self._message_date_ts(),
+            expected_chunks=self.last_expected_chunks,
+            lease_id=None,
+            source="direct",
+            chat_type=self.chat_type,
+            length_limit=self.length_limit,
+        )
+
+
 async def send_with_flood_retry(send_callable, *, retry_gate=None):
     """Run one Telegram send/edit; on RetryAfter, wait once and retry.
 
@@ -336,6 +590,7 @@ def _channel_queue(
     queue = context.application.bot_data.get(CHANNEL_QUEUE_KEY)
     if isinstance(queue, ChannelTaskQueue):
         return queue
+    reply_index = context.application.bot_data.get(CHANNEL_REPLY_INDEX_KEY)
     queue = ChannelTaskQueue(
         max_size=getattr(config, "channel_queue_max_size", 128),
         ttl_seconds=float(
@@ -343,6 +598,19 @@ def _channel_queue(
         ),
         post_max_age_seconds=float(config.channel_max_age_seconds),
         max_attempts=getattr(config, "channel_queue_max_attempts", 5),
+        unknown_max_size=getattr(
+            config,
+            "channel_queue_unknown_max_size",
+            DEFAULT_DELIVERY_UNKNOWN_MAX_SIZE,
+        ),
+        shutdown_delivery_grace_seconds=float(
+            getattr(
+                config,
+                "channel_shutdown_delivery_grace_seconds",
+                DEFAULT_SHUTDOWN_DELIVERY_GRACE_SECONDS,
+            )
+        ),
+        reply_index=reply_index if isinstance(reply_index, ChannelReplyIndex) else None,
     )
     context.application.bot_data[CHANNEL_QUEUE_KEY] = queue
     return queue
@@ -902,9 +1170,13 @@ async def _handle_channel_post(
     reply_index: ChannelReplyIndex = context.application.bot_data[
         CHANNEL_REPLY_INDEX_KEY
     ]
+    queue = _channel_queue(context, config)
     op_registry = _channel_operations(context)
     raw_update_id = getattr(update, "update_id", None)
     incoming_update_id = raw_update_id if isinstance(raw_update_id, int) else None
+    from_queue = bool(getattr(context, "_from_channel_queue", False))
+    queue_lease_id = getattr(context, "_queue_lease_id", None)
+    explicit_resend = bool(getattr(context, "_explicit_unknown_resend", False))
     raw_plain, raw_html, _raw_limit, _had_raw_html = _extract_raw_channel_content(
         message, config
     )
@@ -915,9 +1187,40 @@ async def _handle_channel_post(
     edit_work_token: int | None = None
     original_claim: OriginalPostClaim | None = None
     operation: ChannelOperation | None = None
+    delivery_session: _DeliverySession | None = None
     resuming_partial = False
+    allow_known_edit = False
 
-    if started_as_edit:
+    if explicit_resend and chat_id is not None:
+        existing_reply_id = reply_index.get(chat_id, message.message_id)
+        is_partial = reply_index.is_partial_delivery(chat_id, message.message_id)
+        if existing_reply_id is not None and not is_partial:
+            is_edit = True
+            allow_known_edit = True
+        else:
+            is_edit = False
+            claim = reply_index.claim_original(
+                chat_id,
+                message.message_id,
+                resume_observed=True,
+                resume_partial=True,
+            )
+            if claim.role == "waiter":
+                await reply_index.wait_for_original(claim)
+                return ChannelPostOutcome("already_handled", "duplicate_in_flight")
+            if claim.role == "partial_producer":
+                resuming_partial = True
+                existing_reply_id = reply_index.get(chat_id, message.message_id)
+            elif claim.role == "done":
+                existing_reply_id = reply_index.get(chat_id, message.message_id)
+                if existing_reply_id is not None:
+                    is_edit = True
+                    allow_known_edit = True
+                else:
+                    return ChannelPostOutcome("already_handled", "duplicate")
+            if claim.role in {"producer", "partial_producer"}:
+                original_claim = claim
+    elif started_as_edit:
         while True:
             if chat_id is not None:
                 aborted_ops.extend(
@@ -984,6 +1287,50 @@ async def _handle_channel_post(
                             "expired", "authorization_changed_after_wait"
                         )
                     existing_reply_id = reply_index.get(chat_id, message.message_id)
+
+            # Check DELIVERY_UNKNOWN before either editing a partial reply or
+            # entering the "treat fresh edit as new post" branch.
+            unknown_rec = (
+                queue.get_delivery_unknown(chat_id, message.message_id)
+                if chat_id is not None
+                else None
+            )
+            is_partial = (
+                reply_index.is_partial_delivery(chat_id, message.message_id)
+                if chat_id is not None
+                else False
+            )
+            if unknown_rec is not None:
+                if existing_reply_id is not None and not is_partial:
+                    # A complete, reliable reply ID already exists; in-place edit
+                    # updates it without risking a duplicate new reply.
+                    is_edit = True
+                    allow_known_edit = True
+                    break
+                LOGGER.warning(
+                    "channel edit blocked by delivery_unknown (manual intervention required; "
+                    "use /status unknown to inspect, resend, or discard) "
+                    "chat=%s incoming_message=%s unknown_reason=%s",
+                    redact_id(chat_id),
+                    redact_id(message.message_id),
+                    unknown_rec.reason,
+                )
+                _channel_event(
+                    runtime,
+                    stage="delivery",
+                    reason="delivery_unknown_blocked",
+                    message=message,
+                    chat_id=chat_id,
+                    is_edit=True,
+                    text_len=safe_text_len(initial_text),
+                )
+                await _notify_owner_manual_intervention(
+                    context, config, "delivery_unknown_blocked"
+                )
+                return ChannelPostOutcome(
+                    "uncertain_delivery", "delivery_unknown_blocked"
+                )
+
             if existing_reply_id is not None:
                 is_edit = True
                 break
@@ -1057,7 +1404,22 @@ async def _handle_channel_post(
                 )
                 return ChannelPostOutcome("uncertain_delivery", "partial_delivery")
     elif chat_id is not None:
-        from_queue = bool(getattr(context, "_from_channel_queue", False))
+        if queue.has_delivery_unknown(chat_id, message.message_id):
+            LOGGER.warning(
+                "channel post blocked by delivery_unknown (manual intervention required) "
+                "chat=%s incoming_message=%s",
+                redact_id(chat_id),
+                redact_id(message.message_id),
+            )
+            _channel_event(
+                runtime,
+                stage="delivery",
+                reason="delivery_unknown_blocked",
+                message=message,
+                chat_id=chat_id,
+                text_len=safe_text_len(initial_text),
+            )
+            return ChannelPostOutcome("uncertain_delivery", "delivery_unknown_blocked")
         if from_queue:
             resume_observed = True
         claim = reply_index.claim_original(
@@ -1240,13 +1602,6 @@ async def _handle_channel_post(
             )
             return ChannelPostOutcome("permanent_skip", cancel_reason)
 
-        def _enter_delivering_or_abort() -> ChannelPostOutcome | None:
-            if operation is not None and not op_registry.enter_delivering(
-                operation
-            ):
-                return _budget_cancelled_outcome(stage_for_other="skipped")
-            return None
-
         official: str | None = None
         if http_backend is not None:
             if (
@@ -1368,6 +1723,90 @@ async def _handle_channel_post(
                 )
                 return ChannelPostOutcome("permanent_skip", "llm_not_configured")
 
+        def _make_delivery_session(*, emit_as_edit_flag: bool) -> _DeliverySession:
+            return _DeliverySession(
+                context=context,
+                config=config,
+                runtime=runtime,
+                queue=queue,
+                reply_index=reply_index,
+                op_registry=op_registry,
+                operation=operation,
+                message=message,
+                chat_id=chat_id,
+                chat_type=chat_type,
+                is_edit=emit_as_edit_flag,
+                update_id=incoming_update_id,
+                length_limit=length_limit,
+                edit_work_token=edit_work_token,
+                lease_id=queue_lease_id if from_queue else None,
+                from_queue=from_queue,
+                allow_known_edit=allow_known_edit,
+                allow_explicit_resend=explicit_resend,
+            )
+
+        async def _finalize_delivery(
+            outcome: ChannelPostOutcome,
+            session: _DeliverySession,
+        ) -> ChannelPostOutcome:
+            if (
+                started_as_edit
+                and not is_edit
+                and outcome.kind == "delivered"
+                and chat_id is not None
+                and incoming_update_id is not None
+            ):
+                reply_index.begin_edit(
+                    chat_id, message.message_id, incoming_update_id
+                )
+            if outcome.kind == "delivered":
+                session.finish_clean(
+                    clear_unknown=allow_known_edit or explicit_resend
+                )
+            elif outcome.kind == "uncertain_delivery":
+                if not session.any_chunk_uncertain and outcome.reason not in {
+                    "delivery_unknown_blocked",
+                    "partial_delivery",
+                }:
+                    session.mark_uncertain(outcome.reason or "uncertain_delivery")
+            else:
+                if explicit_resend and session.prior_unknown_reason is not None:
+                    session.restore_prior_unknown_if_not_delivered()
+                else:
+                    session.finish_clean()
+
+            if outcome.reason == "delivery_unknown_cap":
+                await _notify_owner_manual_intervention(
+                    context, config, "delivery_unknown_cap"
+                )
+
+            if chat_id is None or from_queue:
+                return outcome
+            if outcome.kind == "delivered":
+                existing_queue = context.application.bot_data.get(CHANNEL_QUEUE_KEY)
+                if isinstance(existing_queue, ChannelTaskQueue):
+                    existing_queue.cancel_pending(
+                        chat_id,
+                        message.message_id,
+                        update_id=incoming_update_id,
+                    )
+            elif outcome.kind == "retryable_failure" and not explicit_resend:
+                if not session.any_chunk_uncertain and outcome.reason != "delivery_persist_failed":
+                    _enqueue_for_recovery(
+                        context,
+                        config,
+                        message=message,
+                        chat_id=chat_id,
+                        chat_type=chat_type,
+                        plain=plain,
+                        html_text=html_text,
+                        is_edit=is_edit,
+                        update=update,
+                        length_limit=length_limit,
+                        reason="rate_limit",
+                    )
+            return outcome
+
         if official:
             if not _passes_channel_delivery_gate(context, chat_id):
                 _channel_event(
@@ -1381,9 +1820,6 @@ async def _handle_channel_post(
                     text_len=safe_text_len(plain),
                 )
                 return ChannelPostOutcome("expired", "authorization_changed")
-            aborted_outcome = _enter_delivering_or_abort()
-            if aborted_outcome is not None:
-                return aborted_outcome
             if is_edit and chat_id is not None:
                 edit_work_token = reply_index.begin_edit(
                     chat_id,
@@ -1401,42 +1837,47 @@ async def _handle_channel_post(
                 text_len=safe_text_len(plain),
                 mode="dictionary",
             )
+            delivery_session = _make_delivery_session(
+                emit_as_edit_flag=is_edit or resuming_partial
+            )
             delivery = await _emit(
                 context,
                 reply_index=reply_index,
                 message=message,
                 chat_id=chat_id,
                 chat_type=chat_type,
-                is_edit=is_edit,
+                is_edit=is_edit or resuming_partial,
                 existing_reply_id=existing_reply_id,
                 edit_work_token=edit_work_token,
                 text=official,
                 parse_mode=None,
                 mode="dictionary",
+                delivery_session=delivery_session,
             )
-            if (
-                started_as_edit
-                and not is_edit
-                and delivery.kind == "delivered"
-                and chat_id is not None
-                and incoming_update_id is not None
-            ):
-                reply_index.begin_edit(
-                    chat_id, message.message_id, incoming_update_id
-                )
-            if (
-                delivery.kind == "delivered"
-                and chat_id is not None
-                and not getattr(context, "_from_channel_queue", False)
-            ):
-                existing_queue = context.application.bot_data.get(CHANNEL_QUEUE_KEY)
-                if isinstance(existing_queue, ChannelTaskQueue):
-                    existing_queue.cancel_pending(
-                        chat_id,
-                        message.message_id,
-                        update_id=incoming_update_id,
-                    )
-            return delivery
+            return await _finalize_delivery(delivery, delivery_session)
+
+        if (
+            chat_id is not None
+            and not explicit_resend
+            and not allow_known_edit
+            and queue.is_unknown_cap_reached(
+                chat_id=chat_id, message_id=message.message_id
+            )
+        ):
+            _channel_event(
+                runtime,
+                stage="skipped",
+                reason="delivery_unknown_cap",
+                message=message,
+                chat_id=chat_id,
+                is_edit=is_edit,
+                direction=direction,
+                text_len=safe_text_len(plain),
+            )
+            await _notify_owner_manual_intervention(
+                context, config, "delivery_unknown_cap"
+            )
+            return ChannelPostOutcome("permanent_skip", "delivery_unknown_cap")
 
         if is_edit and (
             runtime.budget_remaining()
@@ -1821,45 +2262,6 @@ async def _handle_channel_post(
                 output_check.target_paragraphs,
             )
 
-        resolved_update_id = incoming_update_id
-
-        def _finalize_delivery(outcome: ChannelPostOutcome) -> ChannelPostOutcome:
-            if (
-                started_as_edit
-                and not is_edit
-                and outcome.kind == "delivered"
-                and chat_id is not None
-                and resolved_update_id is not None
-            ):
-                reply_index.begin_edit(
-                    chat_id, message.message_id, resolved_update_id
-                )
-            if chat_id is None or getattr(context, "_from_channel_queue", False):
-                return outcome
-            if outcome.kind == "delivered":
-                existing_queue = context.application.bot_data.get(CHANNEL_QUEUE_KEY)
-                if isinstance(existing_queue, ChannelTaskQueue):
-                    existing_queue.cancel_pending(
-                        chat_id,
-                        message.message_id,
-                        update_id=resolved_update_id,
-                    )
-            elif outcome.kind == "retryable_failure":
-                _enqueue_for_recovery(
-                    context,
-                    config,
-                    message=message,
-                    chat_id=chat_id,
-                    chat_type=chat_type,
-                    plain=plain,
-                    html_text=html_text,
-                    is_edit=is_edit,
-                    update=update,
-                    length_limit=length_limit,
-                    reason="rate_limit",
-                )
-            return outcome
-
         emit_as_edit = is_edit or resuming_partial
         if not _passes_channel_delivery_gate(context, chat_id):
             _channel_event(
@@ -1873,9 +2275,10 @@ async def _handle_channel_post(
                 text_len=safe_text_len(plain),
             )
             return ChannelPostOutcome("expired", "authorization_changed_before_delivery")
-        aborted_outcome = _enter_delivering_or_abort()
-        if aborted_outcome is not None:
-            return aborted_outcome
+        if op_budget.is_cancelled:
+            return _budget_cancelled_outcome(stage_for_other="skipped")
+
+        delivery_session = _make_delivery_session(emit_as_edit_flag=emit_as_edit)
 
         if translated_parse_mode == "HTML":
             plain_translated = strip_telegram_html(translated)
@@ -1883,7 +2286,7 @@ async def _handle_channel_post(
                 telegram_text_units(plain_translated) > TELEGRAM_TEXT_MESSAGE_LIMIT
                 and not telegram_html_has_tags(translated)
             ):
-                return _finalize_delivery(
+                return await _finalize_delivery(
                     await _emit(
                         context,
                         reply_index=reply_index,
@@ -1896,10 +2299,12 @@ async def _handle_channel_post(
                         text=plain_translated,
                         parse_mode=None,
                         mode=translated_mode,
-                    )
+                        delivery_session=delivery_session,
+                    ),
+                    delivery_session,
                 )
             try:
-                return _finalize_delivery(
+                return await _finalize_delivery(
                     await _emit(
                         context,
                         reply_index=reply_index,
@@ -1912,7 +2317,9 @@ async def _handle_channel_post(
                         text=translated,
                         parse_mode="HTML",
                         mode=translated_mode,
-                    )
+                        delivery_session=delivery_session,
+                    ),
+                    delivery_session,
                 )
             except BadRequest:
                 if not _passes_channel_delivery_gate(context, chat_id):
@@ -1926,8 +2333,13 @@ async def _handle_channel_post(
                         direction=direction,
                         text_len=safe_text_len(plain),
                     )
-                    return ChannelPostOutcome("expired", "authorization_changed_before_delivery")
-                return _finalize_delivery(
+                    return await _finalize_delivery(
+                        ChannelPostOutcome(
+                            "expired", "authorization_changed_before_delivery"
+                        ),
+                        delivery_session,
+                    )
+                return await _finalize_delivery(
                     await _emit(
                         context,
                         reply_index=reply_index,
@@ -1940,9 +2352,11 @@ async def _handle_channel_post(
                         text=plain_translated,
                         parse_mode=None,
                         mode="plain-after-badrequest",
-                    )
+                        delivery_session=delivery_session,
+                    ),
+                    delivery_session,
                 )
-        return _finalize_delivery(
+        return await _finalize_delivery(
             await _emit(
                 context,
                 reply_index=reply_index,
@@ -1957,8 +2371,19 @@ async def _handle_channel_post(
                 else translated,
                 parse_mode=None,
                 mode="plain" if translated_parse_mode == "HTML" else translated_mode,
-            )
+                delivery_session=delivery_session,
+            ),
+            delivery_session,
         )
+    except asyncio.CancelledError:
+        # Direct path: register DELIVERY_UNKNOWN BEFORE finally marks observed-without-reply.
+        if (
+            delivery_session is not None
+            and delivery_session.delivering_persisted
+            and not delivery_session.any_chunk_uncertain
+        ):
+            delivery_session.mark_uncertain("cancelled_during_delivery")
+        raise
     finally:
         if operation is not None:
             op_registry.release(operation)
@@ -2309,6 +2734,137 @@ async def _translate_plain_stage(
         raise
 
 
+def _outcome_for_pre_send_reject(
+    runtime: ChannelRuntime,
+    *,
+    reject_reason: str,
+    message,
+    chat_id: int | None,
+    is_edit: bool,
+    text: str,
+    mode: str,
+    operation: ChannelOperation | None = None,
+) -> ChannelPostOutcome:
+    if reject_reason == "gated":
+        return ChannelPostOutcome("expired", "gated")
+    if reject_reason in {"lease_invalid", "expired"}:
+        _channel_event(
+            runtime,
+            stage="skipped",
+            reason=reject_reason,
+            message=message,
+            chat_id=chat_id,
+            is_edit=is_edit,
+            text_len=safe_text_len(text),
+            mode=mode,
+        )
+        return ChannelPostOutcome("expired", reject_reason)
+    if reject_reason == "stale_edit":
+        _channel_event(
+            runtime,
+            stage="skipped",
+            reason="stale_edit_before_delivery",
+            message=message,
+            chat_id=chat_id,
+            is_edit=is_edit,
+            text_len=safe_text_len(text),
+            mode=mode,
+        )
+        return ChannelPostOutcome("already_handled", "stale_edit_before_delivery")
+    if reject_reason == "aborted":
+        cancel_reason = (
+            getattr(operation.budget, "cancel_reason", None)
+            if operation is not None
+            else None
+        ) or "aborted"
+        _channel_event(
+            runtime,
+            stage="skipped",
+            reason=cancel_reason,
+            message=message,
+            chat_id=chat_id,
+            is_edit=is_edit,
+            text_len=safe_text_len(text),
+            mode=mode,
+        )
+        if cancel_reason == "superseded_by_edit":
+            return ChannelPostOutcome("already_handled", "superseded_by_edit")
+        return ChannelPostOutcome("permanent_skip", cancel_reason)
+    if reject_reason == "persist_failed":
+        _channel_event(
+            runtime,
+            stage="delivery",
+            reason="delivery_persist_failed",
+            message=message,
+            chat_id=chat_id,
+            is_edit=is_edit,
+            text_len=safe_text_len(text),
+            mode=mode,
+        )
+        return ChannelPostOutcome("retryable_failure", "delivery_persist_failed")
+    if reject_reason == "unknown_cap_reached":
+        _channel_event(
+            runtime,
+            stage="skipped",
+            reason="delivery_unknown_cap",
+            message=message,
+            chat_id=chat_id,
+            is_edit=is_edit,
+            text_len=safe_text_len(text),
+            mode=mode,
+        )
+        return ChannelPostOutcome("permanent_skip", "delivery_unknown_cap")
+    if reject_reason in {"delivery_unknown_blocked", "uncertain_delivery"}:
+        _channel_event(
+            runtime,
+            stage="delivery",
+            reason=reject_reason,
+            message=message,
+            chat_id=chat_id,
+            is_edit=is_edit,
+            text_len=safe_text_len(text),
+            mode=mode,
+        )
+        return ChannelPostOutcome("uncertain_delivery", reject_reason)
+    return ChannelPostOutcome("expired", reject_reason or "gated")
+
+
+def _default_delivery_session(
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    reply_index: ChannelReplyIndex,
+    message,
+    chat_id: int | None,
+    chat_type: str,
+    is_edit: bool,
+    edit_work_token: int | None = None,
+) -> _DeliverySession:
+    config: BotConfig = context.application.bot_data[CONFIG_KEY]
+    runtime = _channel_runtime(context, config)
+    queue = context.application.bot_data.get(CHANNEL_QUEUE_KEY)
+    if not isinstance(queue, ChannelTaskQueue):
+        queue = None
+    op_registry = _channel_operations(context)
+    return _DeliverySession(
+        context=context,
+        config=config,
+        runtime=runtime,
+        queue=queue,
+        reply_index=reply_index,
+        op_registry=op_registry,
+        operation=None,
+        message=message,
+        chat_id=chat_id,
+        chat_type=chat_type,
+        is_edit=is_edit,
+        update_id=None,
+        length_limit=config.channel_text_limit,
+        edit_work_token=edit_work_token,
+        lease_id=getattr(context, "_queue_lease_id", None),
+        from_queue=bool(getattr(context, "_from_channel_queue", False)),
+    )
+
+
 async def _emit(
     context: ContextTypes.DEFAULT_TYPE,
     **kwargs,
@@ -2320,6 +2876,18 @@ async def _emit(
     mode = kwargs["mode"]
     config: BotConfig = context.application.bot_data[CONFIG_KEY]
     runtime = _channel_runtime(context, config)
+    delivery_session: _DeliverySession | None = kwargs.get("delivery_session")
+    if delivery_session is None:
+        delivery_session = _default_delivery_session(
+            context,
+            reply_index=kwargs["reply_index"],
+            message=message,
+            chat_id=chat_id,
+            chat_type=kwargs.get("chat_type", "supergroup"),
+            is_edit=is_edit,
+            edit_work_token=kwargs.get("edit_work_token"),
+        )
+        kwargs["delivery_session"] = delivery_session
     if not _passes_final_delivery_gate(
         context,
         message=message,
@@ -2331,6 +2899,10 @@ async def _emit(
         return ChannelPostOutcome("expired", "gated")
     try:
         outcome = await _emit_unchecked(context, **kwargs)
+    except asyncio.CancelledError:
+        if delivery_session.delivering_persisted and not delivery_session.any_chunk_uncertain:
+            delivery_session.mark_uncertain("cancelled_during_delivery")
+        raise
     except BadRequest as exc:
         err_name = safe_error_type(exc)
         _channel_event(
@@ -2345,9 +2917,37 @@ async def _emit(
         )
         if kwargs.get("parse_mode") == "HTML":
             raise
+        if delivery_session.any_chunk_uncertain:
+            return ChannelPostOutcome("uncertain_delivery", err_name)
         return ChannelPostOutcome("permanent_skip", err_name)
     except RetryAfter as exc:
         err_name = safe_error_type(exc)
+        if delivery_session.any_chunk_uncertain:
+            delivery_session.mark_uncertain("partial_uncertain_then_rate_limit")
+            _channel_event(
+                runtime,
+                stage="delivery",
+                reason="partial_uncertain_then_rate_limit",
+                message=message,
+                chat_id=chat_id,
+                is_edit=is_edit,
+                text_len=safe_text_len(text),
+                mode=mode,
+            )
+            return ChannelPostOutcome(
+                "uncertain_delivery", "partial_uncertain_then_rate_limit"
+            )
+        if delivery_session.last_reject_reason:
+            return _outcome_for_pre_send_reject(
+                runtime,
+                reject_reason=delivery_session.last_reject_reason,
+                message=message,
+                chat_id=chat_id,
+                is_edit=is_edit,
+                text=text,
+                mode=mode,
+                operation=delivery_session.operation,
+            )
         _channel_event(
             runtime,
             stage="delivery",
@@ -2358,10 +2958,12 @@ async def _emit(
             text_len=safe_text_len(text),
             mode=mode,
         )
-        # 429 guarantees Telegram did NOT execute the send; safe to retry.
+        # 429 guarantees the current request was NOT executed; safe to retry
+        # only when no earlier chunk has an unknown delivery outcome.
         return ChannelPostOutcome("retryable_failure", err_name)
     except (TimedOut, TelegramError) as exc:
         err_name = safe_error_type(exc)
+        delivery_session.mark_uncertain(err_name)
         _channel_event(
             runtime,
             stage="delivery",
@@ -2376,20 +2978,27 @@ async def _emit(
         # server-side; never report as completed and never blind-resend.
         return ChannelPostOutcome("uncertain_delivery", err_name)
     else:
-        if outcome == "gated":
-            return ChannelPostOutcome("expired", "gated")
-        if outcome == "stale_edit":
-            _channel_event(
+        if outcome in {
+            "gated",
+            "stale_edit",
+            "aborted",
+            "lease_invalid",
+            "persist_failed",
+            "unknown_cap_reached",
+            "delivery_unknown_blocked",
+            "uncertain_delivery",
+            "expired",
+        }:
+            return _outcome_for_pre_send_reject(
                 runtime,
-                stage="skipped",
-                reason="stale_edit_before_delivery",
+                reject_reason=outcome,
                 message=message,
                 chat_id=chat_id,
                 is_edit=is_edit,
-                text_len=safe_text_len(text),
+                text=text,
                 mode=mode,
+                operation=delivery_session.operation,
             )
-            return ChannelPostOutcome("already_handled", "stale_edit_before_delivery")
         _channel_event(
             runtime,
             stage="delivery",
@@ -2418,17 +3027,25 @@ async def _emit_unchecked(
     text: str,
     parse_mode: str | None,
     mode: str,
+    delivery_session: _DeliverySession | None = None,
 ) -> str:
     """Deliver one translation, then remember its reply chunks for later edits.
 
     New post: send one or more in-thread replies and remember their IDs.
     Edit: update those remembered replies in place, add continuation chunks,
-    or delete stale extras. On the edit path, a "message is not modified"
-    error is the dedup ideal (identical re-translation) and is a silent no-op.
-    An HTML edit Telegram rejects re-raises so the caller's plain fallback
-    runs. A failed plain edit (reply deleted / uneditable) is swallowed; an
-    edit must never crash the listener or leave a duplicate.
+    or delete stale extras. Every Bot API call passes through the unified
+    ``delivery_session.prepare_send`` hook.
     """
+    if delivery_session is None:
+        delivery_session = _default_delivery_session(
+            context,
+            reply_index=reply_index,
+            message=message,
+            chat_id=chat_id,
+            chat_type=chat_type,
+            is_edit=is_edit,
+            edit_work_token=edit_work_token,
+        )
     chunks, delivery_parse_mode, delivery_mode = _channel_delivery_chunks(
         text, parse_mode, mode
     )
@@ -2445,15 +3062,6 @@ async def _emit_unchecked(
                         redact_id(existing_reply_id),
                     )
                     return "stale_edit"
-                if not _passes_final_delivery_gate(
-                    context,
-                    message=message,
-                    chat_id=chat_id,
-                    is_edit=True,
-                    text=text,
-                    mode=delivery_mode,
-                ):
-                    return "gated"
                 existing_reply_ids = reply_index.get_many(chat_id, message.message_id)
                 if not existing_reply_ids and existing_reply_id is not None:
                     existing_reply_ids = (existing_reply_id,)
@@ -2467,6 +3075,7 @@ async def _emit_unchecked(
                     chat_id=chat_id,
                     parse_mode=delivery_parse_mode,
                     mode=delivery_mode,
+                    delivery_session=delivery_session,
                 )
         existing_reply_ids = (
             reply_index.get_many(chat_id, message.message_id)
@@ -2475,15 +3084,6 @@ async def _emit_unchecked(
         )
         if not existing_reply_ids and existing_reply_id is not None:
             existing_reply_ids = (existing_reply_id,)
-        if not _passes_final_delivery_gate(
-            context,
-            message=message,
-            chat_id=chat_id,
-            is_edit=True,
-            text=text,
-            mode=delivery_mode,
-        ):
-            return "gated"
         return await _edit_reply_chunks(
             context,
             reply_index=reply_index,
@@ -2494,22 +3094,22 @@ async def _emit_unchecked(
             chat_id=chat_id,
             parse_mode=delivery_parse_mode,
             mode=delivery_mode,
+            delivery_session=delivery_session,
         )
 
     reply_message_ids = []
     for index, chunk in enumerate(chunks):
-        if not _passes_final_delivery_gate(
-            context,
-            message=message,
-            chat_id=chat_id,
-            is_edit=False,
-            text=chunk,
-            mode=delivery_mode,
-        ):
-            return "gated"
         chunk_parse_mode = delivery_parse_mode
         chunk_text = chunk
         chunk_mode = delivery_mode
+        ok, reject_reason = delivery_session.prepare_send(
+            action="send",
+            text=chunk_text,
+            mode=chunk_mode,
+            expected_chunks=len(chunks),
+        )
+        if not ok:
+            return reject_reason
         try:
             sent_message = await send_with_flood_retry(
                 lambda: message.reply_text(
@@ -2517,45 +3117,40 @@ async def _emit_unchecked(
                     parse_mode=chunk_parse_mode,
                     reply_to_message_id=message.message_id,
                 ),
-                retry_gate=lambda: _passes_final_delivery_gate(
-                    context,
-                    message=message,
-                    chat_id=chat_id,
-                    is_edit=False,
+                retry_gate=lambda: delivery_session.prepare_send(
+                    action="send",
                     text=chunk_text,
                     mode=chunk_mode,
-                ),
+                    expected_chunks=len(chunks),
+                )[0],
             )
         except BadRequest:
             if chunk_parse_mode == "HTML" and index > 0:
-                # Earlier chunks already delivered; recheck volatile delivery
-                # authorization/freshness before degrading this chunk to plain.
+                # Earlier chunks already delivered; run the unified pre-send
+                # hook before degrading this chunk to plain.
                 chunk_text = strip_telegram_html(chunk)
                 chunk_parse_mode = None
                 chunk_mode = "plain-after-badrequest"
-                if not _passes_final_delivery_gate(
-                    context,
-                    message=message,
-                    chat_id=chat_id,
-                    is_edit=False,
+                ok_fb, reject_fb = delivery_session.prepare_send(
+                    action="send",
                     text=chunk_text,
                     mode=chunk_mode,
-                ):
-                    return "gated"
+                    expected_chunks=len(chunks),
+                )
+                if not ok_fb:
+                    return reject_fb
                 sent_message = await send_with_flood_retry(
                     lambda: message.reply_text(
                         chunk_text,
                         parse_mode=None,
                         reply_to_message_id=message.message_id,
                     ),
-                    retry_gate=lambda: _passes_final_delivery_gate(
-                        context,
-                        message=message,
-                        chat_id=chat_id,
-                        is_edit=False,
+                    retry_gate=lambda: delivery_session.prepare_send(
+                        action="send",
                         text=chunk_text,
                         mode=chunk_mode,
-                    ),
+                        expected_chunks=len(chunks),
+                    )[0],
                 )
             else:
                 raise
@@ -2626,9 +3221,19 @@ async def _edit_reply_chunks(
     chat_id: int | None,
     parse_mode: str | None,
     mode: str,
+    delivery_session: _DeliverySession | None = None,
 ) -> str:
     if chat_id is None or not existing_reply_ids:
         return "edit_target_unavailable"
+    if delivery_session is None:
+        delivery_session = _default_delivery_session(
+            context,
+            reply_index=reply_index,
+            message=message,
+            chat_id=chat_id,
+            chat_type=chat_type,
+            is_edit=True,
+        )
     remembered_reply_ids: list[int] = []
     # Ids kept tracked only because their delete failed. Collected apart from
     # freshly updated/sent chunk ids and appended at the very end: splicing
@@ -2639,15 +3244,14 @@ async def _edit_reply_chunks(
     remaining_reply_ids = list(existing_reply_ids)
     for chunk_index, chunk in enumerate(chunks):
         while remaining_reply_ids:
-            if not _passes_final_delivery_gate(
-                context,
-                message=message,
-                chat_id=chat_id,
-                is_edit=True,
+            ok, reject_reason = delivery_session.prepare_send(
+                action="edit",
                 text=chunk,
                 mode=mode,
-            ):
-                return "gated"
+                expected_chunks=len(chunks),
+            )
+            if not ok:
+                return reject_reason
             reply_message_id = remaining_reply_ids.pop(0)
             edit_result = await _edit_existing_reply(
                 context,
@@ -2658,6 +3262,8 @@ async def _edit_reply_chunks(
                 chat_id=chat_id,
                 parse_mode=parse_mode,
                 mode=mode,
+                expected_chunks=len(chunks),
+                delivery_session=delivery_session,
             )
             if edit_result == "applied":
                 remembered_reply_ids.append(reply_message_id)
@@ -2672,6 +3278,7 @@ async def _edit_reply_chunks(
                     message=message,
                     chat_id=chat_id,
                     reply_message_ids=(reply_message_id,),
+                    delivery_session=delivery_session,
                 )
                 stale_extra_ids.extend(failed_delete_ids)
                 continue
@@ -2690,6 +3297,7 @@ async def _edit_reply_chunks(
                     message=message,
                     chat_id=chat_id,
                     reply_message_ids=prune_ids,
+                    delivery_session=delivery_session,
                 )
                 if failed_delete_ids:
                     reply_index.remember_many(
@@ -2699,29 +3307,26 @@ async def _edit_reply_chunks(
                     reply_index.forget(chat_id, message.message_id)
                 return "edit_target_unavailable"
         else:
-            if not _passes_final_delivery_gate(
-                context,
-                message=message,
-                chat_id=chat_id,
-                is_edit=True,
+            ok, reject_reason = delivery_session.prepare_send(
+                action="send",
                 text=chunk,
                 mode=mode,
-            ):
-                return "gated"
+                expected_chunks=len(chunks),
+            )
+            if not ok:
+                return reject_reason
             sent_message = await send_with_flood_retry(
                 lambda: message.reply_text(
                     chunk,
                     parse_mode=parse_mode,
                     reply_to_message_id=message.message_id,
                 ),
-                retry_gate=lambda: _passes_final_delivery_gate(
-                    context,
-                    message=message,
-                    chat_id=chat_id,
-                    is_edit=True,
+                retry_gate=lambda: delivery_session.prepare_send(
+                    action="send",
                     text=chunk,
                     mode=mode,
-                ),
+                    expected_chunks=len(chunks),
+                )[0],
             )
             reply_message_id = getattr(sent_message, "message_id", None)
             if reply_message_id is not None:
@@ -2747,6 +3352,7 @@ async def _edit_reply_chunks(
             message=message,
             chat_id=chat_id,
             reply_message_ids=tuple(remaining_reply_ids),
+            delivery_session=delivery_session,
         )
         stale_extra_ids.extend(failed_delete_ids)
     if remembered_reply_ids or stale_extra_ids:
@@ -2770,58 +3376,69 @@ async def _delete_reply_chunks(
     message,
     chat_id: int,
     reply_message_ids: tuple[int, ...],
+    delivery_session: _DeliverySession | None = None,
 ) -> tuple[int, ...]:
-    failed_reply_message_ids = []
-    for index, reply_message_id in enumerate(reply_message_ids):
-        if not _passes_final_delivery_gate(
+    owned_session = delivery_session is None
+    if delivery_session is None:
+        reply_index = context.application.bot_data[CHANNEL_REPLY_INDEX_KEY]
+        delivery_session = _default_delivery_session(
             context,
+            reply_index=reply_index,
             message=message,
             chat_id=chat_id,
+            chat_type="supergroup",
             is_edit=True,
-            text="",
-            mode="edit-delete",
-        ):
-            failed_reply_message_ids.extend(reply_message_ids[index:])
-            break
-        try:
-            await send_with_flood_retry(
-                lambda: context.bot.delete_message(
-                    chat_id=chat_id,
-                    message_id=reply_message_id,
-                ),
-                retry_gate=lambda: _passes_final_delivery_gate(
-                    context,
-                    message=message,
-                    chat_id=chat_id,
-                    is_edit=True,
-                    text="",
-                    mode="edit-delete",
-                ),
+        )
+    failed_reply_message_ids = []
+    try:
+        for index, reply_message_id in enumerate(reply_message_ids):
+            ok, _reject = delivery_session.prepare_send(
+                action="delete",
+                text="",
+                mode="edit-delete",
             )
-        except BadRequest as exc:
-            if _delete_error_means_already_gone(exc):
+            if not ok:
+                failed_reply_message_ids.extend(reply_message_ids[index:])
+                break
+            try:
+                await send_with_flood_retry(
+                    lambda: context.bot.delete_message(
+                        chat_id=chat_id,
+                        message_id=reply_message_id,
+                    ),
+                    retry_gate=lambda: delivery_session.prepare_send(
+                        action="delete",
+                        text="",
+                        mode="edit-delete",
+                    )[0],
+                )
+            except BadRequest as exc:
+                if _delete_error_means_already_gone(exc):
+                    LOGGER.info(
+                        "channel edit extra chunk already gone "
+                        "incoming_message=%s reply_message=%s",
+                        redact_id(message.message_id),
+                        redact_id(reply_message_id),
+                    )
+                    continue
+                failed_reply_message_ids.append(reply_message_id)
                 LOGGER.info(
-                    "channel edit extra chunk already gone "
+                    "channel edit extra chunk delete skipped "
                     "incoming_message=%s reply_message=%s",
                     redact_id(message.message_id),
                     redact_id(reply_message_id),
                 )
-                continue
-            failed_reply_message_ids.append(reply_message_id)
-            LOGGER.info(
-                "channel edit extra chunk delete skipped "
-                "incoming_message=%s reply_message=%s",
-                redact_id(message.message_id),
-                redact_id(reply_message_id),
-            )
-        except TelegramError:
-            failed_reply_message_ids.append(reply_message_id)
-            LOGGER.info(
-                "channel edit extra chunk delete skipped "
-                "incoming_message=%s reply_message=%s",
-                redact_id(message.message_id),
-                redact_id(reply_message_id),
-            )
+            except TelegramError:
+                failed_reply_message_ids.append(reply_message_id)
+                LOGGER.info(
+                    "channel edit extra chunk delete skipped "
+                    "incoming_message=%s reply_message=%s",
+                    redact_id(message.message_id),
+                    redact_id(reply_message_id),
+                )
+    finally:
+        if owned_session:
+            delivery_session.finish_clean()
     return tuple(failed_reply_message_ids)
 
 
@@ -2840,6 +3457,8 @@ async def _edit_existing_reply(
     chat_id: int | None,
     parse_mode: str | None,
     mode: str,
+    expected_chunks: int | None = None,
+    delivery_session: _DeliverySession | None = None,
 ) -> Literal["applied", "gone", "uneditable"]:
     """Edit one tracked reply in place.
 
@@ -2848,10 +3467,26 @@ async def _edit_existing_reply(
     exists but rejects the edit (it must be deleted, or it stays visible
     with stale text while no longer tracked - an orphan).
     """
+    if delivery_session is not None:
+        retry_gate = lambda: delivery_session.prepare_send(  # noqa: E731
+            action="edit",
+            text=text,
+            mode=mode,
+            expected_chunks=expected_chunks,
+        )[0]
+    else:
+        retry_gate = lambda: _passes_final_delivery_gate(  # noqa: E731
+            context,
+            message=message,
+            chat_id=chat_id,
+            is_edit=True,
+            text=text,
+            mode=mode,
+        )
     try:
         # The flood sleep here runs inside edit_delivery_lock; a newer edit
         # queues behind it and re-checks is_latest_edit after acquiring, so
-        # only the volatile freshness/authorization gates need rechecking.
+        # the unified hook re-validates freshness, auth, lease & version.
         await send_with_flood_retry(
             lambda: context.bot.edit_message_text(
                 text=text,
@@ -2859,14 +3494,7 @@ async def _edit_existing_reply(
                 message_id=existing_reply_id,
                 parse_mode=parse_mode,
             ),
-            retry_gate=lambda: _passes_final_delivery_gate(
-                context,
-                message=message,
-                chat_id=chat_id,
-                is_edit=True,
-                text=text,
-                mode=mode,
-            ),
+            retry_gate=retry_gate,
         )
     except BadRequest as exc:
         lowered = str(exc).lower()
@@ -2950,6 +3578,29 @@ class _QueuedChannelMessage:
         )
 
 
+async def resend_unknown_channel_post(
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    chat_id: int,
+    chat_type: str,
+    target_message,
+) -> ChannelPostOutcome:
+    """Admin-explicit resend for a post currently tracked as DELIVERY_UNKNOWN."""
+    update = SimpleNamespace(
+        update_id=None,
+        effective_message=target_message,
+        effective_chat=SimpleNamespace(id=chat_id, type=chat_type),
+        effective_user=None,
+    )
+    resend_ctx = SimpleNamespace(
+        args=[],
+        bot=context.bot,
+        application=context.application,
+        _explicit_unknown_resend=True,
+    )
+    return await _handle_channel_post(update, resend_ctx)
+
+
 async def execute_queued_channel_task(
     application, task: ChannelTask
 ) -> TaskExecutionOutcome:
@@ -2976,6 +3627,7 @@ async def execute_queued_channel_task(
         bot=application.bot,
         application=application,
         _from_channel_queue=True,
+        _queue_lease_id=task.lease_id,
         _queue_expires_at=task.expires_at,
         _queue_clock=clock,
     )
@@ -2988,5 +3640,7 @@ async def execute_queued_channel_task(
         return TaskExecutionOutcome("retry", outcome.reason)
     if outcome.kind == "uncertain_delivery":
         # Never swallow TimedOut/unknown delivery as completed and never blind-resend.
-        return TaskExecutionOutcome("failed", f"delivery_uncertain:{outcome.reason}")
+        return TaskExecutionOutcome(
+            "delivery_unknown", outcome.reason or "delivery_uncertain"
+        )
     return TaskExecutionOutcome("failed", outcome.reason or "permanent_skip")

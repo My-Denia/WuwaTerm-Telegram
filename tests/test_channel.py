@@ -4594,7 +4594,7 @@ def test_channel_non_abort_conditions_and_external_cancel_preserve_invariants(
                 update_id=600,
                 message_date_ts=now.timestamp(),
                 length_limit=4096,
-                state=ChannelTaskState.IN_FLIGHT,
+                state=ChannelTaskState.TRANSLATING,
                 attempts=1,
                 created_at=now.timestamp(),
                 updated_at=now.timestamp(),
@@ -5112,3 +5112,131 @@ def test_channel_operation_budget_cancel_invokes_callback_strictly_once(monkeypa
     assert sim_hits[0] == 1
     unsub()
     assert sim.cancel_callback_count == 0
+
+
+def test_t2_direct_cancel_during_delivering_records_unknown_before_finally(
+    monkeypatch, sample_db
+):
+    from wuwaterm_telegram.channel import _handle_channel_post
+    from wuwaterm_telegram.channel_queue import ChannelTaskQueue
+    from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
+
+    calls = []
+    enable_mock_llm(monkeypatch, calls, lambda _t, _l: "Translated.")
+    started_send = asyncio.Event()
+
+    class _HangingReplyMessage(FakeMessage):
+        async def reply_text(self, text: str, **kwargs):
+            started_send.set()
+            await asyncio.sleep(10.0)
+            return SimpleNamespace(message_id=9999)
+
+    async def exercise():
+        queue = ChannelTaskQueue(post_max_age_seconds=86400.0)
+        ctx = make_context(sample_db)
+        ctx.application.bot_data[CHANNEL_QUEUE_KEY] = queue
+        now = datetime.now(timezone.utc)
+        msg = _HangingReplyMessage(message_id=8200, text=CN_TEXT, date=now)
+        upd = SimpleNamespace(
+            update_id=8200,
+            effective_message=msg,
+            effective_chat=SimpleNamespace(id=-2001, type="supergroup"),
+            effective_user=None,
+        )
+        orig_task = asyncio.create_task(_handle_channel_post(upd, ctx))
+        await asyncio.wait_for(started_send.wait(), timeout=2.0)
+
+        # An edit waits on reply_index.wait_in_flight while original is DELIVERING.
+        edit_upd, edit_msg = channel_update(
+            text="今汐编辑后的新版本内容",
+            message_id=8200,
+            update_id=8201,
+            date=now,
+            edit_date=now,
+        )
+        edit_task = asyncio.create_task(_handle_channel_post(edit_upd, ctx))
+        await asyncio.sleep(0.05)
+
+        orig_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await orig_task
+
+        edit_outcome = await asyncio.wait_for(edit_task, timeout=2.0)
+        assert queue.has_delivery_unknown(-2001, 8200) is True
+        assert edit_outcome.kind == "uncertain_delivery"
+        assert edit_outcome.reason == "delivery_unknown_blocked"
+        assert edit_msg.replies == []
+
+    asyncio.run(exercise())
+
+
+def test_t2_unified_pre_send_hook_enforces_lease_and_delete_gate(
+    monkeypatch, sample_db
+):
+    import time
+    from wuwaterm_telegram.channel import _delete_reply_chunks, execute_queued_channel_task
+    from wuwaterm_telegram.channel_queue import ChannelTaskQueue
+    from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
+
+    calls = []
+    enable_mock_llm(monkeypatch, calls, lambda _t, _l: "Translated.")
+
+    # 1. Lease invalidated before Bot API call -> 0 sends.
+    now = [time.time()]
+    queue = ChannelTaskQueue(
+        base_backoff_seconds=0.0,
+        ttl_seconds=300.0,
+        post_max_age_seconds=86400.0,
+        clock=lambda: now[0],
+    )
+    bot = FakeBot()
+    ctx = make_context(sample_db, bot=bot)
+    ctx.application.bot = bot
+    ctx.application.bot_data[CHANNEL_QUEUE_KEY] = queue
+    task = queue.enqueue(
+        chat_id=-2001,
+        message_id=8210,
+        chat_type="supergroup",
+        plain=CN_TEXT,
+        html=None,
+        is_edit=False,
+        update_id=8210,
+        message_date_ts=now[0],
+        length_limit=4096,
+        reason="timeout",
+        initial_delay_seconds=0.0,
+    )
+    assert task is not None
+    leased = queue.lease_due(now=now[0])
+    assert leased is task
+    # Invalidate lease before delivery starts: caller holds stale lease_id while
+    # queue moved on to a newer lease.
+    from dataclasses import replace as dc_replace
+
+    stale_task = dc_replace(leased, lease_id=(leased.lease_id or 0) + 999)
+    outcome = asyncio.run(execute_queued_channel_task(ctx.application, stale_task))
+    assert outcome.status == "expired"
+    assert outcome.reason == "lease_invalid"
+    assert bot.sent_messages == []
+
+    # 2. _delete_reply_chunks goes through the same unified pre-send hook (unknown cap blocks delete).
+    cap_queue = ChannelTaskQueue(
+        post_max_age_seconds=86400.0,
+        unknown_max_size=1,
+        clock=lambda: now[0],
+    )
+    cap_queue.mark_delivery_unknown(
+        -2001, 8299, reason="TimedOut", message_date_ts=now[0], now=now[0]
+    )
+    ctx.application.bot_data[CHANNEL_QUEUE_KEY] = cap_queue
+    msg_del = FakeMessage(message_id=8211, text=CN_TEXT, date=datetime.now(timezone.utc))
+    failed_ids = asyncio.run(
+        _delete_reply_chunks(
+            ctx,
+            message=msg_del,
+            chat_id=-2001,
+            reply_message_ids=(9501, 9502),
+        )
+    )
+    assert failed_ids == (9501, 9502)
+    assert bot.deleted_messages == []

@@ -1,34 +1,33 @@
-"""Bounded, recoverable channel translation retry queue with strict privacy bounds.
+"""Bounded, recoverable channel translation retry queue with five-stage delivery tracking.
 
-Explicit task state machine:
-    pending -> in_flight -> completed
-                         -> pending (exponential backoff while attempts < max_attempts & not expired)
-                         -> failed  (non-retryable, uncertain delivery, or max_attempts exhausted)
-                         -> expired (past queue deadline)
-    pending -> expired (past queue deadline)
-    in_flight -> expired (past queue deadline)
+Explicit single-enum task/delivery state machine:
+    pending -> translating -> delivering -> completed
+                                         -> delivery_unknown (never auto-resent)
+                           -> pending    (cancel during translating, or backoff retry)
+            -> failed / expired          (terminal task states)
+    delivering -> pending                (explicit 429 RetryAfter when no prior chunk is unknown)
 
-Version ordering & in-flight merge invariants:
-- An older ``update_id`` never overwrites a newer queued or in-flight version.
-- A newer edit arriving while the same ``(chat_id, message_id)`` is in flight
-  is retained in a bounded per-post supersede slot and promoted to ``pending``
-  as soon as the in-flight execution settles.
-
-Deadline separation:
-- Queue TTL (``ttl_seconds``) is measured from enqueue time.
-- Post age limit (``post_max_age_seconds``, e.g. 24h) is measured from
-  ``message_date_ts`` and kept strictly separate from queue TTL so a post
-  older than ``ttl_seconds`` but still within its 24h replay window is not
-  immediately expired upon enqueue.
-- Pending, in-flight, supersede slots, persistence, and delivery gates share
-  the same queue deadline (``expires_at``).
+Write-ahead delivery durability & crash recovery:
+- When disk persistence is enabled, ``_persist()`` returns ``bool`` and
+  ``DELIVERING`` must be persisted BEFORE the first Bot API call; if saving
+  fails, nothing is sent.
+- Disk schema stays at ``QUEUE_SCHEMA_VERSION = 1``:
+  - ``tasks`` stores only ``pending`` and ``translating`` tasks.
+  - ``deliveries`` stores ``delivering`` and ``delivery_unknown`` records
+    without message text (chat/message metadata, reason, expiry).
+  - ``supersede`` keeps newer edits arriving while a post is active; on
+    recovery, unknown delivery records are checked before promoting edits.
+  - Legacy ``in_flight`` entries without proof of full delivery in reply index
+    transition to ``delivery_unknown`` on load.
 
 Privacy & self-hosting invariants:
 - Pure in-memory bounded queue by default (``storage_path=None``).
 - Optional disk persistence requires explicit opt-in, writes atomically with
-  ``0o600`` permissions, enforces ``ttl_seconds`` and ``max_size``, and wipes
-  message text immediately on completion, failure, or expiration.
-- Message text is NEVER written to logs or ``/status`` diagnostics.
+  ``0o600`` permissions, enforces ``ttl_seconds``, ``max_size``, and a separate
+  ``unknown_max_size`` cap (never evicting valid unknown records), and wipes
+  message text immediately on completion, failure, unknown transition, or
+  expiration.
+- Message text is NEVER stored in unknown records or written to logs / ``/status``.
 """
 
 from __future__ import annotations
@@ -43,9 +42,12 @@ import os
 from pathlib import Path
 import tempfile
 import time
-from typing import Awaitable, Callable
+from typing import TYPE_CHECKING, Awaitable, Callable
 
 from wuwaterm.logging_utils import redact_id, safe_error_type
+
+if TYPE_CHECKING:
+    from .channel_reply_index import ChannelReplyIndex
 
 
 LOGGER = logging.getLogger(__name__)
@@ -56,12 +58,17 @@ DEFAULT_QUEUE_MAX_ATTEMPTS = 5
 DEFAULT_QUEUE_BASE_BACKOFF_SECONDS = 5.0
 DEFAULT_QUEUE_MAX_BACKOFF_SECONDS = 120.0
 DEFAULT_QUEUE_POLL_INTERVAL_SECONDS = 1.0
+DEFAULT_DELIVERY_UNKNOWN_MAX_SIZE = 256
+# Must stay strictly shorter than Docker's default 10s stop grace period.
+DEFAULT_SHUTDOWN_DELIVERY_GRACE_SECONDS = 5.0
 
 
 class ChannelTaskState(str, Enum):
     PENDING = "pending"
-    IN_FLIGHT = "in_flight"
+    TRANSLATING = "translating"
+    DELIVERING = "delivering"
     COMPLETED = "completed"
+    DELIVERY_UNKNOWN = "delivery_unknown"
     FAILED = "failed"
     EXPIRED = "expired"
 
@@ -94,6 +101,40 @@ class ChannelTask:
         return (self.chat_id, self.message_id)
 
 
+@dataclass
+class DeliveryRecord:
+    """Body-free write-ahead delivery / unknown-outcome record."""
+
+    chat_id: int
+    message_id: int
+    state: ChannelTaskState  # DELIVERING or DELIVERY_UNKNOWN
+    is_edit: bool
+    update_id: int | None
+    message_date_ts: float | None
+    recorded_at: float
+    updated_at: float
+    expires_at: float
+    reason: str = ""
+    expected_chunks: int | None = None
+    lease_id: int | None = None
+    source: str = "queue"  # "queue" | "direct" | "legacy_in_flight"
+    chat_type: str = "supergroup"
+    length_limit: int = 4096
+
+    @property
+    def post_key(self) -> tuple[int, int]:
+        return (self.chat_id, self.message_id)
+
+
+@dataclass(frozen=True)
+class DeliveryStartResult:
+    """Outcome of the write-ahead ``begin_delivery`` gate."""
+
+    ok: bool
+    reason: str = ""
+    record: DeliveryRecord | None = None
+
+
 @dataclass(frozen=True)
 class ChannelQueueStats:
     """Privacy-safe aggregate counters for /status."""
@@ -106,13 +147,22 @@ class ChannelQueueStats:
     superseded: int
     dropped_overflow: int
     persistence_enabled: bool
+    translating: int = 0
+    delivering: int = 0
+    delivery_unknown: int = 0
+    unknown_cap: int = DEFAULT_DELIVERY_UNKNOWN_MAX_SIZE
+    unknown_full: bool = False
+    unknown_reasons: tuple[tuple[str, int], ...] = ()
+    dropped_unknown_cap: int = 0
+    persist_failures: int = 0
+    last_persist_ok: bool | None = None
 
 
 @dataclass(frozen=True)
 class TaskExecutionOutcome:
     """Result returned by a queue consumer callback."""
 
-    status: str  # "completed" | "retry" | "failed" | "expired"
+    status: str  # "completed" | "retry" | "delivery_unknown" | "failed" | "expired"
     reason: str = ""
 
 
@@ -134,7 +184,7 @@ def _wipe_task(task: ChannelTask, terminal_state: ChannelTaskState) -> None:
 
 
 class ChannelTaskQueue:
-    """Bounded, deduplicating, version-ordered, backoff-retryable channel queue."""
+    """Bounded, deduplicating, version-ordered, crash-safe channel queue."""
 
     def __init__(
         self,
@@ -145,7 +195,10 @@ class ChannelTaskQueue:
         max_attempts: int = DEFAULT_QUEUE_MAX_ATTEMPTS,
         base_backoff_seconds: float = DEFAULT_QUEUE_BASE_BACKOFF_SECONDS,
         max_backoff_seconds: float = DEFAULT_QUEUE_MAX_BACKOFF_SECONDS,
+        unknown_max_size: int = DEFAULT_DELIVERY_UNKNOWN_MAX_SIZE,
+        shutdown_delivery_grace_seconds: float = DEFAULT_SHUTDOWN_DELIVERY_GRACE_SECONDS,
         storage_path: str | Path | None = None,
+        reply_index: ChannelReplyIndex | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         if max_size < 1:
@@ -160,6 +213,10 @@ class ChannelTaskQueue:
             raise ValueError("base_backoff_seconds must be non-negative")
         if max_backoff_seconds < base_backoff_seconds:
             raise ValueError("max_backoff_seconds must be >= base_backoff_seconds")
+        if unknown_max_size < 1:
+            raise ValueError("unknown_max_size must be at least 1")
+        if shutdown_delivery_grace_seconds <= 0:
+            raise ValueError("shutdown_delivery_grace_seconds must be positive")
 
         self.max_size = max_size
         self.ttl_seconds = float(ttl_seconds)
@@ -169,19 +226,29 @@ class ChannelTaskQueue:
         self.max_attempts = max_attempts
         self.base_backoff_seconds = float(base_backoff_seconds)
         self.max_backoff_seconds = float(max_backoff_seconds)
+        self.unknown_max_size = unknown_max_size
+        self.shutdown_delivery_grace_seconds = float(shutdown_delivery_grace_seconds)
         self.storage_path = Path(storage_path) if storage_path is not None else None
+        self._reply_index = reply_index
         self._clock = clock
 
         self._tasks: dict[tuple[int, int], ChannelTask] = {}
-        # Newer edits arriving while a post is IN_FLIGHT wait here until the
-        # active execution settles, then promote immediately to PENDING.
+        # Newer edits arriving while a post is active wait here until the
+        # active execution settles, then promote immediately to PENDING unless
+        # blocked by a DELIVERY_UNKNOWN record.
         self._pending_supersede: dict[tuple[int, int], ChannelTask] = {}
+        # Body-free records for active DELIVERING and retained DELIVERY_UNKNOWN posts.
+        self._deliveries: dict[tuple[int, int], DeliveryRecord] = {}
         self._counts: Counter[str] = Counter()
+        self._persist_failures = 0
+        self._last_persist_ok: bool | None = None
         self._next_lease_id = 0
         self._wakeup = asyncio.Event()
         self._expiry_wakeup = asyncio.Event()
         self._worker_task: asyncio.Task | None = None
         self._sweeper_task: asyncio.Task | None = None
+        self._active_exec_task: asyncio.Task[TaskExecutionOutcome] | None = None
+        self._active_exec_item: tuple[ChannelTask, int | None] | None = None
         self._stop_requested = False
         self._stopped = False
         self._stop_lock = asyncio.Lock()
@@ -199,6 +266,13 @@ class ChannelTaskQueue:
             self.base_backoff_seconds * (2**exponent),
         )
 
+    def _post_horizon_seconds(self) -> float:
+        return (
+            self.post_max_age_seconds
+            if self.post_max_age_seconds is not None
+            else self.ttl_seconds
+        )
+
     def _compute_deadline(
         self, now: float, message_date_ts: float | None
     ) -> float | None:
@@ -210,6 +284,460 @@ class ChannelTaskQueue:
                 return None
             deadline = min(deadline, post_deadline)
         return deadline
+
+    def _compute_delivery_expiry(
+        self, now: float, message_date_ts: float | None
+    ) -> float:
+        """Compute unknown-record retention horizon (post validity window)."""
+        horizon = self._post_horizon_seconds()
+        if message_date_ts is not None:
+            return message_date_ts + horizon
+        return now + horizon
+
+    def _reply_index_proves_complete(
+        self,
+        reply_index: ChannelReplyIndex | None,
+        *,
+        chat_id: int,
+        message_id: int,
+        is_edit: bool,
+        expected_chunks: int | None,
+        now: float,
+    ) -> bool:
+        """True iff ``reply_index`` conclusively proves all chunks were delivered.
+
+        An existing reply ID NEVER proves that a subsequent edit succeeded.
+        Partial chunks never prove the next chunk was not sent.
+        """
+        if is_edit or reply_index is None:
+            return False
+        reply_ids = reply_index.get_many(chat_id, message_id, now=now)
+        if not reply_ids:
+            return False
+        if reply_index.is_partial_delivery(chat_id, message_id, now=now):
+            return False
+        if expected_chunks is not None and len(reply_ids) < expected_chunks:
+            return False
+        return True
+
+    def reconcile_with_reply_index(
+        self,
+        reply_index: ChannelReplyIndex,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """Reconcile recovered delivery records against ``reply_index``."""
+        self._reply_index = reply_index
+        now = self._clock() if now is None else now
+        changed = False
+        for key, rec in list(self._deliveries.items()):
+            if rec.expires_at <= now:
+                self._deliveries.pop(key, None)
+                changed = True
+                continue
+            if self._reply_index_proves_complete(
+                reply_index,
+                chat_id=rec.chat_id,
+                message_id=rec.message_id,
+                is_edit=rec.is_edit,
+                expected_chunks=rec.expected_chunks,
+                now=now,
+            ):
+                self._deliveries.pop(key, None)
+                self._counts["completed"] += 1
+                changed = True
+                LOGGER.info(
+                    "channel_queue action=reconciled_completed chat=%s message=%s",
+                    redact_id(rec.chat_id),
+                    redact_id(rec.message_id),
+                )
+        if changed:
+            self._persist(now=now)
+        return changed
+
+    def is_unknown_cap_reached(
+        self,
+        *,
+        chat_id: int | None = None,
+        message_id: int | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """True when unknown/delivering slots are full and cannot accept a new post."""
+        now = self._clock() if now is None else now
+        self.prune_expired(now=now)
+        if chat_id is not None and message_id is not None:
+            if (chat_id, message_id) in self._deliveries:
+                return False
+        return len(self._deliveries) >= self.unknown_max_size
+
+    def has_delivery_unknown(
+        self, chat_id: int, message_id: int, *, now: float | None = None
+    ) -> bool:
+        return self.get_delivery_unknown(chat_id, message_id, now=now) is not None
+
+    def get_delivery_unknown(
+        self, chat_id: int, message_id: int, *, now: float | None = None
+    ) -> DeliveryRecord | None:
+        now = self._clock() if now is None else now
+        key = (chat_id, message_id)
+        rec = self._deliveries.get(key)
+        if rec is None:
+            return None
+        if rec.expires_at <= now:
+            self._deliveries.pop(key, None)
+            self._persist(now=now)
+            return None
+        if rec.state != ChannelTaskState.DELIVERY_UNKNOWN:
+            return None
+        return rec
+
+    def get_delivery_record(
+        self, chat_id: int, message_id: int, *, now: float | None = None
+    ) -> DeliveryRecord | None:
+        now = self._clock() if now is None else now
+        key = (chat_id, message_id)
+        rec = self._deliveries.get(key)
+        if rec is None:
+            return None
+        if rec.expires_at <= now:
+            self._deliveries.pop(key, None)
+            self._persist(now=now)
+            return None
+        return rec
+
+    def list_delivery_unknown(
+        self, *, chat_id: int | None = None, now: float | None = None
+    ) -> list[DeliveryRecord]:
+        """Return active body-free DELIVERY_UNKNOWN records for admin inspection."""
+        now = self._clock() if now is None else now
+        self.prune_expired(now=now)
+        records = [
+            rec
+            for rec in self._deliveries.values()
+            if rec.state == ChannelTaskState.DELIVERY_UNKNOWN
+            and (chat_id is None or rec.chat_id == chat_id)
+        ]
+        records.sort(key=lambda r: (r.recorded_at, r.chat_id, r.message_id))
+        return records
+
+    def discard_delivery_unknown(
+        self, chat_id: int, message_id: int, *, now: float | None = None
+    ) -> tuple[bool, str]:
+        """Admin-explicit discard of one DELIVERY_UNKNOWN record (fail-closed)."""
+        now = self._clock() if now is None else now
+        self.prune_expired(now=now)
+        key = (chat_id, message_id)
+        rec = self._deliveries.get(key)
+        if rec is None or rec.state != ChannelTaskState.DELIVERY_UNKNOWN:
+            return False, "not_found"
+        self._deliveries.pop(key, None)
+        if not self._persist(now=now):
+            self._deliveries[key] = rec
+            return False, "persist_failed"
+        LOGGER.info(
+            "channel_queue action=admin_discard_unknown chat=%s message=%s",
+            redact_id(chat_id),
+            redact_id(message_id),
+        )
+        return True, "discarded"
+
+    def is_delivery_lease_valid(
+        self,
+        chat_id: int,
+        message_id: int,
+        *,
+        lease_id: int | None,
+        now: float | None = None,
+    ) -> bool:
+        """Verify that a queued task still holds its active lease before sending."""
+        if lease_id is None:
+            return True
+        now = self._clock() if now is None else now
+        task = self._matches_lease((chat_id, message_id), lease_id=lease_id)
+        if task is None:
+            return False
+        if task.expires_at <= now:
+            return False
+        return task.state in {
+            ChannelTaskState.TRANSLATING,
+            ChannelTaskState.DELIVERING,
+        }
+
+    def begin_delivery(
+        self,
+        *,
+        chat_id: int,
+        message_id: int,
+        is_edit: bool,
+        update_id: int | None,
+        message_date_ts: float | None,
+        expected_chunks: int | None = None,
+        lease_id: int | None = None,
+        source: str = "direct",
+        chat_type: str = "supergroup",
+        length_limit: int = 4096,
+        allow_known_edit: bool = False,
+        allow_explicit_resend: bool = False,
+        now: float | None = None,
+    ) -> DeliveryStartResult:
+        """Write-ahead transition to ``DELIVERING`` before the first Bot API call.
+
+        Persists ``DELIVERING`` (without post body) when persistence is enabled.
+        If persistence fails, rolls back in-memory state and refuses sending.
+        """
+        now = self._clock() if now is None else now
+        self.prune_expired(now=now)
+        key = (chat_id, message_id)
+
+        task: ChannelTask | None = None
+        if lease_id is not None:
+            task = self._matches_lease(key, lease_id=lease_id)
+            if (
+                task is None
+                or task.expires_at <= now
+                or task.state
+                not in {ChannelTaskState.TRANSLATING, ChannelTaskState.DELIVERING}
+            ):
+                return DeliveryStartResult(False, "lease_invalid")
+
+        existing_rec = self._deliveries.get(key)
+        if (
+            existing_rec is not None
+            and existing_rec.state == ChannelTaskState.DELIVERY_UNKNOWN
+            and not allow_known_edit
+            and not allow_explicit_resend
+        ):
+            return DeliveryStartResult(False, "delivery_unknown_blocked")
+
+        if existing_rec is None and len(self._deliveries) >= self.unknown_max_size:
+            self._counts["dropped_unknown_cap"] += 1
+            LOGGER.warning(
+                "channel_queue action=rejected_unknown_cap chat=%s message=%s "
+                "source=%s deliveries=%s cap=%s",
+                redact_id(chat_id),
+                redact_id(message_id),
+                source,
+                len(self._deliveries),
+                self.unknown_max_size,
+            )
+            return DeliveryStartResult(False, "unknown_cap_reached")
+
+        expires_at = self._compute_delivery_expiry(now, message_date_ts)
+        if expires_at <= now:
+            return DeliveryStartResult(False, "expired")
+
+        prev_rec = existing_rec
+        prev_task_state = task.state if task is not None else None
+        prev_task_updated = task.updated_at if task is not None else None
+
+        new_rec = DeliveryRecord(
+            chat_id=chat_id,
+            message_id=message_id,
+            state=ChannelTaskState.DELIVERING,
+            is_edit=is_edit,
+            update_id=update_id,
+            message_date_ts=message_date_ts,
+            recorded_at=prev_rec.recorded_at if prev_rec is not None else now,
+            updated_at=now,
+            expires_at=expires_at,
+            reason="delivering",
+            expected_chunks=expected_chunks,
+            lease_id=lease_id,
+            source=source,
+            chat_type=chat_type,
+            length_limit=length_limit,
+        )
+        self._deliveries[key] = new_rec
+        if task is not None:
+            task.state = ChannelTaskState.DELIVERING
+            task.updated_at = now
+
+        if not self._persist(now=now):
+            if prev_rec is None:
+                self._deliveries.pop(key, None)
+            else:
+                self._deliveries[key] = prev_rec
+            if task is not None and prev_task_state is not None:
+                task.state = prev_task_state
+                assert prev_task_updated is not None
+                task.updated_at = prev_task_updated
+            LOGGER.warning(
+                "channel_queue action=delivering_persist_failed chat=%s message=%s source=%s",
+                redact_id(chat_id),
+                redact_id(message_id),
+                source,
+            )
+            return DeliveryStartResult(False, "persist_failed")
+
+        LOGGER.info(
+            "channel_queue action=delivering chat=%s message=%s edit=%s source=%s chunks=%s",
+            redact_id(chat_id),
+            redact_id(message_id),
+            is_edit,
+            source,
+            expected_chunks,
+        )
+        return DeliveryStartResult(True, "ok", new_rec)
+
+    def update_delivery_expected_chunks(
+        self,
+        chat_id: int,
+        message_id: int,
+        expected_chunks: int,
+        *,
+        lease_id: int | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Persist updated chunk count (e.g. after HTML->plain fallback) before sending."""
+        now = self._clock() if now is None else now
+        key = (chat_id, message_id)
+        rec = self._deliveries.get(key)
+        if rec is None or rec.state != ChannelTaskState.DELIVERING:
+            return False
+        if lease_id is not None and rec.lease_id != lease_id:
+            return False
+        if rec.expected_chunks == expected_chunks:
+            return True
+        prev_chunks = rec.expected_chunks
+        prev_updated = rec.updated_at
+        rec.expected_chunks = expected_chunks
+        rec.updated_at = now
+        if not self._persist(now=now):
+            rec.expected_chunks = prev_chunks
+            rec.updated_at = prev_updated
+            return False
+        return True
+
+    def mark_delivery_unknown(
+        self,
+        chat_id: int,
+        message_id: int,
+        *,
+        reason: str,
+        is_edit: bool = False,
+        update_id: int | None = None,
+        message_date_ts: float | None = None,
+        expected_chunks: int | None = None,
+        lease_id: int | None = None,
+        source: str = "direct",
+        chat_type: str = "supergroup",
+        length_limit: int = 4096,
+        now: float | None = None,
+    ) -> bool:
+        """Persist a body-free ``DELIVERY_UNKNOWN`` tombstone; never auto-resent."""
+        now = self._clock() if now is None else now
+        key = (chat_id, message_id)
+        existing_rec = self._deliveries.get(key)
+        task = (
+            self._matches_lease(key, lease_id=lease_id)
+            if lease_id is not None
+            else self._tasks.get(key)
+        )
+        effective_date_ts = message_date_ts
+        if effective_date_ts is None and existing_rec is not None:
+            effective_date_ts = existing_rec.message_date_ts
+        if effective_date_ts is None and task is not None:
+            effective_date_ts = task.message_date_ts
+        effective_is_edit = (
+            existing_rec.is_edit
+            if existing_rec is not None
+            else (task.is_edit if task is not None else is_edit)
+        )
+        effective_update_id = (
+            update_id
+            if update_id is not None
+            else (
+                existing_rec.update_id
+                if existing_rec is not None
+                else (task.update_id if task is not None else None)
+            )
+        )
+        effective_chunks = (
+            expected_chunks
+            if expected_chunks is not None
+            else (existing_rec.expected_chunks if existing_rec is not None else None)
+        )
+
+        if task is not None:
+            self._wipe_and_remove(key, ChannelTaskState.DELIVERY_UNKNOWN, count_key=None)
+
+        # Buffered edits cannot auto-promote past an unknown delivery record.
+        buffered = self._pending_supersede.pop(key, None)
+        if buffered is not None:
+            _wipe_task(buffered, ChannelTaskState.DELIVERY_UNKNOWN)
+            LOGGER.warning(
+                "channel_queue action=supersede_blocked_by_unknown chat=%s message=%s reason=%s",
+                redact_id(chat_id),
+                redact_id(message_id),
+                reason,
+            )
+
+        expires_at = self._compute_delivery_expiry(now, effective_date_ts)
+        if expires_at <= now:
+            self._deliveries.pop(key, None)
+            self._counts["expired"] += 1
+            return self._persist(now=now)
+
+        was_unknown = (
+            existing_rec is not None
+            and existing_rec.state == ChannelTaskState.DELIVERY_UNKNOWN
+        )
+        self._deliveries[key] = DeliveryRecord(
+            chat_id=chat_id,
+            message_id=message_id,
+            state=ChannelTaskState.DELIVERY_UNKNOWN,
+            is_edit=effective_is_edit,
+            update_id=effective_update_id,
+            message_date_ts=effective_date_ts,
+            recorded_at=existing_rec.recorded_at if existing_rec is not None else now,
+            updated_at=now,
+            expires_at=expires_at,
+            reason=reason or "delivery_unknown",
+            expected_chunks=effective_chunks,
+            lease_id=None,
+            source=existing_rec.source if existing_rec is not None else source,
+            chat_type=existing_rec.chat_type if existing_rec is not None else chat_type,
+            length_limit=(
+                existing_rec.length_limit
+                if existing_rec is not None
+                else length_limit
+            ),
+        )
+        if not was_unknown:
+            self._counts["delivery_unknown_recorded"] += 1
+        persisted = self._persist(now=now)
+        LOGGER.warning(
+            "channel_queue action=delivery_unknown chat=%s message=%s edit=%s "
+            "reason=%s persisted=%s active_unknown=%s",
+            redact_id(chat_id),
+            redact_id(message_id),
+            effective_is_edit,
+            reason,
+            persisted,
+            self._delivery_unknown_count(),
+        )
+        return persisted
+
+    def finish_direct_delivery(
+        self,
+        chat_id: int,
+        message_id: int,
+        *,
+        clear_unknown: bool = False,
+        now: float | None = None,
+    ) -> None:
+        """Clear a direct-path ``DELIVERING`` marker after confirmed outcome."""
+        now = self._clock() if now is None else now
+        key = (chat_id, message_id)
+        rec = self._deliveries.get(key)
+        if rec is None:
+            return
+        if rec.state == ChannelTaskState.DELIVERY_UNKNOWN and not clear_unknown:
+            return
+        if rec.lease_id is not None:
+            return
+        self._deliveries.pop(key, None)
+        self._persist(now=now)
 
     def enqueue(
         self,
@@ -230,6 +758,14 @@ class ChannelTaskQueue:
         now = self._clock()
         self.prune_expired(now=now)
         key = (chat_id, message_id)
+        if self.has_delivery_unknown(chat_id, message_id, now=now):
+            LOGGER.warning(
+                "channel_queue action=rejected_delivery_unknown chat=%s message=%s reason=%s",
+                redact_id(chat_id),
+                redact_id(message_id),
+                reason,
+            )
+            return None
         delay = (
             self.base_backoff_seconds
             if initial_delay_seconds is None
@@ -279,8 +815,8 @@ class ChannelTaskQueue:
                 )
                 return existing
 
-            # Existing task is IN_FLIGHT: retain any strictly newer update so
-            # it runs immediately after the in-flight execution finishes.
+            # Existing task is TRANSLATING or DELIVERING: retain any strictly
+            # newer update so it settles safely after the active execution.
             buffered = self._pending_supersede.get(key)
             latest_known_id = (
                 buffered.update_id
@@ -325,6 +861,19 @@ class ChannelTaskQueue:
                 reason,
             )
             return replacement
+
+        if self.is_unknown_cap_reached(chat_id=chat_id, message_id=message_id, now=now):
+            self._counts["dropped_unknown_cap"] += 1
+            LOGGER.warning(
+                "channel_queue action=dropped_unknown_cap chat=%s message=%s reason=%s "
+                "deliveries=%s cap=%s",
+                redact_id(chat_id),
+                redact_id(message_id),
+                reason,
+                len(self._deliveries),
+                self.unknown_max_size,
+            )
+            return None
 
         if len(self._tasks) >= self.max_size:
             self._counts["dropped_overflow"] += 1
@@ -404,15 +953,26 @@ class ChannelTaskQueue:
         return self._pending_supersede.get((chat_id, message_id))
 
     def prune_expired(self, *, now: float | None = None) -> int:
-        """Expire both PENDING, IN_FLIGHT, and buffered supersede tasks past deadline."""
+        """Expire PENDING/TRANSLATING tasks, buffered supersedes, and expired deliveries."""
         now = self._clock() if now is None else now
         expired_count = 0
+        expired_deliveries = [
+            key
+            for key, rec in self._deliveries.items()
+            if rec.expires_at <= now
+        ]
+        for key in expired_deliveries:
+            self._deliveries.pop(key, None)
+            expired_count += 1
+
         expired_keys = [
             key
             for key, task in self._tasks.items()
             if task.expires_at <= now
         ]
         for key in expired_keys:
+            # Wipe body immediately for privacy; any body-free delivery record
+            # in self._deliveries stays retained until post horizon if valid.
             self._wipe_and_remove(key, ChannelTaskState.EXPIRED, count_key="expired")
             expired_count += 1
 
@@ -427,8 +987,8 @@ class ChannelTaskQueue:
             self._counts["expired"] += 1
             expired_count += 1
 
-        # If an IN_FLIGHT task expired while a non-expired newer supersede exists,
-        # promote that newer version right away.
+        # If an active task expired while a non-expired newer supersede exists,
+        # promote that newer version right away unless blocked by DELIVERY_UNKNOWN.
         for key in list(self._pending_supersede):
             if key not in self._tasks:
                 self._promote_supersede(key, now=now)
@@ -445,6 +1005,15 @@ class ChannelTaskQueue:
         if buffered.expires_at <= now:
             _wipe_task(buffered, ChannelTaskState.EXPIRED)
             self._counts["expired"] += 1
+            return False
+        existing_rec = self._deliveries.get(key)
+        if existing_rec is not None and existing_rec.state == ChannelTaskState.DELIVERY_UNKNOWN:
+            _wipe_task(buffered, ChannelTaskState.DELIVERY_UNKNOWN)
+            LOGGER.warning(
+                "channel_queue action=supersede_blocked_by_unknown chat=%s message=%s",
+                redact_id(key[0]),
+                redact_id(key[1]),
+            )
             return False
         buffered.state = ChannelTaskState.PENDING
         buffered.updated_at = now
@@ -469,13 +1038,17 @@ class ChannelTaskQueue:
         return task
 
     def lease_due(self, *, now: float | None = None) -> ChannelTask | None:
-        """Transition the earliest due pending task to IN_FLIGHT with a unique lease_id."""
+        """Transition the earliest due pending task to TRANSLATING with a unique lease_id."""
+        if self._stop_requested:
+            return None
         now = self._clock() if now is None else now
         self.prune_expired(now=now)
         due = [
             task
             for task in self._tasks.values()
-            if task.state == ChannelTaskState.PENDING and task.next_attempt_at <= now
+            if task.state == ChannelTaskState.PENDING
+            and task.next_attempt_at <= now
+            and not self.has_delivery_unknown(task.chat_id, task.message_id, now=now)
         ]
         if not due:
             return None
@@ -483,7 +1056,7 @@ class ChannelTaskQueue:
         chosen = due[0]
         self._next_lease_id += 1
         chosen.lease_id = self._next_lease_id
-        chosen.state = ChannelTaskState.IN_FLIGHT
+        chosen.state = ChannelTaskState.TRANSLATING
         chosen.attempts += 1
         chosen.updated_at = now
         self._persist(now=now)
@@ -505,6 +1078,9 @@ class ChannelTaskQueue:
                 return
         else:
             task = self._tasks.get(key)
+        rec = self._deliveries.get(key)
+        if rec is not None and (lease_id is None or rec.lease_id in {None, lease_id}):
+            self._deliveries.pop(key, None)
         if task is not None:
             self._wipe_and_remove(key, ChannelTaskState.COMPLETED, count_key="completed")
             LOGGER.info(
@@ -533,6 +1109,13 @@ class ChannelTaskQueue:
                 return
         else:
             task = self._tasks.get(key)
+        rec = self._deliveries.get(key)
+        if (
+            rec is not None
+            and rec.state == ChannelTaskState.DELIVERING
+            and (lease_id is None or rec.lease_id in {None, lease_id})
+        ):
+            self._deliveries.pop(key, None)
         if task is not None:
             task.last_reason = reason
             self._wipe_and_remove(key, ChannelTaskState.EXPIRED, count_key="expired")
@@ -555,21 +1138,43 @@ class ChannelTaskQueue:
         now: float | None = None,
         lease_id: int | None = None,
     ) -> ChannelTaskState:
-        """Retry with exponential backoff or move to terminal failed/expired state."""
+        """Retry with exponential backoff or move to terminal failed/expired/unknown state."""
         now = self._clock() if now is None else now
         key = (chat_id, message_id)
+        existing_rec = self._deliveries.get(key)
+        if (
+            existing_rec is not None
+            and existing_rec.state == ChannelTaskState.DELIVERY_UNKNOWN
+        ):
+            # A prior chunk already became unknown: never roll back to PENDING.
+            task_to_wipe = (
+                self._matches_lease(key, lease_id=lease_id)
+                if lease_id is not None
+                else self._tasks.get(key)
+            )
+            if task_to_wipe is not None:
+                self._wipe_and_remove(key, ChannelTaskState.DELIVERY_UNKNOWN, count_key=None)
+            self._persist(now=now)
+            return ChannelTaskState.DELIVERY_UNKNOWN
+
         if lease_id is not None:
             task = self._matches_lease(key, lease_id=lease_id)
             if task is None:
                 return ChannelTaskState.FAILED
         else:
             task = self._tasks.get(key)
+        if (
+            existing_rec is not None
+            and existing_rec.state == ChannelTaskState.DELIVERING
+            and (lease_id is None or existing_rec.lease_id in {None, lease_id})
+        ):
+            self._deliveries.pop(key, None)
         if task is None:
             if self._promote_supersede(key, now=now):
                 self._persist(now=now)
                 return ChannelTaskState.PENDING
             return ChannelTaskState.FAILED
-        # If a newer edit arrived while this attempt was in flight, drop the
+        # If a newer edit arrived while this attempt was active, drop the
         # outdated version immediately and promote the newer edit.
         if key in self._pending_supersede:
             self._wipe_and_remove(key, ChannelTaskState.COMPLETED, count_key=None)
@@ -619,15 +1224,55 @@ class ChannelTaskQueue:
         self, executor: TaskExecutor, *, now: float | None = None
     ) -> bool:
         """Process at most one due task; returns True if a task was executed."""
+        if self._stop_requested:
+            return False
         task = self.lease_due(now=now)
         if task is None:
             return False
         lease_id = task.lease_id
+        exec_task = asyncio.create_task(executor(task))
+        self._active_exec_task = exec_task
+        self._active_exec_item = (task, lease_id)
         try:
-            outcome = await executor(task)
+            outcome = await exec_task
         except asyncio.CancelledError:
             current_now = self._clock() if now is None else now
-            if (
+            if not exec_task.done():
+                exec_task.cancel()
+                try:
+                    await exec_task
+                except BaseException:
+                    pass
+            existing_rec = self._deliveries.get(task.post_key)
+            in_delivering = (
+                task.state == ChannelTaskState.DELIVERING
+                or (
+                    existing_rec is not None
+                    and existing_rec.lease_id == lease_id
+                    and existing_rec.state
+                    in {ChannelTaskState.DELIVERING, ChannelTaskState.DELIVERY_UNKNOWN}
+                )
+            )
+            if in_delivering:
+                self.mark_delivery_unknown(
+                    task.chat_id,
+                    task.message_id,
+                    reason=(
+                        existing_rec.reason
+                        if existing_rec is not None
+                        and existing_rec.state == ChannelTaskState.DELIVERY_UNKNOWN
+                        else "cancelled_during_delivery"
+                    ),
+                    is_edit=task.is_edit,
+                    update_id=task.update_id,
+                    message_date_ts=task.message_date_ts,
+                    lease_id=lease_id,
+                    source="queue",
+                    chat_type=task.chat_type,
+                    length_limit=task.length_limit,
+                    now=current_now,
+                )
+            elif (
                 self._tasks.get(task.post_key) is task
                 and task.lease_id == lease_id
             ):
@@ -646,7 +1291,32 @@ class ChannelTaskQueue:
                     self._persist(now=current_now)
             raise
         except Exception as exc:  # noqa: BLE001 - worker must never crash loop
-            if (
+            current_now = self._clock() if now is None else now
+            existing_rec = self._deliveries.get(task.post_key)
+            in_delivering = (
+                task.state == ChannelTaskState.DELIVERING
+                or (
+                    existing_rec is not None
+                    and existing_rec.lease_id == lease_id
+                    and existing_rec.state
+                    in {ChannelTaskState.DELIVERING, ChannelTaskState.DELIVERY_UNKNOWN}
+                )
+            )
+            if in_delivering:
+                self.mark_delivery_unknown(
+                    task.chat_id,
+                    task.message_id,
+                    reason=safe_error_type(exc),
+                    is_edit=task.is_edit,
+                    update_id=task.update_id,
+                    message_date_ts=task.message_date_ts,
+                    lease_id=lease_id,
+                    source="queue",
+                    chat_type=task.chat_type,
+                    length_limit=task.length_limit,
+                    now=current_now,
+                )
+            elif (
                 self._tasks.get(task.post_key) is task
                 and task.lease_id == lease_id
             ):
@@ -659,8 +1329,37 @@ class ChannelTaskQueue:
                     lease_id=lease_id,
                 )
             return True
+        finally:
+            if self._active_exec_task is exec_task:
+                self._active_exec_task = None
+                self._active_exec_item = None
 
-        # Check whether the in-flight task was already expired & pruned/replaced while running.
+        # Check whether the task was already marked DELIVERY_UNKNOWN or expired/replaced.
+        existing_rec = self._deliveries.get(task.post_key)
+        if outcome.status == "delivery_unknown" or (
+            existing_rec is not None
+            and existing_rec.state == ChannelTaskState.DELIVERY_UNKNOWN
+        ):
+            self.mark_delivery_unknown(
+                task.chat_id,
+                task.message_id,
+                reason=outcome.reason
+                or (
+                    existing_rec.reason
+                    if existing_rec is not None
+                    else "delivery_unknown"
+                ),
+                is_edit=task.is_edit,
+                update_id=task.update_id,
+                message_date_ts=task.message_date_ts,
+                lease_id=lease_id,
+                source="queue",
+                chat_type=task.chat_type,
+                length_limit=task.length_limit,
+                now=now,
+            )
+            return True
+
         if self._tasks.get(task.post_key) is not task or task.lease_id != lease_id:
             if task.post_key not in self._tasks:
                 current_now = self._clock() if now is None else now
@@ -724,7 +1423,7 @@ class ChannelTaskQueue:
             )
 
     async def stop(self) -> None:
-        """Stop background consumer & sweeper cleanly and persist remaining state."""
+        """Stop claiming tasks, cancel TRANSLATING immediately, grace-wait DELIVERING."""
         async with self._stop_lock:
             if (
                 self._stopped
@@ -734,20 +1433,74 @@ class ChannelTaskQueue:
                 return
             self._stop_requested = True
             self._signal_wakeup()
-            tasks = [
-                task
-                for task in (self._worker_task, self._sweeper_task)
-                if task is not None and not task.done()
-            ]
+            worker_task = self._worker_task
+            sweeper_task = self._sweeper_task
             self._worker_task = None
             self._sweeper_task = None
-            for task in tasks:
-                task.cancel()
-            for task in tasks:
+
+            if sweeper_task is not None and not sweeper_task.done():
+                sweeper_task.cancel()
                 try:
-                    await task
+                    await sweeper_task
                 except asyncio.CancelledError:
                     pass
+
+            if worker_task is not None and not worker_task.done():
+                exec_task = self._active_exec_task
+                exec_item = self._active_exec_item
+                if exec_task is not None and not exec_task.done() and exec_item is not None:
+                    active_task, active_lease = exec_item
+                    active_rec = self._deliveries.get(active_task.post_key)
+                    is_delivering = (
+                        active_task.state == ChannelTaskState.DELIVERING
+                        or (
+                            active_rec is not None
+                            and active_rec.lease_id == active_lease
+                            and active_rec.state == ChannelTaskState.DELIVERING
+                        )
+                    )
+                    if is_delivering:
+                        try:
+                            await asyncio.wait_for(
+                                asyncio.shield(worker_task),
+                                timeout=self.shutdown_delivery_grace_seconds,
+                            )
+                        except asyncio.TimeoutError:
+                            self.mark_delivery_unknown(
+                                active_task.chat_id,
+                                active_task.message_id,
+                                reason="shutdown_timeout",
+                                is_edit=active_task.is_edit,
+                                update_id=active_task.update_id,
+                                message_date_ts=active_task.message_date_ts,
+                                lease_id=active_lease,
+                                source="queue",
+                                chat_type=active_task.chat_type,
+                                length_limit=active_task.length_limit,
+                            )
+                            if not exec_task.done():
+                                exec_task.cancel()
+                            if not worker_task.done():
+                                worker_task.cancel()
+                            try:
+                                await worker_task
+                            except asyncio.CancelledError:
+                                pass
+                    else:
+                        # Still TRANSLATING: cancel immediately and return to PENDING.
+                        exec_task.cancel()
+                        worker_task.cancel()
+                        try:
+                            await worker_task
+                        except asyncio.CancelledError:
+                            pass
+                else:
+                    worker_task.cancel()
+                    try:
+                        await worker_task
+                    except asyncio.CancelledError:
+                        pass
+
             self.prune_expired()
             self._persist()
             self._stopped = True
@@ -783,6 +1536,7 @@ class ChannelTaskQueue:
         deadlines.extend(
             task.expires_at for task in self._pending_supersede.values()
         )
+        deadlines.extend(rec.expires_at for rec in self._deliveries.values())
         if not deadlines:
             return default_interval
         soonest = min(deadlines) - now
@@ -804,6 +1558,8 @@ class ChannelTaskQueue:
                     safe_error_type(exc),
                 )
                 processed = False
+            if self._stop_requested:
+                return
             if processed:
                 await asyncio.sleep(0)
                 continue
@@ -828,6 +1584,7 @@ class ChannelTaskQueue:
         ]
         candidates.extend(task.expires_at for task in self._tasks.values())
         candidates.extend(task.expires_at for task in self._pending_supersede.values())
+        candidates.extend(rec.expires_at for rec in self._deliveries.values())
         if not candidates:
             return default_interval
         soonest = min(candidates) - now
@@ -840,22 +1597,57 @@ class ChannelTaskQueue:
             1 for task in self._tasks.values() if task.state == ChannelTaskState.PENDING
         ) + len(self._pending_supersede)
 
-    def _in_flight_count(self) -> int:
+    def _translating_count(self) -> int:
         return sum(
-            1 for task in self._tasks.values() if task.state == ChannelTaskState.IN_FLIGHT
+            1
+            for task in self._tasks.values()
+            if task.state == ChannelTaskState.TRANSLATING
         )
+
+    def _delivering_count(self) -> int:
+        return sum(
+            1
+            for rec in self._deliveries.values()
+            if rec.state == ChannelTaskState.DELIVERING
+        )
+
+    def _delivery_unknown_count(self) -> int:
+        return sum(
+            1
+            for rec in self._deliveries.values()
+            if rec.state == ChannelTaskState.DELIVERY_UNKNOWN
+        )
+
+    def _unknown_reason_counts(self) -> tuple[tuple[str, int], ...]:
+        counts: Counter[str] = Counter()
+        for rec in self._deliveries.values():
+            if rec.state == ChannelTaskState.DELIVERY_UNKNOWN:
+                counts[rec.reason or "unknown"] += 1
+        return tuple(sorted(counts.items()))
 
     def stats(self) -> ChannelQueueStats:
         self.prune_expired()
+        translating = self._translating_count()
+        delivering = self._delivering_count()
+        delivery_unknown = self._delivery_unknown_count()
         return ChannelQueueStats(
             pending=self._pending_count(),
-            in_flight=self._in_flight_count(),
+            in_flight=translating + delivering,
             completed=self._counts["completed"],
             failed=self._counts["failed"],
             expired=self._counts["expired"],
             superseded=self._counts["superseded"],
             dropped_overflow=self._counts["dropped_overflow"],
             persistence_enabled=self.persistence_enabled(),
+            translating=translating,
+            delivering=delivering,
+            delivery_unknown=delivery_unknown,
+            unknown_cap=self.unknown_max_size,
+            unknown_full=len(self._deliveries) >= self.unknown_max_size,
+            unknown_reasons=self._unknown_reason_counts(),
+            dropped_unknown_cap=self._counts["dropped_unknown_cap"],
+            persist_failures=self._persist_failures,
+            last_persist_ok=self._last_persist_ok,
         )
 
     def _wipe_and_remove(
@@ -900,6 +1692,24 @@ class ChannelTaskQueue:
             "last_reason": task.last_reason,
         }
 
+    def _serialize_delivery(self, rec: DeliveryRecord) -> dict:
+        return {
+            "chat_id": rec.chat_id,
+            "message_id": rec.message_id,
+            "state": rec.state.value,
+            "is_edit": rec.is_edit,
+            "update_id": rec.update_id,
+            "message_date_ts": rec.message_date_ts,
+            "recorded_at": rec.recorded_at,
+            "updated_at": rec.updated_at,
+            "expires_at": rec.expires_at,
+            "reason": rec.reason,
+            "expected_chunks": rec.expected_chunks,
+            "source": rec.source,
+            "chat_type": rec.chat_type,
+            "length_limit": rec.length_limit,
+        }
+
     def _deserialize_task(self, item: dict, *, now: float) -> ChannelTask | None:
         chat_id = int(item["chat_id"])
         message_id = int(item["message_id"])
@@ -937,6 +1747,139 @@ class ChannelTaskQueue:
             last_reason=str(item.get("last_reason", "")),
         )
 
+    def _deserialize_delivery(
+        self, item: dict, *, now: float
+    ) -> tuple[DeliveryRecord | None, bool]:
+        """Return ``(record, was_mutated_during_recovery)``."""
+        chat_id = int(item["chat_id"])
+        message_id = int(item["message_id"])
+        raw_state = str(item.get("state", "delivery_unknown"))
+        if raw_state not in {
+            ChannelTaskState.DELIVERING.value,
+            ChannelTaskState.DELIVERY_UNKNOWN.value,
+        }:
+            raise ValueError(f"invalid delivery state: {raw_state}")
+        is_edit = bool(item.get("is_edit", False))
+        message_date_ts = (
+            float(item["message_date_ts"])
+            if item.get("message_date_ts") is not None
+            else None
+        )
+        recorded_at = float(item.get("recorded_at", now))
+        raw_expires_at = item.get("expires_at")
+        if raw_expires_at is not None:
+            expires_at = float(raw_expires_at)
+        else:
+            expires_at = self._compute_delivery_expiry(recorded_at, message_date_ts)
+        if message_date_ts is not None and self.post_max_age_seconds is not None:
+            expires_at = min(expires_at, message_date_ts + self.post_max_age_seconds)
+        if expires_at <= now:
+            return None, True
+        expected_chunks_raw = item.get("expected_chunks")
+        expected_chunks = (
+            int(expected_chunks_raw)
+            if isinstance(expected_chunks_raw, int) and expected_chunks_raw >= 1
+            else None
+        )
+        update_id = (
+            int(item["update_id"])
+            if isinstance(item.get("update_id"), int)
+            else None
+        )
+        reason = str(item.get("reason", ""))
+        mutated = False
+        if self._reply_index_proves_complete(
+            self._reply_index,
+            chat_id=chat_id,
+            message_id=message_id,
+            is_edit=is_edit,
+            expected_chunks=expected_chunks,
+            now=now,
+        ):
+            self._counts["completed"] += 1
+            return None, True
+
+        if raw_state == ChannelTaskState.DELIVERING.value:
+            resolved_state = ChannelTaskState.DELIVERY_UNKNOWN
+            if not reason or reason == "delivering":
+                reason = "crash_during_delivery"
+            mutated = True
+        else:
+            resolved_state = ChannelTaskState.DELIVERY_UNKNOWN
+            if not reason:
+                reason = "delivery_unknown"
+
+        return (
+            DeliveryRecord(
+                chat_id=chat_id,
+                message_id=message_id,
+                state=resolved_state,
+                is_edit=is_edit,
+                update_id=update_id,
+                message_date_ts=message_date_ts,
+                recorded_at=recorded_at,
+                updated_at=now if mutated else float(item.get("updated_at", now)),
+                expires_at=expires_at,
+                reason=reason,
+                expected_chunks=expected_chunks,
+                lease_id=None,
+                source=str(item.get("source", "queue")),
+                chat_type=str(item.get("chat_type", "supergroup")),
+                length_limit=int(item.get("length_limit", 4096)),
+            ),
+            mutated,
+        )
+
+    def _record_legacy_uncertain_task(self, item: dict, *, now: float) -> bool:
+        """Convert legacy ``in_flight`` entry without complete reply to DELIVERY_UNKNOWN."""
+        chat_id = int(item["chat_id"])
+        message_id = int(item["message_id"])
+        is_edit = bool(item.get("is_edit", False))
+        message_date_ts = (
+            float(item["message_date_ts"])
+            if item.get("message_date_ts") is not None
+            else None
+        )
+        expires_at = self._compute_delivery_expiry(now, message_date_ts)
+        if expires_at <= now:
+            self._counts["expired"] += 1
+            return True
+        if self._reply_index_proves_complete(
+            self._reply_index,
+            chat_id=chat_id,
+            message_id=message_id,
+            is_edit=is_edit,
+            expected_chunks=None,
+            now=now,
+        ):
+            self._counts["completed"] += 1
+            return True
+        key = (chat_id, message_id)
+        if key not in self._deliveries:
+            self._deliveries[key] = DeliveryRecord(
+                chat_id=chat_id,
+                message_id=message_id,
+                state=ChannelTaskState.DELIVERY_UNKNOWN,
+                is_edit=is_edit,
+                update_id=(
+                    int(item["update_id"])
+                    if isinstance(item.get("update_id"), int)
+                    else None
+                ),
+                message_date_ts=message_date_ts,
+                recorded_at=now,
+                updated_at=now,
+                expires_at=expires_at,
+                reason="legacy_in_flight_recovery",
+                expected_chunks=None,
+                lease_id=None,
+                source="legacy_in_flight",
+                chat_type=str(item.get("chat_type", "supergroup")),
+                length_limit=int(item.get("length_limit", 4096)),
+            )
+            self._counts["delivery_unknown_recorded"] += 1
+        return True
+
     def _load(self) -> None:
         if self.storage_path is None or not self.storage_path.exists():
             return
@@ -953,13 +1896,43 @@ class ChannelTaskQueue:
             return
         now = self._clock()
         changed = False
-        # Include any persisted pending_supersede entries, letting newer versions win.
-        raw_items = list(entries)
-        supersede_entries = raw.get("supersede")
-        if isinstance(supersede_entries, list):
-            raw_items.extend(supersede_entries)
-        for item in raw_items:
+
+        # 1. Load & reconcile body-free delivery / unknown records first.
+        delivery_entries = raw.get("deliveries")
+        if isinstance(delivery_entries, list):
+            for item in delivery_entries:
+                if not isinstance(item, dict):
+                    changed = True
+                    continue
+                try:
+                    rec, mutated = self._deserialize_delivery(item, now=now)
+                except (KeyError, TypeError, ValueError):
+                    changed = True
+                    continue
+                if mutated:
+                    changed = True
+                if rec is None:
+                    continue
+                # Never evict valid unknown records on load.
+                self._deliveries[rec.post_key] = rec
+        elif delivery_entries is not None:
+            changed = True
+
+        # 2. Load tasks: convert legacy in_flight without complete reply to DELIVERY_UNKNOWN.
+        for item in entries:
             if not isinstance(item, dict):
+                changed = True
+                continue
+            raw_state = str(item.get("state", "pending"))
+            if raw_state in {
+                "in_flight",
+                ChannelTaskState.DELIVERING.value,
+                ChannelTaskState.DELIVERY_UNKNOWN.value,
+            }:
+                try:
+                    self._record_legacy_uncertain_task(item, now=now)
+                except (KeyError, TypeError, ValueError):
+                    pass
                 changed = True
                 continue
             try:
@@ -972,6 +1945,10 @@ class ChannelTaskQueue:
                 changed = True
                 continue
             key = task.post_key
+            if key in self._deliveries:
+                # Unknown delivery record takes precedence: never auto-replay.
+                changed = True
+                continue
             existing = self._tasks.get(key)
             if existing is not None:
                 if not _is_older_or_same_version(task.update_id, existing.update_id):
@@ -984,25 +1961,75 @@ class ChannelTaskQueue:
                 changed = True
                 continue
             self._tasks[key] = task
+
+        # 3. Load buffered supersede edits: check unknown records before promoting.
+        supersede_entries = raw.get("supersede")
+        if isinstance(supersede_entries, list):
+            for item in supersede_entries:
+                if not isinstance(item, dict):
+                    changed = True
+                    continue
+                try:
+                    task = self._deserialize_task(item, now=now)
+                except (KeyError, TypeError, ValueError):
+                    changed = True
+                    continue
+                if task is None:
+                    self._counts["expired"] += 1
+                    changed = True
+                    continue
+                key = task.post_key
+                if key in self._deliveries:
+                    # Unknown record exists: never auto-send buffered edit on recovery.
+                    _wipe_task(task, ChannelTaskState.DELIVERY_UNKNOWN)
+                    LOGGER.warning(
+                        "channel_queue action=recovery_supersede_blocked_by_unknown "
+                        "chat=%s message=%s",
+                        redact_id(task.chat_id),
+                        redact_id(task.message_id),
+                    )
+                    changed = True
+                    continue
+                existing = self._tasks.get(key)
+                if existing is not None:
+                    if not _is_older_or_same_version(task.update_id, existing.update_id):
+                        _wipe_task(existing, ChannelTaskState.COMPLETED)
+                        self._tasks[key] = task
+                    changed = True
+                    continue
+                if len(self._tasks) >= self.max_size:
+                    self._counts["dropped_overflow"] += 1
+                    changed = True
+                    continue
+                self._tasks[key] = task
+                changed = True
+
         if changed:
             self._persist(now=now)
 
-    def _persist(self, *, now: float | None = None) -> None:
+    def _persist(self, *, now: float | None = None) -> bool:
         if self.storage_path is None:
-            return
+            return True
         now = self._clock() if now is None else now
         payload = {
             "version": QUEUE_SCHEMA_VERSION,
             "tasks": [
                 self._serialize_task(task)
                 for task in self._tasks.values()
-                if task.state in {ChannelTaskState.PENDING, ChannelTaskState.IN_FLIGHT}
+                if task.state in {ChannelTaskState.PENDING, ChannelTaskState.TRANSLATING}
                 and task.expires_at > now
             ],
             "supersede": [
                 self._serialize_task(task)
                 for task in self._pending_supersede.values()
                 if task.expires_at > now
+            ],
+            "deliveries": [
+                self._serialize_delivery(rec)
+                for rec in self._deliveries.values()
+                if rec.state
+                in {ChannelTaskState.DELIVERING, ChannelTaskState.DELIVERY_UNKNOWN}
+                and rec.expires_at > now
             ],
         }
         try:
@@ -1035,7 +2062,12 @@ class ChannelTaskQueue:
                     pass
                 raise
         except OSError as exc:
+            self._persist_failures += 1
+            self._last_persist_ok = False
             LOGGER.warning(
                 "channel_queue persistence write failed error_type=%s",
                 safe_error_type(exc),
             )
+            return False
+        self._last_persist_ok = True
+        return True
