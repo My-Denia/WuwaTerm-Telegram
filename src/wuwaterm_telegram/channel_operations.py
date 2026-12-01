@@ -273,6 +273,37 @@ class ChannelOperationRegistry:
         except asyncio.TimeoutError:
             return False
 
+    def is_delivering(self, operation: ChannelOperation) -> bool:
+        """True when ``operation`` is still registered and in ``delivering`` phase."""
+        if operation.phase != "delivering":
+            return False
+        bucket = self._ops.get(operation.post_key)
+        return bucket is not None and any(existing is operation for existing in bucket)
+
+    def abort_translating(
+        self, *, reason: str = "shutdown"
+    ) -> list[ChannelOperation]:
+        """Cancel all active operations still in ``translating`` phase."""
+        aborted: list[ChannelOperation] = []
+        for bucket in list(self._ops.values()):
+            for op in list(bucket):
+                if op.phase != "translating":
+                    continue
+                if op.budget.is_cancelled:
+                    continue
+                op.budget.cancel(reason)
+                aborted.append(op)
+        return aborted
+
+    def get_delivering(self) -> list[ChannelOperation]:
+        """Return all active operations currently in ``delivering`` phase."""
+        delivering: list[ChannelOperation] = []
+        for bucket in self._ops.values():
+            for op in bucket:
+                if op.phase == "delivering":
+                    delivering.append(op)
+        return delivering
+
     def get_active(self, post_key: tuple[int, int]) -> list[ChannelOperation]:
         return list(self._ops.get(post_key, ()))
 
