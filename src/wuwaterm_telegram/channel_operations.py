@@ -40,17 +40,29 @@ def compute_content_key(plain: str, html_text: str | None) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+_BASE_HAS_CANCEL_CALLBACKS = callable(
+    getattr(OperationExecutionBudget, "add_cancel_callback", None)
+)
+
+
 @dataclass
 class ChannelOperationBudget(OperationExecutionBudget):
-    """``OperationExecutionBudget`` subclass with synchronous cancel callbacks."""
+    """``OperationExecutionBudget`` subclass with synchronous cancel callbacks.
 
-    _cancel_callbacks: list[Callable[[], None]] = field(
+    Delegates to ``OperationExecutionBudget``'s native callback list on Core
+    versions that provide ``add_cancel_callback`` (avoiding duplicate
+    invocation), and maintains a separate fallback list on Core 0.16.x.
+    """
+
+    _tg_cancel_callbacks: list[Callable[[], None]] = field(
         default_factory=list, init=False, repr=False, compare=False
     )
 
     @property
     def cancel_callback_count(self) -> int:
-        return len(self._cancel_callbacks)
+        if _BASE_HAS_CANCEL_CALLBACKS:
+            return len(getattr(self, "_cancel_callbacks", ()))
+        return len(self._tg_cancel_callbacks)
 
     def add_cancel_callback(
         self, callback: Callable[[], None]
@@ -58,7 +70,9 @@ class ChannelOperationBudget(OperationExecutionBudget):
         if self.is_cancelled:
             _invoke_cancel_callback(callback)
             return _noop_unsubscribe
-        self._cancel_callbacks.append(callback)
+        if _BASE_HAS_CANCEL_CALLBACKS:
+            return super().add_cancel_callback(callback)  # type: ignore[misc]
+        self._tg_cancel_callbacks.append(callback)
 
         def _unsubscribe() -> None:
             self.remove_cancel_callback(callback)
@@ -66,17 +80,30 @@ class ChannelOperationBudget(OperationExecutionBudget):
         return _unsubscribe
 
     def remove_cancel_callback(self, callback: Callable[[], None]) -> None:
+        if _BASE_HAS_CANCEL_CALLBACKS:
+            callbacks = getattr(self, "_cancel_callbacks", None)
+            if isinstance(callbacks, list):
+                try:
+                    callbacks.remove(callback)
+                except ValueError:
+                    pass
+            return
         try:
-            self._cancel_callbacks.remove(callback)
+            self._tg_cancel_callbacks.remove(callback)
         except ValueError:
             pass
 
     def cancel(self, reason: str | None = None) -> None:
         was_cancelled = self.is_cancelled
+        if _BASE_HAS_CANCEL_CALLBACKS:
+            if was_cancelled:
+                return
+            super().cancel(reason)
+            return
         super().cancel(reason)
         if was_cancelled:
             return
-        for callback in list(self._cancel_callbacks):
+        for callback in list(self._tg_cancel_callbacks):
             _invoke_cancel_callback(callback)
 
 

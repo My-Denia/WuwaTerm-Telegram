@@ -1705,3 +1705,194 @@ def test_http_backend_semantic_review_enforces_execution_budget():
             await backend.aclose()
 
     asyncio.run(exercise())
+
+
+def test_http_backend_single_waiter_probe_timeout_cancels_and_cleans_inflight_probe():
+    from wuwaterm_telegram.channel_operations import ChannelOperationBudget
+
+    probe_started = asyncio.Event()
+    probe_cancelled = asyncio.Event()
+    hang_probe = [True]
+    meta_calls = [0]
+
+    class _ToggleProbeTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/meta":
+                meta_calls[0] += 1
+                if hang_probe[0]:
+                    probe_started.set()
+                    try:
+                        await asyncio.sleep(30.0)
+                    except asyncio.CancelledError:
+                        probe_cancelled.set()
+                        raise
+                return httpx.Response(200, json=_meta_payload())
+            if request.url.path == "/v1/capabilities":
+                return httpx.Response(
+                    200,
+                    json={
+                        "api_version": "v1",
+                        "capabilities": [],
+                        "request_id": "cap-ok",
+                    },
+                )
+            if request.url.path == "/v1/translations":
+                return httpx.Response(
+                    200,
+                    json={
+                        "kind": "llm",
+                        "text": "Recovered translation.",
+                        "direction": "en",
+                        "dictionary_miss": False,
+                        "request_id": "tr-ok",
+                    },
+                )
+            raise AssertionError(f"unexpected request: {request.url}")
+
+    async def exercise() -> None:
+        backend = HttpCoreBackend(
+            "http://127.0.0.1:8000",
+            timeout_seconds=30.0,
+            capability_retry_cooldown_seconds=60.0,
+            transport=_ToggleProbeTransport(),
+        )
+        try:
+            short_budget = ChannelOperationBudget(
+                max_total_calls=1,
+                max_corrective_calls=0,
+                max_corrective_calls_per_segment=0,
+                timeout_seconds=0.05,
+            )
+            tr_task = asyncio.create_task(
+                backend.translate_text(
+                    "今汐来了。",
+                    to_chinese=False,
+                    execution_budget=short_budget,
+                )
+            )
+            await asyncio.wait_for(probe_started.wait(), timeout=1.0)
+            captured_probe = backend._inflight_probe
+            assert captured_probe is not None
+
+            outcome = await asyncio.wait_for(tr_task, timeout=1.0)
+            assert outcome.failed is True
+            assert outcome.error_code == "timeout"
+            assert probe_cancelled.is_set()
+            assert captured_probe.done() and captured_probe.cancelled()
+            assert backend._inflight_probe is None
+            assert backend._inflight_probe_waiters == {}
+            assert short_budget.cancel_callback_count == 0
+
+            # Subsequent healthy request must NOT be blocked by a poisoned cooldown or zombie probe.
+            hang_probe[0] = False
+            ok_budget = ChannelOperationBudget(
+                max_total_calls=1,
+                max_corrective_calls=0,
+                max_corrective_calls_per_segment=0,
+                timeout_seconds=5.0,
+            )
+            ok_outcome = await asyncio.wait_for(
+                backend.translate_text(
+                    "今汐来了。",
+                    to_chinese=False,
+                    execution_budget=ok_budget,
+                ),
+                timeout=1.0,
+            )
+            assert ok_outcome.failed is False
+            assert ok_outcome.text == "Recovered translation."
+            assert meta_calls[0] == 2
+        finally:
+            await backend.aclose()
+
+    asyncio.run(exercise())
+
+
+def test_http_backend_shared_probe_cancels_when_last_waiter_leaves_and_bounds_probe_timeout():
+    from wuwaterm_telegram.channel_operations import ChannelOperationBudget
+
+    probe_started = asyncio.Event()
+    probe_cancelled = asyncio.Event()
+
+    class _HangingProbeTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/meta":
+                probe_started.set()
+                try:
+                    await asyncio.sleep(30.0)
+                except asyncio.CancelledError:
+                    probe_cancelled.set()
+                    raise
+            raise AssertionError(f"unexpected request: {request.url}")
+
+    async def exercise() -> None:
+        # 1. Two waiters share one probe: cancelling waiter 1 keeps probe alive;
+        #    cancelling waiter 2 (last waiter) immediately cancels and cleans probe.
+        backend = HttpCoreBackend(
+            "http://127.0.0.1:8000",
+            timeout_seconds=30.0,
+            transport=_HangingProbeTransport(),
+        )
+        try:
+            b1 = ChannelOperationBudget(
+                max_total_calls=1,
+                max_corrective_calls=0,
+                max_corrective_calls_per_segment=0,
+                timeout_seconds=30.0,
+            )
+            b2 = ChannelOperationBudget(
+                max_total_calls=1,
+                max_corrective_calls=0,
+                max_corrective_calls_per_segment=0,
+                timeout_seconds=30.0,
+            )
+            w1 = asyncio.create_task(
+                backend.probe_capabilities(execution_budget=b1)
+            )
+            await asyncio.wait_for(probe_started.wait(), timeout=1.0)
+            w2 = asyncio.create_task(
+                backend.probe_capabilities(execution_budget=b2)
+            )
+            await asyncio.sleep(0)
+            shared_task = backend._inflight_probe
+            assert shared_task is not None
+
+            b1.cancel("superseded_by_edit")
+            with pytest.raises(CoreBackendError) as err1:
+                await asyncio.wait_for(w1, timeout=1.0)
+            assert err1.value.code == "cancelled"
+            assert not shared_task.done()
+            assert not probe_cancelled.is_set()
+
+            b2.cancel("superseded_by_edit")
+            with pytest.raises(CoreBackendError) as err2:
+                await asyncio.wait_for(w2, timeout=1.0)
+            assert err2.value.code == "cancelled"
+            assert probe_cancelled.is_set()
+            assert shared_task.done() and shared_task.cancelled()
+            assert backend._inflight_probe is None
+            assert backend._inflight_probe_waiters == {}
+        finally:
+            await backend.aclose()
+
+        # 2. Independent bounded timeout on _run_probe_once (even with budget=None).
+        probe_started.clear()
+        probe_cancelled.clear()
+        short_backend = HttpCoreBackend(
+            "http://127.0.0.1:8000",
+            timeout_seconds=0.05,
+            transport=_HangingProbeTransport(),
+        )
+        try:
+            with pytest.raises(CoreBackendError) as err_timeout:
+                await asyncio.wait_for(
+                    short_backend.probe_capabilities(), timeout=1.0
+                )
+            assert err_timeout.value.code == "timeout"
+            assert probe_cancelled.is_set()
+            assert short_backend._inflight_probe is None
+            assert short_backend._inflight_probe_waiters == {}
+        finally:
+            await short_backend.aclose()
+
+    asyncio.run(exercise())

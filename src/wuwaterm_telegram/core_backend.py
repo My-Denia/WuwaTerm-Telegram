@@ -645,6 +645,7 @@ class HttpCoreBackend:
         self._capabilities_probe_ok = False
         self._last_probe_failed = False
         self._inflight_probe: asyncio.Task[CoreMeta] | None = None
+        self._inflight_probe_waiters: dict[asyncio.Task[CoreMeta], set[object]] = {}
 
     @property
     def backend_kind(self) -> Literal["http", "local"]:
@@ -756,83 +757,126 @@ class HttpCoreBackend:
             if remove_cb is not None:
                 remove_cb()
 
+    async def _cancel_and_drain_probe(
+        self, task: asyncio.Task[CoreMeta]
+    ) -> None:
+        if self._inflight_probe is task:
+            self._inflight_probe = None
+        self._inflight_probe_waiters.pop(task, None)
+        if not task.done():
+            task.cancel()
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    if not task.done():
+                        task.cancel()
+                except BaseException:
+                    break
+        if task.done() and not task.cancelled():
+            task.exception()
+
     async def _await_shared_probe_with_budget(
         self,
         shared_task: asyncio.Task[CoreMeta],
         *,
         budget: OperationExecutionBudget | None,
     ) -> CoreMeta:
-        if budget is None:
-            return await asyncio.shield(shared_task)
-        if budget.is_cancelled:
-            raise CoreBackendError("cancelled")
-        if budget.deadline_expired():
-            raise CoreBackendError("timeout")
-        remaining = budget.remaining_seconds()
-        if remaining is not None and remaining <= 0.0:
-            raise CoreBackendError("timeout")
-        if shared_task.done():
-            return await asyncio.shield(shared_task)
-
-        loop = asyncio.get_running_loop()
-        waiter: asyncio.Future[CoreMeta] = loop.create_future()
-
-        def _on_shared_done(done_task: asyncio.Task[CoreMeta]) -> None:
-            if waiter.done():
-                return
-            if done_task.cancelled():
-                waiter.cancel()
-                return
-            exc = done_task.exception()
-            if exc is not None:
-                waiter.set_exception(exc)
-            else:
-                waiter.set_result(done_task.result())
-
-        shared_task.add_done_callback(_on_shared_done)
-        cancelled_by_budget = False
-        timed_out_by_budget = False
-
-        def _on_budget_cancel() -> None:
-            nonlocal cancelled_by_budget
-            cancelled_by_budget = True
-            if not waiter.done():
-                waiter.cancel()
-
-        remove_cb = add_budget_cancel_callback(budget, _on_budget_cancel)
-        timer: asyncio.TimerHandle | None = None
-        if remaining is not None:
-            def _on_deadline() -> None:
-                nonlocal timed_out_by_budget
-                timed_out_by_budget = True
-                if not waiter.done():
-                    waiter.cancel()
-
-            timer = loop.call_later(remaining, _on_deadline)
-
-        outer_task = asyncio.current_task()
-        initial_cancelling = (
-            outer_task.cancelling() if outer_task is not None else 0
+        waiter_token = object()
+        self._inflight_probe_waiters.setdefault(shared_task, set()).add(
+            waiter_token
         )
+        remove_cb: Callable[[], None] | None = None
+        timer: asyncio.TimerHandle | None = None
+        on_shared_done: Callable[[asyncio.Task[CoreMeta]], None] | None = None
+
         try:
-            return await waiter
-        except asyncio.CancelledError:
-            outer_cancelled = (
-                outer_task is not None
-                and outer_task.cancelling() > initial_cancelling
+            remaining: float | None = None
+            if budget is not None:
+                if budget.is_cancelled:
+                    raise CoreBackendError("cancelled")
+                if budget.deadline_expired():
+                    raise CoreBackendError("timeout")
+                remaining = budget.remaining_seconds()
+                if remaining is not None and remaining <= 0.0:
+                    raise CoreBackendError("timeout")
+            if shared_task.done():
+                return await asyncio.shield(shared_task)
+
+            loop = asyncio.get_running_loop()
+            waiter: asyncio.Future[CoreMeta] = loop.create_future()
+
+            def _on_shared_done(done_task: asyncio.Task[CoreMeta]) -> None:
+                if waiter.done():
+                    return
+                if done_task.cancelled():
+                    waiter.cancel()
+                    return
+                exc = done_task.exception()
+                if exc is not None:
+                    waiter.set_exception(exc)
+                else:
+                    waiter.set_result(done_task.result())
+
+            on_shared_done = _on_shared_done
+            shared_task.add_done_callback(_on_shared_done)
+            cancelled_by_budget = False
+            timed_out_by_budget = False
+
+            if budget is not None:
+                def _on_budget_cancel() -> None:
+                    nonlocal cancelled_by_budget
+                    cancelled_by_budget = True
+                    if not waiter.done():
+                        waiter.cancel()
+
+                remove_cb = add_budget_cancel_callback(budget, _on_budget_cancel)
+
+            if remaining is not None:
+                def _on_deadline() -> None:
+                    nonlocal timed_out_by_budget
+                    timed_out_by_budget = True
+                    if not waiter.done():
+                        waiter.cancel()
+
+                timer = loop.call_later(remaining, _on_deadline)
+
+            outer_task = asyncio.current_task()
+            initial_cancelling = (
+                outer_task.cancelling() if outer_task is not None else 0
             )
-            if outer_cancelled:
+            try:
+                return await waiter
+            except asyncio.CancelledError:
+                outer_cancelled = (
+                    outer_task is not None
+                    and outer_task.cancelling() > initial_cancelling
+                )
+                if outer_cancelled:
+                    raise
+                if budget is not None and (
+                    cancelled_by_budget or budget.is_cancelled
+                ):
+                    raise CoreBackendError("cancelled") from None
+                if budget is not None and (
+                    timed_out_by_budget or budget.deadline_expired()
+                ):
+                    raise CoreBackendError("timeout") from None
                 raise
-            if cancelled_by_budget or budget.is_cancelled:
-                raise CoreBackendError("cancelled") from None
-            if timed_out_by_budget or budget.deadline_expired():
-                raise CoreBackendError("timeout") from None
-            raise
         finally:
             if timer is not None:
                 timer.cancel()
-            remove_cb()
-            shared_task.remove_done_callback(_on_shared_done)
+            if remove_cb is not None:
+                remove_cb()
+            if on_shared_done is not None:
+                shared_task.remove_done_callback(on_shared_done)
+            waiters = self._inflight_probe_waiters.get(shared_task)
+            if waiters is not None:
+                waiters.discard(waiter_token)
+                if not waiters:
+                    self._inflight_probe_waiters.pop(shared_task, None)
+                    if not shared_task.done():
+                        await self._cancel_and_drain_probe(shared_task)
 
     def _effective_cache_ttl(self) -> float:
         if (
@@ -844,10 +888,29 @@ class HttpCoreBackend:
         return min(self._capability_ttl_seconds, self._capability_retry_cooldown_seconds)
 
     async def _run_probe_once(self) -> CoreMeta:
+        prev_attempt_at = self._last_probe_attempt_at
         now = self._clock()
         self._last_probe_attempt_at = now
         try:
-            meta_resp = await self._client.get("/v1/meta")
+            return await asyncio.wait_for(
+                self._run_probe_once_body(now),
+                timeout=self._timeout_seconds,
+            )
+        except asyncio.CancelledError:
+            self._last_probe_attempt_at = prev_attempt_at
+            raise
+        except asyncio.TimeoutError:
+            self._last_probe_failed = True
+            raise CoreBackendError("timeout") from None
+
+    async def _run_probe_once_body(self, now: float) -> CoreMeta:
+        try:
+            meta_resp = await self._client.get(
+                "/v1/meta", timeout=self._timeout_seconds
+            )
+        except httpx.TimeoutException as exc:
+            self._last_probe_failed = True
+            raise CoreBackendError("timeout") from exc
         except httpx.HTTPError as exc:
             self._last_probe_failed = True
             raise CoreBackendError("llm_unavailable") from exc
@@ -868,7 +931,9 @@ class HttpCoreBackend:
         # Primary capability channel: GET /v1/capabilities.
         # GET /v1/meta keeps its published exact-key contract for Web/Windows clients.
         try:
-            caps_resp = await self._client.get("/v1/capabilities")
+            caps_resp = await self._client.get(
+                "/v1/capabilities", timeout=self._timeout_seconds
+            )
         except httpx.HTTPError:
             caps_resp = None
         if caps_resp is not None and caps_resp.status_code == 200:
@@ -894,7 +959,9 @@ class HttpCoreBackend:
         dictionary_revision: str | None = None
         if CAP_DICTIONARY_IDENTITY in caps:
             try:
-                dict_resp = await self._client.get("/v1/dictionary")
+                dict_resp = await self._client.get(
+                    "/v1/dictionary", timeout=self._timeout_seconds
+                )
                 if dict_resp.status_code == 200:
                     dict_body = dict_resp.json()
                     if isinstance(dict_body, Mapping):
@@ -960,6 +1027,7 @@ class HttpCoreBackend:
         def _cleanup(done_task: asyncio.Task[CoreMeta]) -> None:
             if self._inflight_probe is done_task:
                 self._inflight_probe = None
+            self._inflight_probe_waiters.pop(done_task, None)
             if not done_task.cancelled():
                 done_task.exception()
 
@@ -1562,14 +1630,16 @@ class HttpCoreBackend:
         return data
 
     async def aclose(self) -> None:
-        inflight = self._inflight_probe
+        probes: list[asyncio.Task[CoreMeta]] = []
+        if self._inflight_probe is not None:
+            probes.append(self._inflight_probe)
+        for task in list(self._inflight_probe_waiters):
+            if task not in probes:
+                probes.append(task)
         self._inflight_probe = None
-        if inflight is not None and not inflight.done():
-            inflight.cancel()
-            try:
-                await inflight
-            except BaseException:
-                pass
+        self._inflight_probe_waiters.clear()
+        for task in probes:
+            await self._cancel_and_drain_probe(task)
         await self._client.aclose()
 
 

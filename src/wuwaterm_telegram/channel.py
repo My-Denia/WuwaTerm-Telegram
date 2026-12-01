@@ -583,25 +583,39 @@ async def _run_coro_with_budget_cancel(
         remove_cb()
 
 
+def _release_unentered_admission(admission) -> None:
+    """Release pending slot & reserved budget tokens if ``__aenter__`` never ran."""
+    if getattr(admission, "_entered", False):
+        return
+    runtime = getattr(admission, "_runtime", None)
+    reservation_id = getattr(admission, "_reservation_id", None)
+    if runtime is not None and reservation_id is not None:
+        runtime._cancel_wait(reservation_id)
+
+
 async def _enter_admission_with_budget(
     admission,
     budget: OperationExecutionBudget,
 ) -> None:
     """Enter ``admission`` while allowing budget cancellation/expiry during wait.
 
-    Guarantees that if ``admission.__aenter__`` finishes concurrently with a
-    cancellation, the acquired slot is released before raising.
+    Guarantees that on any exception (budget already cancelled/expired before
+    entering, cancellation before/during ``__aenter__``, or cancellation racing
+    with acquisition), the reservation is released exactly once.
     """
     if budget.is_cancelled:
+        _release_unentered_admission(admission)
         raise LLMTranslationError(
             TRANSLATION_UNAVAILABLE_NOTICE, reason="cancelled"
         )
     if budget.deadline_expired():
+        _release_unentered_admission(admission)
         raise LLMTranslationError(
             TRANSLATION_UNAVAILABLE_NOTICE, reason="timeout"
         )
     remaining = budget.remaining_seconds()
     if remaining is not None and remaining <= 0.0:
+        _release_unentered_admission(admission)
         raise LLMTranslationError(
             TRANSLATION_UNAVAILABLE_NOTICE, reason="timeout"
         )
@@ -610,18 +624,22 @@ async def _enter_admission_with_budget(
         await admission.__aenter__()
         return
 
+    aenter_started = False
     entered = False
 
     async def _acquire() -> None:
-        nonlocal entered
+        nonlocal aenter_started, entered
+        aenter_started = True
         await admission.__aenter__()
         entered = True
 
     try:
         await _run_coro_with_budget_cancel(_acquire(), budget)
     except BaseException:
-        if entered:
+        if entered or getattr(admission, "_entered", False):
             await admission.__aexit__(None, None, None)
+        elif not aenter_started:
+            _release_unentered_admission(admission)
         raise
 
 
@@ -890,33 +908,18 @@ async def _handle_channel_post(
     raw_plain, raw_html, _raw_limit, _had_raw_html = _extract_raw_channel_content(
         message, config
     )
+    started_as_edit = is_edit
     aborted_ops: list[ChannelOperation] = []
     resume_observed = False
     existing_reply_id: int | None = None
-    if is_edit:
-        if chat_id is not None:
-            aborted_ops.extend(
-                _try_abort_superseded_operations(
-                    op_registry,
-                    runtime,
-                    chat_id=chat_id,
-                    message_id=message.message_id,
-                    incoming_update_id=incoming_update_id,
-                    raw_plain=raw_plain,
-                    raw_html=raw_html,
-                )
-            )
-        existing_reply_id = (
-            reply_index.get(chat_id, message.message_id)
-            if chat_id is not None
-            else None
-        )
-        if chat_id is not None:
-            waited_for_original = await reply_index.wait_in_flight(
-                chat_id, message.message_id
-            )
-            if not waited_for_original and existing_reply_id is None:
-                await asyncio.sleep(0)
+    edit_work_token: int | None = None
+    original_claim: OriginalPostClaim | None = None
+    operation: ChannelOperation | None = None
+    resuming_partial = False
+
+    if started_as_edit:
+        while True:
+            if chat_id is not None:
                 aborted_ops.extend(
                     _try_abort_superseded_operations(
                         op_registry,
@@ -928,38 +931,62 @@ async def _handle_channel_post(
                         raw_html=raw_html,
                     )
                 )
+            existing_reply_id = (
+                reply_index.get(chat_id, message.message_id)
+                if chat_id is not None
+                else None
+            )
+            if chat_id is not None:
                 waited_for_original = await reply_index.wait_in_flight(
                     chat_id, message.message_id
                 )
-            if waited_for_original:
-                if _queue_deadline_expired(context) or not _message_is_fresh(
-                    message, config.channel_max_age_seconds
-                ):
-                    _channel_event(
-                        runtime,
-                        stage="skipped",
-                        reason="stale_after_wait",
-                        message=message,
-                        chat_id=chat_id,
-                        is_edit=True,
-                        text_len=safe_text_len(initial_text),
+                if not waited_for_original and existing_reply_id is None:
+                    await asyncio.sleep(0)
+                    aborted_ops.extend(
+                        _try_abort_superseded_operations(
+                            op_registry,
+                            runtime,
+                            chat_id=chat_id,
+                            message_id=message.message_id,
+                            incoming_update_id=incoming_update_id,
+                            raw_plain=raw_plain,
+                            raw_html=raw_html,
+                        )
                     )
-                    return ChannelPostOutcome("expired", "stale_after_wait")
-                if not _passes_channel_delivery_gate(context, chat_id):
-                    _channel_event(
-                        runtime,
-                        stage="skipped",
-                        reason="authorization_changed_after_wait",
-                        message=message,
-                        chat_id=chat_id,
-                        is_edit=True,
-                        text_len=safe_text_len(initial_text),
+                    waited_for_original = await reply_index.wait_in_flight(
+                        chat_id, message.message_id
                     )
-                    return ChannelPostOutcome(
-                        "expired", "authorization_changed_after_wait"
-                    )
-                existing_reply_id = reply_index.get(chat_id, message.message_id)
-        if existing_reply_id is None:
+                if waited_for_original:
+                    if _queue_deadline_expired(context) or not _message_is_fresh(
+                        message, config.channel_max_age_seconds
+                    ):
+                        _channel_event(
+                            runtime,
+                            stage="skipped",
+                            reason="stale_after_wait",
+                            message=message,
+                            chat_id=chat_id,
+                            is_edit=True,
+                            text_len=safe_text_len(initial_text),
+                        )
+                        return ChannelPostOutcome("expired", "stale_after_wait")
+                    if not _passes_channel_delivery_gate(context, chat_id):
+                        _channel_event(
+                            runtime,
+                            stage="skipped",
+                            reason="authorization_changed_after_wait",
+                            message=message,
+                            chat_id=chat_id,
+                            is_edit=True,
+                            text_len=safe_text_len(initial_text),
+                        )
+                        return ChannelPostOutcome(
+                            "expired", "authorization_changed_after_wait"
+                        )
+                    existing_reply_id = reply_index.get(chat_id, message.message_id)
+            if existing_reply_id is not None:
+                is_edit = True
+                break
             if message_date is None:
                 _channel_event(
                     runtime,
@@ -984,18 +1011,52 @@ async def _handle_channel_post(
                     text_len=safe_text_len(initial_text),
                 )
                 return ChannelPostOutcome("permanent_skip", "edit_untracked")
-            LOGGER.info(
-                "channel autotranslate treating fresh edit as new post "
-                "incoming_message=%s",
-                redact_id(message.message_id),
+            claim = reply_index.claim_original(
+                chat_id,
+                message.message_id,
+                resume_observed=True,
+                resume_partial=False,
             )
-            is_edit = False
-            resume_observed = True
-    edit_work_token: int | None = None
-    original_claim: OriginalPostClaim | None = None
-    operation: ChannelOperation | None = None
-    resuming_partial = False
-    if not is_edit and chat_id is not None:
+            if claim.role == "producer":
+                LOGGER.info(
+                    "channel autotranslate treating fresh edit as new post "
+                    "incoming_message=%s",
+                    redact_id(message.message_id),
+                )
+                is_edit = False
+                resume_observed = True
+                original_claim = claim
+                break
+            if claim.role == "waiter":
+                # Another takeover edit claimed the producer slot right before
+                # us; keep edit semantics and loop to abort it (if newer with
+                # different content) or wait and apply our edit afterwards.
+                continue
+            if claim.role == "done":
+                existing_reply_id = reply_index.get(chat_id, message.message_id)
+                if existing_reply_id is not None:
+                    is_edit = True
+                    break
+                _channel_event(
+                    runtime,
+                    stage="skipped",
+                    reason="duplicate",
+                    message=message,
+                    chat_id=chat_id,
+                    text_len=safe_text_len(initial_text),
+                )
+                return ChannelPostOutcome("already_handled", "duplicate")
+            if claim.role == "partial":
+                _channel_event(
+                    runtime,
+                    stage="delivery",
+                    reason="partial_delivery",
+                    message=message,
+                    chat_id=chat_id,
+                    text_len=safe_text_len(initial_text),
+                )
+                return ChannelPostOutcome("uncertain_delivery", "partial_delivery")
+    elif chat_id is not None:
         from_queue = bool(getattr(context, "_from_channel_queue", False))
         if from_queue:
             resume_observed = True
@@ -1354,6 +1415,16 @@ async def _handle_channel_post(
                 mode="dictionary",
             )
             if (
+                started_as_edit
+                and not is_edit
+                and delivery.kind == "delivered"
+                and chat_id is not None
+                and incoming_update_id is not None
+            ):
+                reply_index.begin_edit(
+                    chat_id, message.message_id, incoming_update_id
+                )
+            if (
                 delivery.kind == "delivered"
                 and chat_id is not None
                 and not getattr(context, "_from_channel_queue", False)
@@ -1385,6 +1456,11 @@ async def _handle_channel_post(
                 text_len=safe_text_len(plain),
             )
             return ChannelPostOutcome("permanent_skip", "edit_yield")
+        translator: SentenceTranslator | None = (
+            None
+            if http_backend is not None
+            else context.application.bot_data[TRANSLATOR_KEY]
+        )
         admission, rejection_reason = runtime.reserve(required_calls)
         if (
             admission is None
@@ -1455,11 +1531,6 @@ async def _handle_channel_post(
                 context, config, resolved_rejection
             )
             return ChannelPostOutcome("retryable_failure", resolved_rejection)
-        translator: SentenceTranslator | None = (
-            None
-            if http_backend is not None
-            else context.application.bot_data[TRANSLATOR_KEY]
-        )
         try:
             await _enter_admission_with_budget(admission, op_budget)
         except LLMTranslationError as exc:
@@ -1753,6 +1824,16 @@ async def _handle_channel_post(
         resolved_update_id = incoming_update_id
 
         def _finalize_delivery(outcome: ChannelPostOutcome) -> ChannelPostOutcome:
+            if (
+                started_as_edit
+                and not is_edit
+                and outcome.kind == "delivered"
+                and chat_id is not None
+                and resolved_update_id is not None
+            ):
+                reply_index.begin_edit(
+                    chat_id, message.message_id, resolved_update_id
+                )
             if chat_id is None or getattr(context, "_from_channel_queue", False):
                 return outcome
             if outcome.kind == "delivered":
