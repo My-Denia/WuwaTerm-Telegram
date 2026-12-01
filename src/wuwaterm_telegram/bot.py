@@ -60,6 +60,10 @@ from .channel import (
     execute_queued_channel_task,
     send_with_flood_retry,
 )
+from .channel_operations import (
+    CHANNEL_OPERATIONS_KEY,
+    ChannelOperationRegistry,
+)
 from .channel_queue import (
     ChannelTaskQueue,
     DEFAULT_QUEUE_MAX_ATTEMPTS,
@@ -265,6 +269,7 @@ DIRECTION_FLAG_PREFIX_RE = re.compile(r"(?:--to|-to)\s+(?i:en|zh)\s+")
 ADMIN_ALLOWED_STATUSES = frozenset({"creator", "administrator"})
 ADMIN_STATUS_CACHE_TTL_SECONDS = 300.0
 DEFAULT_CHANNEL_MAX_AGE_SECONDS = 24 * 60 * 60
+DEFAULT_CHANNEL_OPERATION_MAX_SECONDS = 900.0
 ADMIN_CACHE_MAX_ENTRIES = 1024
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSY_ENV_VALUES = frozenset({"0", "false", "no", "off"})
@@ -425,6 +430,7 @@ class BotConfig:
     channel_text_limit: int = 4096
     channel_caption_limit: int = 1024
     channel_max_age_seconds: int = DEFAULT_CHANNEL_MAX_AGE_SECONDS
+    channel_operation_max_seconds: float = DEFAULT_CHANNEL_OPERATION_MAX_SECONDS
     channel_max_pending: int = 16
     channel_llm_calls_per_minute: int = 60
     channel_reply_index_path: str | None = None
@@ -518,6 +524,12 @@ class BotConfig:
                 DEFAULT_CHANNEL_MAX_AGE_SECONDS,
                 minimum=1,
                 maximum=2592000,
+            ),
+            channel_operation_max_seconds=_env_float(
+                "WUWATERM_CHANNEL_OPERATION_MAX_SECONDS",
+                DEFAULT_CHANNEL_OPERATION_MAX_SECONDS,
+                minimum=1.0,
+                maximum=3600.0,
             ),
             channel_max_pending=_env_int(
                 "WUWATERM_CHANNEL_MAX_PENDING",
@@ -1159,6 +1171,7 @@ def create_application(
     else:
         builder = ApplicationBuilder().token(token)
     builder = builder.post_init(_publish_commands)
+    builder = builder.post_stop(_stop_channel_queue_on_stop)
     app = builder.post_shutdown(_close_translator_on_shutdown).build()
     app.bot_data[CONFIG_KEY] = config
     service: TermService | None = None
@@ -1199,6 +1212,7 @@ def create_application(
         max_pending=config.channel_max_pending,
         llm_calls_per_minute=config.channel_llm_calls_per_minute,
     )
+    app.bot_data[CHANNEL_OPERATIONS_KEY] = ChannelOperationRegistry()
     queue_storage_path = (
         _channel_queue_path(config, db_path) if config.channel_queue_persist else None
     )
@@ -1262,26 +1276,56 @@ async def _log_update_error(
     )
 
 
+async def _stop_channel_queue_on_stop(application: Application) -> None:
+    """Stop the background channel retry queue before PTB tears down Bot HTTP."""
+    bot_data = getattr(application, "bot_data", None) or {}
+    queue = bot_data.get(CHANNEL_QUEUE_KEY)
+    if isinstance(queue, ChannelTaskQueue):
+        await queue.stop()
+
+
 async def _close_translator_on_shutdown(application: Application) -> None:
     bot_data = getattr(application, "bot_data", None) or {}
+    first_error: BaseException | None = None
+
+    def _record_error(exc: BaseException) -> None:
+        nonlocal first_error
+        if first_error is None:
+            first_error = exc
+
     try:
         queue = bot_data.get(CHANNEL_QUEUE_KEY)
         if isinstance(queue, ChannelTaskQueue):
-            await queue.stop()
+            try:
+                await queue.stop()
+            except Exception as exc:  # noqa: BLE001 - continue remaining cleanup
+                _record_error(exc)
         backend = bot_data.get(CORE_BACKEND_KEY)
         if isinstance(backend, HttpCoreBackend):
-            await backend.aclose()
+            try:
+                await backend.aclose()
+            except Exception as exc:  # noqa: BLE001 - continue remaining cleanup
+                _record_error(exc)
         translator = bot_data.get(TRANSLATOR_KEY)
         if isinstance(translator, SentenceTranslator):
-            await translator.aclose()
+            try:
+                await translator.aclose()
+            except Exception as exc:  # noqa: BLE001 - continue remaining cleanup
+                _record_error(exc)
     finally:
-        # Independent of the translator close above: flush queued snapshots
+        # Independent of the cleanup steps above: flush queued snapshots
         # so replies remembered just before exit are durable; otherwise the
         # offloaded save task can be cancelled during loop teardown and
         # replayed posts would be retranslated on restart.
         reply_index = bot_data.get(CHANNEL_REPLY_INDEX_KEY)
         if isinstance(reply_index, ChannelReplyIndex):
-            await reply_index.aflush()
+            try:
+                await reply_index.aflush()
+            except Exception as exc:  # noqa: BLE001 - report original error below
+                _record_error(exc)
+
+    if first_error is not None:
+        raise first_error
 
 
 def _channel_queue_path(config: BotConfig, db_path: str | Path) -> Path:
