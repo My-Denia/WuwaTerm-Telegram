@@ -322,6 +322,13 @@ async def _notify_owner_manual_intervention(
     notifier.mark_result(True, counted=counts)
 
 
+def _channel_now(queue: ChannelTaskQueue | None = None) -> float:
+    """Wall-clock timestamp aligned with queue's injected clock or channel.datetime."""
+    if queue is not None and queue._clock is not time.time:
+        return float(queue._clock())
+    return datetime.now(timezone.utc).timestamp()
+
+
 @dataclass
 class _DeliverySession:
     """Unified pre-send hook for new posts, edits, deletes, HTML fallback & dictionary hits.
@@ -396,9 +403,14 @@ class _DeliverySession:
                 self.last_reject_reason = "aborted"
                 return False, "aborted"
 
-        # Verify latest edit token & queue lease on every API call.
+        # Verify latest edit token before the first Bot API call starts. Once an
+        # edit has already sent its first chunk inside edit_delivery_lock, let it
+        # finish its chunk sequence and update reply_index atomically so a queued
+        # newer edit reloads the complete chunk list instead of seeing half-sent
+        # replies or orphans.
         if (
             self.is_edit
+            and not self.any_api_attempted
             and self.chat_id is not None
             and self.edit_work_token is not None
             and not self.reply_index.is_latest_edit(
@@ -408,12 +420,16 @@ class _DeliverySession:
             self.last_reject_reason = "stale_edit"
             return False, "stale_edit"
 
+        now = _channel_now(self.queue)
         if (
             self.queue is not None
             and self.chat_id is not None
             and self.lease_id is not None
             and not self.queue.is_delivery_lease_valid(
-                self.chat_id, self.message.message_id, lease_id=self.lease_id
+                self.chat_id,
+                self.message.message_id,
+                lease_id=self.lease_id,
+                now=now,
             )
         ):
             self.last_reject_reason = "lease_invalid"
@@ -423,7 +439,7 @@ class _DeliverySession:
         if self.queue is not None and self.chat_id is not None:
             if not self.delivering_persisted:
                 existing_unknown = self.queue.get_delivery_unknown(
-                    self.chat_id, self.message.message_id
+                    self.chat_id, self.message.message_id, now=now
                 )
                 if existing_unknown is not None:
                     self.prior_unknown_reason = existing_unknown.reason
@@ -441,6 +457,7 @@ class _DeliverySession:
                     length_limit=self.length_limit,
                     allow_known_edit=self.allow_known_edit,
                     allow_explicit_resend=self.allow_explicit_resend,
+                    now=now,
                 )
                 if not start.ok:
                     self.last_reject_reason = start.reason
@@ -457,6 +474,7 @@ class _DeliverySession:
                     self.message.message_id,
                     expected_chunks,
                     lease_id=self.lease_id,
+                    now=now,
                 ):
                     self.last_reject_reason = "persist_failed"
                     return False, "persist_failed"
@@ -482,6 +500,7 @@ class _DeliverySession:
             source="queue" if self.from_queue else "direct",
             chat_type=self.chat_type,
             length_limit=self.length_limit,
+            now=_channel_now(self.queue),
         )
 
     def finish_clean(self, *, clear_unknown: bool = False) -> None:
@@ -497,6 +516,7 @@ class _DeliverySession:
             self.chat_id,
             self.message.message_id,
             clear_unknown=clear_unknown,
+            now=_channel_now(self.queue),
         )
 
     def restore_prior_unknown_if_not_delivered(self) -> None:
@@ -522,6 +542,7 @@ class _DeliverySession:
             source="direct",
             chat_type=self.chat_type,
             length_limit=self.length_limit,
+            now=_channel_now(self.queue),
         )
 
 
@@ -1291,7 +1312,9 @@ async def _handle_channel_post(
             # Check DELIVERY_UNKNOWN before either editing a partial reply or
             # entering the "treat fresh edit as new post" branch.
             unknown_rec = (
-                queue.get_delivery_unknown(chat_id, message.message_id)
+                queue.get_delivery_unknown(
+                    chat_id, message.message_id, now=_channel_now(queue)
+                )
                 if chat_id is not None
                 else None
             )
@@ -1404,7 +1427,9 @@ async def _handle_channel_post(
                 )
                 return ChannelPostOutcome("uncertain_delivery", "partial_delivery")
     elif chat_id is not None:
-        if queue.has_delivery_unknown(chat_id, message.message_id):
+        if queue.has_delivery_unknown(
+            chat_id, message.message_id, now=_channel_now(queue)
+        ):
             LOGGER.warning(
                 "channel post blocked by delivery_unknown (manual intervention required) "
                 "chat=%s incoming_message=%s",
@@ -1861,7 +1886,9 @@ async def _handle_channel_post(
             and not explicit_resend
             and not allow_known_edit
             and queue.is_unknown_cap_reached(
-                chat_id=chat_id, message_id=message.message_id
+                chat_id=chat_id,
+                message_id=message.message_id,
+                now=_channel_now(queue),
             )
         ):
             _channel_event(
