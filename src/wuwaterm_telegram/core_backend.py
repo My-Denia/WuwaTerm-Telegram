@@ -646,6 +646,7 @@ class HttpCoreBackend:
         self._last_probe_failed = False
         self._inflight_probe: asyncio.Task[CoreMeta] | None = None
         self._inflight_probe_waiters: dict[asyncio.Task[CoreMeta], set[object]] = {}
+        self._probe_generation = 0
 
     @property
     def backend_kind(self) -> Literal["http", "local"]:
@@ -887,7 +888,12 @@ class HttpCoreBackend:
             return self._capability_ttl_seconds
         return min(self._capability_ttl_seconds, self._capability_retry_cooldown_seconds)
 
-    async def _run_probe_once(self) -> CoreMeta:
+    async def _run_probe_once(self, *, generation: int | None = None) -> CoreMeta:
+        if generation is None:
+            self._probe_generation += 1
+            my_gen = self._probe_generation
+        else:
+            my_gen = generation
         prev_attempt_at = self._last_probe_attempt_at
         now = self._clock()
         self._last_probe_attempt_at = now
@@ -897,7 +903,8 @@ class HttpCoreBackend:
                 timeout=self._timeout_seconds,
             )
         except asyncio.CancelledError:
-            self._last_probe_attempt_at = prev_attempt_at
+            if self._probe_generation == my_gen:
+                self._last_probe_attempt_at = prev_attempt_at
             raise
         except asyncio.TimeoutError:
             self._last_probe_failed = True
@@ -1021,7 +1028,9 @@ class HttpCoreBackend:
                 inflight, budget=budget
             )
 
-        task = asyncio.create_task(self._run_probe_once())
+        self._probe_generation += 1
+        generation = self._probe_generation
+        task = asyncio.create_task(self._run_probe_once(generation=generation))
         self._inflight_probe = task
 
         def _cleanup(done_task: asyncio.Task[CoreMeta]) -> None:

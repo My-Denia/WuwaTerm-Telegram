@@ -1896,3 +1896,77 @@ def test_http_backend_shared_probe_cancels_when_last_waiter_leaves_and_bounds_pr
             await short_backend.aclose()
 
     asyncio.run(exercise())
+
+
+def test_http_backend_cancelled_probe_cleanup_does_not_clobber_newer_probe_timestamp():
+    from wuwaterm_telegram.channel_operations import ChannelOperationBudget
+
+    now = [100.0]
+    old_started = asyncio.Event()
+    old_in_cleanup = asyncio.Event()
+    allow_old_cleanup = asyncio.Event()
+    meta_calls = [0]
+
+    class _OverlappingProbeTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/meta":
+                meta_calls[0] += 1
+                if meta_calls[0] == 1:
+                    old_started.set()
+                    try:
+                        await asyncio.sleep(30.0)
+                    finally:
+                        old_in_cleanup.set()
+                        await allow_old_cleanup.wait()
+                return httpx.Response(503, json={"error": {"code": "llm_unavailable"}})
+            raise AssertionError(f"unexpected request: {request.url}")
+
+    async def exercise() -> None:
+        backend = HttpCoreBackend(
+            "http://127.0.0.1:8000",
+            timeout_seconds=30.0,
+            capability_retry_cooldown_seconds=60.0,
+            transport=_OverlappingProbeTransport(),
+            clock=lambda: now[0],
+        )
+        try:
+            old_budget = ChannelOperationBudget(
+                max_total_calls=1,
+                max_corrective_calls=0,
+                max_corrective_calls_per_segment=0,
+                timeout_seconds=30.0,
+                clock=lambda: now[0],
+            )
+            old_waiter = asyncio.create_task(
+                backend.probe_capabilities(execution_budget=old_budget)
+            )
+            await asyncio.wait_for(old_started.wait(), timeout=1.0)
+            assert backend._last_probe_attempt_at == 100.0
+
+            # Cancel old waiter; old probe enters cleanup and pauses while draining.
+            old_budget.cancel("superseded_by_edit")
+            await asyncio.wait_for(old_in_cleanup.wait(), timeout=1.0)
+
+            # While old probe is still unwinding, a newer probe starts and finishes.
+            now[0] = 200.0
+            with pytest.raises(CoreBackendError) as newer_err:
+                await asyncio.wait_for(backend.probe_capabilities(), timeout=1.0)
+            assert newer_err.value.code == "llm_unavailable"
+            assert backend._last_probe_attempt_at == 200.0
+
+            # Release old probe cleanup; rollback must NOT overwrite newer probe timestamp.
+            allow_old_cleanup.set()
+            with pytest.raises(CoreBackendError) as old_err:
+                await asyncio.wait_for(old_waiter, timeout=1.0)
+            assert old_err.value.code == "cancelled"
+            assert backend._last_probe_attempt_at == 200.0
+
+            # Cooldown remains intact for subsequent ensure_capabilities_fresh calls.
+            now[0] = 205.0
+            assert await backend.ensure_capabilities_fresh() is None
+            assert meta_calls[0] == 2
+        finally:
+            allow_old_cleanup.set()
+            await backend.aclose()
+
+    asyncio.run(exercise())
