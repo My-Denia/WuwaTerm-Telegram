@@ -40,6 +40,16 @@ from wuwaterm.segmentation import (
 )
 
 from .channel_checks import check_channel_translation
+from .channel_operations import (
+    CHANNEL_OPERATIONS_KEY,
+    ChannelOperation,
+    ChannelOperationBudget,
+    ChannelOperationKind,
+    ChannelOperationRegistry,
+    add_budget_cancel_callback,
+    compute_content_key,
+    new_operation_id,
+)
 from .channel_queue import ChannelTask, ChannelTaskQueue, TaskExecutionOutcome
 from .channel_reply_index import ChannelReplyIndex, OriginalPostClaim
 from .channel_runtime import ChannelRuntime
@@ -139,6 +149,8 @@ CAPACITY_NOTIFY_FAILURE_RETRY_SECONDS = 60.0
 # next new post: a yielded edit only delays refreshing an already-delivered
 # translation, a rejected new post means no translation appears at all.
 EDIT_BUDGET_HEADROOM_CALLS = 2
+DEFAULT_CHANNEL_OPERATION_MAX_SECONDS = 900.0
+_ABORTED_SLOT_RELEASE_WAIT_SECONDS = 0.5
 
 
 class CapacitySkipNotifier:
@@ -339,6 +351,332 @@ def _channel_queue(
 def _http_core_backend(context: ContextTypes.DEFAULT_TYPE) -> HttpCoreBackend | None:
     backend = context.application.bot_data.get(CORE_BACKEND_KEY)
     return backend if isinstance(backend, HttpCoreBackend) else None
+
+
+def _channel_operations(
+    context: ContextTypes.DEFAULT_TYPE,
+) -> ChannelOperationRegistry:
+    registry = context.application.bot_data.get(CHANNEL_OPERATIONS_KEY)
+    if isinstance(registry, ChannelOperationRegistry):
+        return registry
+    registry = ChannelOperationRegistry()
+    context.application.bot_data[CHANNEL_OPERATIONS_KEY] = registry
+    return registry
+
+
+def _extract_raw_channel_content(
+    message, config: "BotConfig"
+) -> tuple[str, str | None, int, bool]:
+    """Return ``(plain, normalized_html, length_limit, had_raw_html)``."""
+    if message.text:
+        plain = message.text
+        raw_html = message.text_html
+        length_limit = config.channel_text_limit
+    elif message.caption:
+        plain = message.caption
+        raw_html = message.caption_html
+        length_limit = config.channel_caption_limit
+    else:
+        return "", None, config.channel_text_limit, False
+    if not raw_html:
+        return plain, None, length_limit, False
+    return plain, normalize_telegram_html(raw_html), length_limit, True
+
+
+def _plan_channel_calls(
+    runtime: ChannelRuntime,
+    pipeline_plain: str,
+    html_text: str | None,
+) -> tuple[
+    int,
+    bool,
+    int,
+    int,
+    list[tuple[str, str, str]] | None,
+    list[object] | None,
+]:
+    """Plan LLM call counts, corrective allowance, and segments for one post."""
+    planned_html_segments: list[tuple[str, str, str]] | None = None
+    planned_plain_segments: list[object] | None = None
+    if len(pipeline_plain) <= LLM_INPUT_CHAR_LIMIT:
+        required_calls = (
+            min(2, runtime.llm_calls_per_minute) if html_text else 1
+        )
+        allow_plain_fallback = bool(html_text) and required_calls >= 2
+        max_corrective_calls = 1 if allow_plain_fallback else 0
+        max_corrective_per_segment = 1 if allow_plain_fallback else 0
+        return (
+            required_calls,
+            allow_plain_fallback,
+            max_corrective_calls,
+            max_corrective_per_segment,
+            planned_html_segments,
+            planned_plain_segments,
+        )
+    (
+        planned_html_segments,
+        planned_plain_segments,
+        base_calls,
+    ) = _plan_long_channel_segments(pipeline_plain, html_text)
+    if planned_html_segments is not None:
+        # Reserve at most 1 shared HTML->plain fallback call when per-minute
+        # budget permits, while keeping per-segment timeout/paragraph
+        # corrective retries disabled (max_corrective_calls_per_segment=0).
+        fallback_slot = (
+            1 if runtime.llm_calls_per_minute > base_calls else 0
+        )
+        required_calls = base_calls + fallback_slot
+        allow_plain_fallback = fallback_slot >= 1
+        max_corrective_calls = fallback_slot
+        max_corrective_per_segment = 0
+    else:
+        required_calls = base_calls
+        allow_plain_fallback = False
+        max_corrective_calls = 0
+        max_corrective_per_segment = 0
+    return (
+        required_calls,
+        allow_plain_fallback,
+        max_corrective_calls,
+        max_corrective_per_segment,
+        planned_html_segments,
+        planned_plain_segments,
+    )
+
+
+def _compute_channel_operation_timeout_seconds(
+    context: ContextTypes.DEFAULT_TYPE,
+    config: "BotConfig",
+    message,
+    *,
+    planned_calls: int,
+    per_call_timeout: float,
+) -> float:
+    """Convert wall-clock deadlines to relative seconds for monotonic budgets.
+
+    Picks the earliest of:
+    1. Per-post operation cap: ``min(per_call_timeout * planned_calls, max_op_cap)``
+    2. Queue expiry deadline (if replayed from ``ChannelTaskQueue``)
+    3. Post freshness horizon (``message.date + channel_max_age_seconds``)
+    """
+    max_op_cap = float(
+        getattr(
+            config,
+            "channel_operation_max_seconds",
+            DEFAULT_CHANNEL_OPERATION_MAX_SECONDS,
+        )
+    )
+    base_cap = min(
+        max(0.0, float(per_call_timeout)) * max(1, int(planned_calls)),
+        max(0.0, max_op_cap),
+    )
+    wall_clock = getattr(context, "_queue_clock", None)
+    candidates = [base_cap]
+    queue_expires_at = getattr(context, "_queue_expires_at", None)
+    if queue_expires_at is not None:
+        now_queue = float(wall_clock()) if wall_clock is not None else time.time()
+        candidates.append(max(0.0, float(queue_expires_at) - now_queue))
+    message_date = getattr(message, "date", None)
+    if message_date is not None:
+        now_post = (
+            float(wall_clock())
+            if wall_clock is not None
+            else datetime.now(timezone.utc).timestamp()
+        )
+        post_expires_at = message_date.timestamp() + float(
+            config.channel_max_age_seconds
+        )
+        candidates.append(max(0.0, post_expires_at - now_post))
+    return max(0.0, min(candidates))
+
+
+async def _run_coro_with_budget_cancel(
+    coro,
+    budget: OperationExecutionBudget,
+):
+    """Await ``coro`` with immediate budget-cancel and total-deadline interrupts.
+
+    Distinguishes cooperative budget cancellation from external task
+    cancellation; when both occur concurrently, external ``CancelledError``
+    takes precedence.
+    """
+    if budget.is_cancelled:
+        coro.close()
+        raise LLMTranslationError(
+            TRANSLATION_UNAVAILABLE_NOTICE, reason="cancelled"
+        )
+    if budget.deadline_expired():
+        coro.close()
+        raise LLMTranslationError(
+            TRANSLATION_UNAVAILABLE_NOTICE, reason="timeout"
+        )
+    remaining = budget.remaining_seconds()
+    if remaining is not None and remaining <= 0.0:
+        coro.close()
+        raise LLMTranslationError(
+            TRANSLATION_UNAVAILABLE_NOTICE, reason="timeout"
+        )
+
+    task = asyncio.create_task(coro)
+    cancelled_by_budget = False
+    timed_out_by_budget = False
+    outer_task = asyncio.current_task()
+    initial_cancelling = (
+        outer_task.cancelling() if outer_task is not None else 0
+    )
+
+    def _on_budget_cancel() -> None:
+        nonlocal cancelled_by_budget
+        cancelled_by_budget = True
+        if not task.done():
+            task.cancel()
+
+    remove_cb = add_budget_cancel_callback(budget, _on_budget_cancel)
+    timer: asyncio.TimerHandle | None = None
+    if remaining is not None:
+        loop = asyncio.get_running_loop()
+
+        def _on_deadline() -> None:
+            nonlocal timed_out_by_budget
+            timed_out_by_budget = True
+            if not task.done():
+                task.cancel()
+
+        timer = loop.call_later(remaining, _on_deadline)
+
+    try:
+        try:
+            return await task
+        except asyncio.CancelledError:
+            outer_cancelled = (
+                outer_task is not None
+                and outer_task.cancelling() > initial_cancelling
+            )
+            if not task.done():
+                task.cancel()
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    outer_cancelled = True
+                    if not task.done():
+                        task.cancel()
+                except BaseException:
+                    break
+            else:
+                if not task.cancelled():
+                    task.exception()
+            if outer_cancelled:
+                raise
+            if cancelled_by_budget or budget.is_cancelled:
+                raise LLMTranslationError(
+                    TRANSLATION_UNAVAILABLE_NOTICE, reason="cancelled"
+                ) from None
+            if timed_out_by_budget or budget.deadline_expired():
+                raise LLMTranslationError(
+                    TRANSLATION_UNAVAILABLE_NOTICE, reason="timeout"
+                ) from None
+            raise
+    finally:
+        if timer is not None:
+            timer.cancel()
+        remove_cb()
+
+
+async def _enter_admission_with_budget(
+    admission,
+    budget: OperationExecutionBudget,
+) -> None:
+    """Enter ``admission`` while allowing budget cancellation/expiry during wait.
+
+    Guarantees that if ``admission.__aenter__`` finishes concurrently with a
+    cancellation, the acquired slot is released before raising.
+    """
+    if budget.is_cancelled:
+        raise LLMTranslationError(
+            TRANSLATION_UNAVAILABLE_NOTICE, reason="cancelled"
+        )
+    if budget.deadline_expired():
+        raise LLMTranslationError(
+            TRANSLATION_UNAVAILABLE_NOTICE, reason="timeout"
+        )
+    remaining = budget.remaining_seconds()
+    if remaining is not None and remaining <= 0.0:
+        raise LLMTranslationError(
+            TRANSLATION_UNAVAILABLE_NOTICE, reason="timeout"
+        )
+    semaphore = getattr(getattr(admission, "_runtime", None), "_semaphore", None)
+    if semaphore is not None and not semaphore.locked():
+        await admission.__aenter__()
+        return
+
+    entered = False
+
+    async def _acquire() -> None:
+        nonlocal entered
+        await admission.__aenter__()
+        entered = True
+
+    try:
+        await _run_coro_with_budget_cancel(_acquire(), budget)
+    except BaseException:
+        if entered:
+            await admission.__aexit__(None, None, None)
+        raise
+
+
+def _try_abort_superseded_operations(
+    op_registry: ChannelOperationRegistry,
+    runtime: ChannelRuntime,
+    *,
+    chat_id: int,
+    message_id: int,
+    incoming_update_id: int | None,
+    raw_plain: str,
+    raw_html: str | None,
+) -> list[ChannelOperation]:
+    """Abort translating operations for ``(chat_id, message_id)`` when eligible."""
+    if incoming_update_id is None or not raw_plain or not raw_plain.strip():
+        return []
+    post_key = (chat_id, message_id)
+    active_ops = op_registry.get_active(post_key)
+    if not active_ops:
+        return []
+    incoming_content_key = compute_content_key(raw_plain, raw_html)
+    # Never abort an in-flight edit if this incoming edit will permanently yield
+    # on per-minute headroom (otherwise both edits are lost). Original posts are
+    # always eligible because a takeover edit proceeds as a new post (no yield).
+    allowed_kinds: frozenset[ChannelOperationKind] = frozenset(
+        {"original", "edit"}
+    )
+    if any(op.kind == "edit" for op in active_ops):
+        pipeline_plain = strip_telegram_wrapper_noise(
+            raw_plain, keep_paragraphs=True
+        )
+        required_calls, *_rest = _plan_channel_calls(
+            runtime, pipeline_plain, raw_html
+        )
+        if runtime.budget_remaining() < min(
+            required_calls + EDIT_BUDGET_HEADROOM_CALLS,
+            runtime.llm_calls_per_minute,
+        ):
+            allowed_kinds = frozenset({"original"})
+    aborted = op_registry.abort_superseded(
+        post_key,
+        new_update_id=incoming_update_id,
+        new_content_key=incoming_content_key,
+        reason="superseded_by_edit",
+        allowed_kinds=allowed_kinds,
+    )
+    for op in aborted:
+        LOGGER.info(
+            "channel_operation action=abort_superseded op_id=%s chat=%s incoming_message=%s kind=%s",
+            op.operation_id,
+            redact_id(chat_id),
+            redact_id(message_id),
+            op.kind,
+        )
+    return aborted
 
 
 def _queue_deadline_expired(context: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -546,9 +884,28 @@ async def _handle_channel_post(
     reply_index: ChannelReplyIndex = context.application.bot_data[
         CHANNEL_REPLY_INDEX_KEY
     ]
+    op_registry = _channel_operations(context)
+    raw_update_id = getattr(update, "update_id", None)
+    incoming_update_id = raw_update_id if isinstance(raw_update_id, int) else None
+    raw_plain, raw_html, _raw_limit, _had_raw_html = _extract_raw_channel_content(
+        message, config
+    )
+    aborted_ops: list[ChannelOperation] = []
     resume_observed = False
     existing_reply_id: int | None = None
     if is_edit:
+        if chat_id is not None:
+            aborted_ops.extend(
+                _try_abort_superseded_operations(
+                    op_registry,
+                    runtime,
+                    chat_id=chat_id,
+                    message_id=message.message_id,
+                    incoming_update_id=incoming_update_id,
+                    raw_plain=raw_plain,
+                    raw_html=raw_html,
+                )
+            )
         existing_reply_id = (
             reply_index.get(chat_id, message.message_id)
             if chat_id is not None
@@ -560,10 +917,47 @@ async def _handle_channel_post(
             )
             if not waited_for_original and existing_reply_id is None:
                 await asyncio.sleep(0)
+                aborted_ops.extend(
+                    _try_abort_superseded_operations(
+                        op_registry,
+                        runtime,
+                        chat_id=chat_id,
+                        message_id=message.message_id,
+                        incoming_update_id=incoming_update_id,
+                        raw_plain=raw_plain,
+                        raw_html=raw_html,
+                    )
+                )
                 waited_for_original = await reply_index.wait_in_flight(
                     chat_id, message.message_id
                 )
             if waited_for_original:
+                if _queue_deadline_expired(context) or not _message_is_fresh(
+                    message, config.channel_max_age_seconds
+                ):
+                    _channel_event(
+                        runtime,
+                        stage="skipped",
+                        reason="stale_after_wait",
+                        message=message,
+                        chat_id=chat_id,
+                        is_edit=True,
+                        text_len=safe_text_len(initial_text),
+                    )
+                    return ChannelPostOutcome("expired", "stale_after_wait")
+                if not _passes_channel_delivery_gate(context, chat_id):
+                    _channel_event(
+                        runtime,
+                        stage="skipped",
+                        reason="authorization_changed_after_wait",
+                        message=message,
+                        chat_id=chat_id,
+                        is_edit=True,
+                        text_len=safe_text_len(initial_text),
+                    )
+                    return ChannelPostOutcome(
+                        "expired", "authorization_changed_after_wait"
+                    )
                 existing_reply_id = reply_index.get(chat_id, message.message_id)
         if existing_reply_id is None:
             if message_date is None:
@@ -599,6 +993,7 @@ async def _handle_channel_post(
             resume_observed = True
     edit_work_token: int | None = None
     original_claim: OriginalPostClaim | None = None
+    operation: ChannelOperation | None = None
     resuming_partial = False
     if not is_edit and chat_id is not None:
         from_queue = bool(getattr(context, "_from_channel_queue", False))
@@ -646,15 +1041,10 @@ async def _handle_channel_post(
             existing_reply_id = reply_index.get(chat_id, message.message_id)
         original_claim = claim
     try:
-        if message.text:
-            plain = message.text
-            html_text = message.text_html
-            length_limit = config.channel_text_limit
-        elif message.caption:
-            plain = message.caption
-            html_text = message.caption_html
-            length_limit = config.channel_caption_limit
-        else:
+        plain, html_text, length_limit, had_raw_html = _extract_raw_channel_content(
+            message, config
+        )
+        if not plain:
             _channel_event(
                 runtime,
                 stage="skipped",
@@ -664,7 +1054,7 @@ async def _handle_channel_post(
                 is_edit=is_edit,
             )
             return ChannelPostOutcome("permanent_skip", "no_text")
-        if not html_text:
+        if not had_raw_html:
             _channel_event(
                 runtime,
                 stage="received",
@@ -674,9 +1064,6 @@ async def _handle_channel_post(
                 is_edit=is_edit,
                 text_len=safe_text_len(plain),
             )
-            html_text = None
-        else:
-            html_text = normalize_telegram_html(html_text)
         pipeline_plain = strip_telegram_wrapper_noise(plain, keep_paragraphs=True)
         cjk = count_cjk(pipeline_plain)
         if pipeline_plain and cjk >= config.channel_min_cjk:
@@ -712,6 +1099,93 @@ async def _handle_channel_post(
             )
             return ChannelPostOutcome("permanent_skip", "too_long")
 
+        (
+            required_calls,
+            allow_plain_fallback,
+            max_corrective_calls,
+            max_corrective_per_segment,
+            planned_html_segments,
+            planned_plain_segments,
+        ) = _plan_channel_calls(runtime, pipeline_plain, html_text)
+        per_call_timeout = (
+            http_backend.timeout_seconds
+            if http_backend is not None
+            else float(config.llm_timeout_seconds)
+        )
+        op_timeout_seconds = _compute_channel_operation_timeout_seconds(
+            context,
+            config,
+            message,
+            planned_calls=required_calls,
+            per_call_timeout=per_call_timeout,
+        )
+        op_clock = op_registry.clock
+        if (
+            op_clock is time.monotonic
+            and http_backend is not None
+            and getattr(http_backend, "_clock", time.monotonic) is not time.monotonic
+        ):
+            op_clock = http_backend._clock
+        op_budget = ChannelOperationBudget(
+            max_total_calls=required_calls,
+            max_corrective_calls=max_corrective_calls,
+            max_corrective_calls_per_segment=max_corrective_per_segment,
+            timeout_seconds=op_timeout_seconds,
+            clock=op_clock,
+        )
+        op_kind: ChannelOperationKind = (
+            "resume"
+            if resuming_partial
+            else ("edit" if is_edit else "original")
+        )
+        if chat_id is not None:
+            operation = ChannelOperation(
+                operation_id=new_operation_id(),
+                post_key=(chat_id, message.message_id),
+                update_id=incoming_update_id,
+                kind=op_kind,
+                content_key=compute_content_key(plain, html_text),
+                budget=op_budget,
+            )
+            op_registry.register(operation)
+
+        def _budget_cancelled_outcome(
+            *, stage_for_other: str = "llm", mode: str = "none"
+        ) -> ChannelPostOutcome:
+            cancel_reason = op_budget.cancel_reason or "cancelled"
+            if cancel_reason == "superseded_by_edit":
+                _channel_event(
+                    runtime,
+                    stage="skipped",
+                    reason="superseded_by_edit",
+                    message=message,
+                    chat_id=chat_id,
+                    is_edit=is_edit,
+                    direction=direction,
+                    text_len=safe_text_len(plain),
+                    mode=mode,
+                )
+                return ChannelPostOutcome("already_handled", "superseded_by_edit")
+            _channel_event(
+                runtime,
+                stage=stage_for_other,
+                reason=cancel_reason,
+                message=message,
+                chat_id=chat_id,
+                is_edit=is_edit,
+                direction=direction,
+                text_len=safe_text_len(plain),
+                mode=mode,
+            )
+            return ChannelPostOutcome("permanent_skip", cancel_reason)
+
+        def _enter_delivering_or_abort() -> ChannelPostOutcome | None:
+            if operation is not None and not op_registry.enter_delivering(
+                operation
+            ):
+                return _budget_cancelled_outcome(stage_for_other="skipped")
+            return None
+
         official: str | None = None
         if http_backend is not None:
             if (
@@ -721,11 +1195,15 @@ async def _handle_channel_post(
             ):
                 try:
                     official = await http_backend.lookup_exact(
-                        pipeline_plain, to_chinese=to_chinese
+                        pipeline_plain,
+                        to_chinese=to_chinese,
+                        execution_budget=op_budget,
                     )
                 except CoreBackendError as exc:
                     if exc.code in {"invalid_request", "input_too_long"}:
                         official = None
+                    elif exc.code == "cancelled":
+                        return _budget_cancelled_outcome(mode="http-lookup")
                     else:
                         reason = (
                             "upstream" if exc.code == "llm_unavailable" else exc.code
@@ -754,7 +1232,9 @@ async def _handle_channel_post(
                             length_limit=length_limit,
                             reason=reason,
                         )
-                        return ChannelPostOutcome("retryable_failure", reason)
+                        if reason in RECOVERABLE_CHANNEL_REASONS:
+                            return ChannelPostOutcome("retryable_failure", reason)
+                        return ChannelPostOutcome("permanent_skip", reason)
         else:
             service: TermService = context.application.bot_data[SERVICE_KEY]
             lookup_result = service.lookup_exact(pipeline_plain)
@@ -768,8 +1248,12 @@ async def _handle_channel_post(
         if not official:
             if http_backend is not None:
                 try:
-                    remote_llm_ok = await http_backend.llm_available()
+                    remote_llm_ok = await http_backend.llm_available(
+                        execution_budget=op_budget
+                    )
                 except CoreBackendError as exc:
+                    if exc.code == "cancelled":
+                        return _budget_cancelled_outcome(mode="http-probe")
                     reason = "upstream" if exc.code == "llm_unavailable" else exc.code
                     _channel_event(
                         runtime,
@@ -795,7 +1279,9 @@ async def _handle_channel_post(
                         length_limit=length_limit,
                         reason=reason,
                     )
-                    return ChannelPostOutcome("retryable_failure", reason)
+                    if reason in RECOVERABLE_CHANNEL_REASONS:
+                        return ChannelPostOutcome("retryable_failure", reason)
+                    return ChannelPostOutcome("permanent_skip", reason)
                 if not remote_llm_ok:
                     _channel_event(
                         runtime,
@@ -834,12 +1320,14 @@ async def _handle_channel_post(
                     text_len=safe_text_len(plain),
                 )
                 return ChannelPostOutcome("expired", "authorization_changed")
+            aborted_outcome = _enter_delivering_or_abort()
+            if aborted_outcome is not None:
+                return aborted_outcome
             if is_edit and chat_id is not None:
-                update_id = getattr(update, "update_id", None)
                 edit_work_token = reply_index.begin_edit(
                     chat_id,
                     message.message_id,
-                    update_id if isinstance(update_id, int) else None,
+                    incoming_update_id,
                 )
             _channel_event(
                 runtime,
@@ -872,45 +1360,13 @@ async def _handle_channel_post(
             ):
                 existing_queue = context.application.bot_data.get(CHANNEL_QUEUE_KEY)
                 if isinstance(existing_queue, ChannelTaskQueue):
-                    update_id = getattr(update, "update_id", None)
                     existing_queue.cancel_pending(
                         chat_id,
                         message.message_id,
-                        update_id=update_id if isinstance(update_id, int) else None,
+                        update_id=incoming_update_id,
                     )
             return delivery
 
-        planned_html_segments: list[tuple[str, str, str]] | None = None
-        planned_plain_segments: list[object] | None = None
-        if len(pipeline_plain) <= LLM_INPUT_CHAR_LIMIT:
-            required_calls = (
-                min(2, runtime.llm_calls_per_minute) if html_text else 1
-            )
-            allow_plain_fallback = bool(html_text) and required_calls >= 2
-            max_corrective_calls = 1 if allow_plain_fallback else 0
-            max_corrective_per_segment = 1 if allow_plain_fallback else 0
-        else:
-            (
-                planned_html_segments,
-                planned_plain_segments,
-                base_calls,
-            ) = _plan_long_channel_segments(pipeline_plain, html_text)
-            if planned_html_segments is not None:
-                # Reserve at most 1 shared HTML->plain fallback call when per-minute
-                # budget permits, while keeping per-segment timeout/paragraph
-                # corrective retries disabled (max_corrective_calls_per_segment=0).
-                fallback_slot = (
-                    1 if runtime.llm_calls_per_minute > base_calls else 0
-                )
-                required_calls = base_calls + fallback_slot
-                allow_plain_fallback = fallback_slot >= 1
-                max_corrective_calls = fallback_slot
-                max_corrective_per_segment = 0
-            else:
-                required_calls = base_calls
-                allow_plain_fallback = False
-                max_corrective_calls = 0
-                max_corrective_per_segment = 0
         if is_edit and (
             runtime.budget_remaining()
             < min(
@@ -930,6 +1386,46 @@ async def _handle_channel_post(
             )
             return ChannelPostOutcome("permanent_skip", "edit_yield")
         admission, rejection_reason = runtime.reserve(required_calls)
+        if (
+            admission is None
+            and rejection_reason == "queue_full"
+            and aborted_ops
+        ):
+            for aborted_op in aborted_ops:
+                await op_registry.wait_released(
+                    aborted_op, timeout=_ABORTED_SLOT_RELEASE_WAIT_SECONDS
+                )
+            if op_budget.is_cancelled:
+                return _budget_cancelled_outcome(stage_for_other="skipped")
+            if _queue_deadline_expired(context) or not _message_is_fresh(
+                message, config.channel_max_age_seconds
+            ):
+                _channel_event(
+                    runtime,
+                    stage="skipped",
+                    reason="stale_after_wait",
+                    message=message,
+                    chat_id=chat_id,
+                    is_edit=is_edit,
+                    direction=direction,
+                    text_len=safe_text_len(plain),
+                )
+                return ChannelPostOutcome("expired", "stale_after_wait")
+            if not _passes_channel_delivery_gate(context, chat_id):
+                _channel_event(
+                    runtime,
+                    stage="skipped",
+                    reason="authorization_changed_after_wait",
+                    message=message,
+                    chat_id=chat_id,
+                    is_edit=is_edit,
+                    direction=direction,
+                    text_len=safe_text_len(plain),
+                )
+                return ChannelPostOutcome(
+                    "expired", "authorization_changed_after_wait"
+                )
+            admission, rejection_reason = runtime.reserve(required_calls)
         if admission is None:
             resolved_rejection = rejection_reason or "admission_rejected"
             _channel_event(
@@ -964,7 +1460,56 @@ async def _handle_channel_post(
             if http_backend is not None
             else context.application.bot_data[TRANSLATOR_KEY]
         )
-        async with admission:
+        try:
+            await _enter_admission_with_budget(admission, op_budget)
+        except LLMTranslationError as exc:
+            reason = getattr(exc, "reason", "translation_unavailable")
+            if reason == "cancelled":
+                return _budget_cancelled_outcome(mode="admission-wait")
+            if reason == "timeout" and (
+                _queue_deadline_expired(context)
+                or not _message_is_fresh(message, config.channel_max_age_seconds)
+            ):
+                _channel_event(
+                    runtime,
+                    stage="skipped",
+                    reason="stale_after_wait",
+                    message=message,
+                    chat_id=chat_id,
+                    is_edit=is_edit,
+                    direction=direction,
+                    text_len=safe_text_len(plain),
+                )
+                return ChannelPostOutcome("expired", "stale_after_wait")
+            _channel_event(
+                runtime,
+                stage="llm",
+                reason=reason,
+                message=message,
+                chat_id=chat_id,
+                is_edit=is_edit,
+                direction=direction,
+                text_len=safe_text_len(plain),
+                mode="admission-wait",
+            )
+            _enqueue_for_recovery(
+                context,
+                config,
+                message=message,
+                chat_id=chat_id,
+                chat_type=chat_type,
+                plain=plain,
+                html_text=html_text,
+                is_edit=is_edit,
+                update=update,
+                length_limit=length_limit,
+                reason=reason,
+            )
+            if reason in RECOVERABLE_CHANNEL_REASONS:
+                return ChannelPostOutcome("retryable_failure", reason)
+            return ChannelPostOutcome("permanent_skip", reason)
+
+        try:
             if _queue_deadline_expired(context) or not _message_is_fresh(
                 message, config.channel_max_age_seconds
             ):
@@ -1012,11 +1557,10 @@ async def _handle_channel_post(
                     )
                 admission.mark_call_started()
                 if started_calls == 0 and is_edit and chat_id is not None:
-                    update_id = getattr(update, "update_id", None)
                     edit_work_token = reply_index.begin_edit(
                         chat_id,
                         message.message_id,
-                        update_id if isinstance(update_id, int) else None,
+                        incoming_update_id,
                     )
                 started_calls += 1
                 _channel_event(
@@ -1031,18 +1575,9 @@ async def _handle_channel_post(
                     mode=f"call:{started_calls}/{required_calls}",
                 )
 
-            op_budget = OperationExecutionBudget(
-                max_total_calls=required_calls,
-                max_corrective_calls=max_corrective_calls,
-                max_corrective_calls_per_segment=max_corrective_per_segment,
-            )
             try:
                 with op_budget.activate():
-                    (
-                        translated,
-                        translated_parse_mode,
-                        translated_mode,
-                    ) = await _translate_channel_input(
+                    translate_coro = _translate_channel_input(
                         translator,
                         pipeline_plain,
                         html_text,
@@ -1054,8 +1589,47 @@ async def _handle_channel_post(
                         planned_plain_segments=planned_plain_segments,
                         http_backend=http_backend,
                     )
+                    if http_backend is not None:
+                        (
+                            translated,
+                            translated_parse_mode,
+                            translated_mode,
+                        ) = await translate_coro
+                    else:
+                        (
+                            translated,
+                            translated_parse_mode,
+                            translated_mode,
+                        ) = await _run_coro_with_budget_cancel(
+                            translate_coro, op_budget
+                        )
             except LLMTranslationError as exc:
                 reason = getattr(exc, "reason", "translation_unavailable")
+                if reason == "cancelled":
+                    return _budget_cancelled_outcome(
+                        mode=getattr(exc, "failure_stage", None) or "none"
+                    )
+                if reason == "timeout" and (
+                    _queue_deadline_expired(context)
+                    or not _message_is_fresh(
+                        message, config.channel_max_age_seconds
+                    )
+                ):
+                    stale_reason = (
+                        "stale_before_llm" if started_calls == 0 else "stale"
+                    )
+                    _channel_event(
+                        runtime,
+                        stage="skipped",
+                        reason=stale_reason,
+                        message=message,
+                        chat_id=chat_id,
+                        is_edit=is_edit,
+                        direction=direction,
+                        text_len=safe_text_len(plain),
+                        mode=getattr(exc, "failure_stage", None) or "none",
+                    )
+                    return ChannelPostOutcome("expired", stale_reason)
                 _channel_event(
                     runtime,
                     stage=(
@@ -1073,7 +1647,7 @@ async def _handle_channel_post(
                     is_edit=is_edit,
                     direction=direction,
                     text_len=safe_text_len(plain),
-                    mode=getattr(exc, "failure_stage", "none"),
+                    mode=getattr(exc, "failure_stage", None) or "none",
                 )
                 if reason in {
                     "stale_before_llm",
@@ -1107,6 +1681,11 @@ async def _handle_channel_post(
                 text_len=safe_text_len(plain),
                 mode=translated_mode,
             )
+        finally:
+            await admission.__aexit__(None, None, None)
+
+        if op_budget.is_cancelled:
+            return _budget_cancelled_outcome(stage_for_other="skipped")
 
         if translated_parse_mode == "HTML":
             translated = normalize_telegram_html(translated)
@@ -1171,8 +1750,7 @@ async def _handle_channel_post(
                 output_check.target_paragraphs,
             )
 
-        update_id = getattr(update, "update_id", None)
-        resolved_update_id = update_id if isinstance(update_id, int) else None
+        resolved_update_id = incoming_update_id
 
         def _finalize_delivery(outcome: ChannelPostOutcome) -> ChannelPostOutcome:
             if chat_id is None or getattr(context, "_from_channel_queue", False):
@@ -1202,24 +1780,28 @@ async def _handle_channel_post(
             return outcome
 
         emit_as_edit = is_edit or resuming_partial
+        if not _passes_channel_delivery_gate(context, chat_id):
+            _channel_event(
+                runtime,
+                stage="skipped",
+                reason="authorization_changed_before_delivery",
+                message=message,
+                chat_id=chat_id,
+                is_edit=is_edit,
+                direction=direction,
+                text_len=safe_text_len(plain),
+            )
+            return ChannelPostOutcome("expired", "authorization_changed_before_delivery")
+        aborted_outcome = _enter_delivering_or_abort()
+        if aborted_outcome is not None:
+            return aborted_outcome
+
         if translated_parse_mode == "HTML":
             plain_translated = strip_telegram_html(translated)
             if (
                 telegram_text_units(plain_translated) > TELEGRAM_TEXT_MESSAGE_LIMIT
                 and not telegram_html_has_tags(translated)
             ):
-                if not _passes_channel_delivery_gate(context, chat_id):
-                    _channel_event(
-                        runtime,
-                        stage="skipped",
-                        reason="authorization_changed_before_delivery",
-                        message=message,
-                        chat_id=chat_id,
-                        is_edit=is_edit,
-                        direction=direction,
-                        text_len=safe_text_len(plain),
-                    )
-                    return ChannelPostOutcome("expired", "authorization_changed_before_delivery")
                 return _finalize_delivery(
                     await _emit(
                         context,
@@ -1236,18 +1818,6 @@ async def _handle_channel_post(
                     )
                 )
             try:
-                if not _passes_channel_delivery_gate(context, chat_id):
-                    _channel_event(
-                        runtime,
-                        stage="skipped",
-                        reason="authorization_changed_before_delivery",
-                        message=message,
-                        chat_id=chat_id,
-                        is_edit=is_edit,
-                        direction=direction,
-                        text_len=safe_text_len(plain),
-                    )
-                    return ChannelPostOutcome("expired", "authorization_changed_before_delivery")
                 return _finalize_delivery(
                     await _emit(
                         context,
@@ -1291,18 +1861,6 @@ async def _handle_channel_post(
                         mode="plain-after-badrequest",
                     )
                 )
-        if not _passes_channel_delivery_gate(context, chat_id):
-            _channel_event(
-                runtime,
-                stage="skipped",
-                reason="authorization_changed_before_delivery",
-                message=message,
-                chat_id=chat_id,
-                is_edit=is_edit,
-                direction=direction,
-                text_len=safe_text_len(plain),
-            )
-            return ChannelPostOutcome("expired", "authorization_changed_before_delivery")
         return _finalize_delivery(
             await _emit(
                 context,
@@ -1321,6 +1879,8 @@ async def _handle_channel_post(
             )
         )
     finally:
+        if operation is not None:
+            op_registry.release(operation)
         if original_claim is not None and chat_id is not None:
             try:
                 if reply_index.get(chat_id, message.message_id) is None:

@@ -2447,10 +2447,12 @@ def test_queue_rejected_edit_does_not_supersede_admitted_edit(monkeypatch, sampl
         task_a = asyncio.create_task(channel_post_handler(edit_a, context))
         await asyncio.wait_for(edit_started.wait(), timeout=1)
 
+        # Without update_id, edit B cannot abort translating edit A and loses
+        # reserve() to queue_full — it must not supersede A's edit token.
         edit_b, _ = channel_update(
             text=CN_TEXT + "（第二次编辑）",
             message_id=4235,
-            update_id=302,
+            update_id=None,
             date=now,
             edit_date=now,
         )
@@ -3775,3 +3777,919 @@ def test_channel_full_wrapper_post_returns_early_without_reserving_llm_budget(
     assert message.replies == []
     assert runtime.budget_remaining() == before_remaining
     assert "reason=language_threshold" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# T1: ChannelOperationRegistry, whole-post budget/deadline & edit superseding
+# ---------------------------------------------------------------------------
+
+
+def test_channel_operation_registry_identity_release_phase_and_abort_rules():
+    from wuwaterm_telegram.channel_operations import (
+        ChannelOperation,
+        ChannelOperationBudget,
+        ChannelOperationRegistry,
+        compute_content_key,
+        new_operation_id,
+    )
+
+    registry = ChannelOperationRegistry()
+    key = (-2001, 5001)
+    k1 = compute_content_key("原文一", "<b>原文一</b>")
+    k2 = compute_content_key("原文二", "<b>原文二</b>")
+    assert k1 != k2
+    assert k1 == compute_content_key("原文一", "<b>原文一</b>")
+
+    b1 = ChannelOperationBudget(max_total_calls=2, max_corrective_calls=0)
+    op1 = ChannelOperation(
+        operation_id=new_operation_id(),
+        post_key=key,
+        update_id=10,
+        kind="original",
+        content_key=k1,
+        budget=b1,
+    )
+    registry.register(op1)
+
+    # Non-abort cases: same content, older/same update_id, None update_id, empty content.
+    assert registry.abort_superseded(key, new_update_id=11, new_content_key=k1) == []
+    assert registry.abort_superseded(key, new_update_id=10, new_content_key=k2) == []
+    assert registry.abort_superseded(key, new_update_id=9, new_content_key=k2) == []
+    assert registry.abort_superseded(key, new_update_id=None, new_content_key=k2) == []
+    assert registry.abort_superseded(key, new_update_id=11, new_content_key="") == []
+    assert b1.is_cancelled is False
+
+    # Newer update_id with different non-empty content aborts translating op1.
+    aborted = registry.abort_superseded(key, new_update_id=11, new_content_key=k2)
+    assert aborted == [op1]
+    assert b1.is_cancelled is True
+    assert b1.cancel_reason == "superseded_by_edit"
+    # Cancelled op cannot enter delivering phase.
+    assert registry.enter_delivering(op1) is False
+    assert op1.phase == "translating"
+
+    # Registering op2 before op1 releases: releasing op1 must NOT remove op2.
+    b2 = ChannelOperationBudget(max_total_calls=2, max_corrective_calls=0)
+    op2 = ChannelOperation(
+        operation_id=new_operation_id(),
+        post_key=key,
+        update_id=11,
+        kind="edit",
+        content_key=k2,
+        budget=b2,
+    )
+    registry.register(op2)
+    registry.release(op1)
+    assert registry.get_active(key) == [op2]
+
+    # Once op2 enters delivering, newer edit cannot abort it.
+    assert registry.enter_delivering(op2) is True
+    assert op2.phase == "delivering"
+    k3 = compute_content_key("原文三", "<b>原文三</b>")
+    assert registry.abort_superseded(key, new_update_id=12, new_content_key=k3) == []
+    assert b2.is_cancelled is False
+    registry.release(op2)
+    assert registry.active_count() == 0
+
+    # Resume with partial chunks is never aborted.
+    b_res = ChannelOperationBudget(max_total_calls=2, max_corrective_calls=0)
+    op_res = ChannelOperation(
+        operation_id=new_operation_id(),
+        post_key=key,
+        update_id=12,
+        kind="resume",
+        content_key=k1,
+        budget=b_res,
+    )
+    registry.register(op_res)
+    assert registry.abort_superseded(key, new_update_id=13, new_content_key=k3) == []
+    assert b_res.is_cancelled is False
+    registry.release(op_res)
+
+
+def _make_http_channel_context(
+    sample_db,
+    transport: httpx.AsyncBaseTransport,
+    *,
+    config: BotConfig | None = None,
+    clock=None,
+    queue=None,
+):
+    from wuwaterm_telegram.channel_queue import ChannelTaskQueue
+    from wuwaterm_telegram.core_backend import HttpCoreBackend
+    from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY, CORE_BACKEND_KEY
+
+    cfg = config or BotConfig(
+        rate_limit_per_minute=10,
+        owner_user_id=11,
+        channel_llm_calls_per_minute=20,
+        core_mode="http",
+        core_api_url="http://127.0.0.1:8788",
+        core_api_timeout_seconds=30.0,
+    )
+    ctx = make_context(sample_db, config=cfg)
+    ctx.application.bot = ctx.bot
+    kwargs = {"transport": transport, "timeout_seconds": cfg.core_api_timeout_seconds}
+    if clock is not None:
+        kwargs["clock"] = clock
+    backend = HttpCoreBackend("http://127.0.0.1:8788", **kwargs)
+    ctx.application.bot_data[CORE_BACKEND_KEY] = backend
+    ctx.application.bot_data[CHANNEL_QUEUE_KEY] = queue or ChannelTaskQueue(
+        max_size=16,
+        ttl_seconds=3600.0,
+        post_max_age_seconds=float(cfg.channel_max_age_seconds),
+    )
+    return ctx, backend
+
+
+def test_channel_edit_cancels_inflight_original_and_takes_over_once_in_http_mode(
+    sample_db,
+):
+    from wuwaterm_telegram.channel import _handle_channel_post
+    from wuwaterm_telegram.channel_operations import CHANNEL_OPERATIONS_KEY
+    from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
+
+    first_started = asyncio.Event()
+    first_cancelled = asyncio.Event()
+    seen_texts: list[str] = []
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/meta":
+                return httpx.Response(
+                    200,
+                    json={
+                        "service_version": "0.16.0",
+                        "api_version": "v1",
+                        "term_count": 10,
+                        "llm_configured": True,
+                    },
+                )
+            if request.url.path == "/v1/capabilities":
+                return httpx.Response(
+                    200, json={"api_version": "v1", "capabilities": []}
+                )
+            if request.url.path == "/v1/terms":
+                return httpx.Response(200, json={"query": "x", "matches": []})
+            if request.url.path == "/v1/translations":
+                body = json.loads(request.content)
+                seen_texts.append(body["text"])
+                if len(seen_texts) == 1:
+                    first_started.set()
+                    try:
+                        await asyncio.sleep(30.0)
+                    except asyncio.CancelledError:
+                        first_cancelled.set()
+                        raise
+                return httpx.Response(
+                    200,
+                    json={
+                        "kind": "llm",
+                        "text": "Translated updated post.",
+                        "direction": "en",
+                        "dictionary_miss": False,
+                    },
+                )
+            raise AssertionError(f"unexpected path: {request.url.path}")
+
+    async def run():
+        # Slot cap = 1, pending = 0: edit must abort original BEFORE needing a slot!
+        cfg = BotConfig(
+            owner_user_id=11,
+            llm_max_concurrency=1,
+            channel_max_pending=0,
+            channel_llm_calls_per_minute=20,
+            core_mode="http",
+            core_api_url="http://127.0.0.1:8788",
+        )
+        ctx, backend = _make_http_channel_context(sample_db, _Transport(), config=cfg)
+        try:
+            now = datetime.now(timezone.utc)
+            orig_u, orig_m = channel_update(
+                text="旧版本公告内容需要翻译",
+                message_id=6101,
+                update_id=100,
+                date=now,
+            )
+            dup_u, dup_m = channel_update(
+                text="旧版本公告内容需要翻译",
+                message_id=6101,
+                update_id=101,
+                date=now,
+            )
+            edit_u, edit_m = channel_update(
+                text="新版本公告内容已更正",
+                message_id=6101,
+                update_id=102,
+                date=now,
+                edit_date=now,
+            )
+
+            orig_task = asyncio.create_task(_handle_channel_post(orig_u, ctx))
+            await asyncio.wait_for(first_started.wait(), timeout=1.0)
+            # Duplicate non-edit waiter must NOT take over when original is aborted.
+            dup_task = asyncio.create_task(_handle_channel_post(dup_u, ctx))
+            await asyncio.sleep(0)
+
+            edit_task = asyncio.create_task(_handle_channel_post(edit_u, ctx))
+            await asyncio.wait_for(first_cancelled.wait(), timeout=1.0)
+
+            orig_outcome = await asyncio.wait_for(orig_task, timeout=1.0)
+            dup_outcome = await asyncio.wait_for(dup_task, timeout=1.0)
+            edit_outcome = await asyncio.wait_for(edit_task, timeout=1.0)
+
+            assert orig_outcome.kind == "already_handled"
+            assert orig_outcome.reason == "superseded_by_edit"
+            assert dup_outcome.kind == "already_handled"
+            assert dup_outcome.reason == "duplicate_in_flight"
+            assert edit_outcome.kind == "delivered"
+
+            assert orig_m.replies == []
+            assert dup_m.replies == []
+            assert edit_m.replies == [("Translated updated post.", None, 6101)]
+            assert len(seen_texts) == 2
+            assert seen_texts[1] == "新版本公告内容已更正"
+
+            # Zero leftover queue tasks, active/pending slots, or active registry ops.
+            queue = ctx.application.bot_data[CHANNEL_QUEUE_KEY]
+            assert queue.stats().pending == 0
+            runtime = ctx.application.bot_data[CHANNEL_RUNTIME_KEY]
+            snap = runtime.snapshot()
+            assert snap.active == 0 and snap.pending == 0
+            registry = ctx.application.bot_data[CHANNEL_OPERATIONS_KEY]
+            assert registry.active_count() == 0
+        finally:
+            await backend.aclose()
+
+    asyncio.run(run())
+
+
+def test_channel_takeover_edit_retryable_failure_enqueues_as_new_post_and_recovers_once(
+    sample_db,
+):
+    from wuwaterm_telegram.channel import _handle_channel_post, execute_queued_channel_task
+    from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
+
+    first_started = asyncio.Event()
+    calls = [0]
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/meta":
+                return httpx.Response(
+                    200,
+                    json={
+                        "service_version": "0.16.0",
+                        "api_version": "v1",
+                        "term_count": 10,
+                        "llm_configured": True,
+                    },
+                )
+            if request.url.path == "/v1/capabilities":
+                return httpx.Response(
+                    200, json={"api_version": "v1", "capabilities": []}
+                )
+            if request.url.path == "/v1/terms":
+                return httpx.Response(200, json={"query": "x", "matches": []})
+            if request.url.path == "/v1/translations":
+                calls[0] += 1
+                if calls[0] == 1:
+                    first_started.set()
+                    await asyncio.sleep(30.0)
+                if calls[0] == 2:
+                    # Takeover edit hits transient 503 -> must enqueue with is_edit=False.
+                    return httpx.Response(503, json={"error": {"code": "llm_unavailable"}})
+                return httpx.Response(
+                    200,
+                    json={
+                        "kind": "llm",
+                        "text": "Recovered takeover translation.",
+                        "direction": "en",
+                        "dictionary_miss": False,
+                    },
+                )
+            raise AssertionError(f"unexpected path: {request.url.path}")
+
+    async def run():
+        ctx, backend = _make_http_channel_context(sample_db, _Transport())
+        try:
+            now = datetime.now(timezone.utc)
+            orig_u, orig_m = channel_update(
+                text="原帖旧内容", message_id=6102, update_id=200, date=now
+            )
+            edit_u, edit_m = channel_update(
+                text="原帖新内容",
+                message_id=6102,
+                update_id=201,
+                date=now,
+                edit_date=now,
+            )
+            orig_task = asyncio.create_task(_handle_channel_post(orig_u, ctx))
+            await asyncio.wait_for(first_started.wait(), timeout=1.0)
+            edit_outcome = await asyncio.wait_for(
+                _handle_channel_post(edit_u, ctx), timeout=1.0
+            )
+            orig_outcome = await asyncio.wait_for(orig_task, timeout=1.0)
+
+            assert orig_outcome.kind == "already_handled"
+            assert orig_outcome.reason == "superseded_by_edit"
+            assert edit_outcome.kind == "retryable_failure"
+
+            queue = ctx.application.bot_data[CHANNEL_QUEUE_KEY]
+            queued = queue.get(-2001, 6102)
+            assert queued is not None
+            assert queued.is_edit is False
+            assert queued.plain == "原帖新内容"
+
+            # Replaying the queued task sends the new content exactly once.
+            replay = await execute_queued_channel_task(ctx.application, queued)
+            assert replay.status == "completed"
+            assert len(ctx.bot.sent_messages) == 1
+            assert ctx.bot.sent_messages[0] == (-2001, "Recovered takeover translation.")
+            assert orig_m.replies == []
+            assert edit_m.replies == []
+        finally:
+            await backend.aclose()
+
+    asyncio.run(run())
+
+
+def test_channel_takeover_edit_revoked_or_expired_sends_neither_and_records_both_reasons(
+    sample_db,
+):
+    from wuwaterm_telegram.channel import _handle_channel_post
+
+    first_started = asyncio.Event()
+    allow_cleanup = asyncio.Event()
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/meta":
+                return httpx.Response(
+                    200,
+                    json={
+                        "service_version": "0.16.0",
+                        "api_version": "v1",
+                        "term_count": 10,
+                        "llm_configured": True,
+                    },
+                )
+            if request.url.path == "/v1/capabilities":
+                return httpx.Response(
+                    200, json={"api_version": "v1", "capabilities": []}
+                )
+            if request.url.path == "/v1/terms":
+                return httpx.Response(200, json={"query": "x", "matches": []})
+            if request.url.path == "/v1/translations":
+                first_started.set()
+                try:
+                    await asyncio.sleep(30.0)
+                finally:
+                    await allow_cleanup.wait()
+                return httpx.Response(200, json={"kind": "llm", "text": "x", "direction": "en"})
+            raise AssertionError(f"unexpected path: {request.url.path}")
+
+    async def run():
+        ctx, backend = _make_http_channel_context(sample_db, _Transport())
+        try:
+            now = datetime.now(timezone.utc)
+            orig_u, orig_m = channel_update(
+                text="即将撤销授权的原帖", message_id=6103, update_id=300, date=now
+            )
+            edit_u, edit_m = channel_update(
+                text="即将撤销授权的新编辑",
+                message_id=6103,
+                update_id=301,
+                date=now,
+                edit_date=now,
+            )
+            orig_task = asyncio.create_task(_handle_channel_post(orig_u, ctx))
+            await asyncio.wait_for(first_started.wait(), timeout=1.0)
+            edit_task = asyncio.create_task(_handle_channel_post(edit_u, ctx))
+            await asyncio.sleep(0)
+            # Revoke chat authorization while edit is waiting for aborted original to finish.
+            ctx.application.bot_data[CHAT_SETTINGS_KEY].disallow(-2001)
+            allow_cleanup.set()
+
+            orig_outcome = await asyncio.wait_for(orig_task, timeout=1.0)
+            edit_outcome = await asyncio.wait_for(edit_task, timeout=1.0)
+
+            assert orig_outcome.kind == "already_handled"
+            assert orig_outcome.reason == "superseded_by_edit"
+            assert edit_outcome.kind == "expired"
+            assert edit_outcome.reason == "authorization_changed_after_wait"
+            assert orig_m.replies == []
+            assert edit_m.replies == []
+            outcomes = ctx.application.bot_data[CHANNEL_RUNTIME_KEY].snapshot().outcomes
+            assert outcomes.get("skipped:superseded_by_edit") == 1
+            assert outcomes.get("skipped:authorization_changed_after_wait") == 1
+
+            # Also verify takeover edit expiring while waiting sends neither and records both.
+            ctx.application.bot_data[CHAT_SETTINGS_KEY].allow(-2001)
+            first_started.clear()
+            allow_cleanup.clear()
+            queue_now = [1_700_000_000.0]
+            orig_u2, orig_m2 = channel_update(
+                text="即将过期的原帖", message_id=6104, update_id=310, date=now
+            )
+            edit_u2, edit_m2 = channel_update(
+                text="即将过期的新编辑",
+                message_id=6104,
+                update_id=311,
+                date=now,
+                edit_date=now,
+            )
+            edit_ctx = SimpleNamespace(
+                args=[],
+                bot=ctx.bot,
+                application=ctx.application,
+                _queue_expires_at=queue_now[0] + 10.0,
+                _queue_clock=lambda: queue_now[0],
+            )
+            orig_task2 = asyncio.create_task(_handle_channel_post(orig_u2, ctx))
+            await asyncio.wait_for(first_started.wait(), timeout=1.0)
+            edit_task2 = asyncio.create_task(_handle_channel_post(edit_u2, edit_ctx))
+            await asyncio.sleep(0)
+            queue_now[0] += 20.0  # Expires while waiting for original to finish.
+            allow_cleanup.set()
+
+            orig_outcome2 = await asyncio.wait_for(orig_task2, timeout=1.0)
+            edit_outcome2 = await asyncio.wait_for(edit_task2, timeout=1.0)
+            assert orig_outcome2.kind == "already_handled"
+            assert orig_outcome2.reason == "superseded_by_edit"
+            assert edit_outcome2.kind == "expired"
+            assert edit_outcome2.reason == "stale_after_wait"
+            assert orig_m2.replies == [] and edit_m2.replies == []
+            outcomes2 = ctx.application.bot_data[CHANNEL_RUNTIME_KEY].snapshot().outcomes
+            assert outcomes2.get("skipped:superseded_by_edit") == 2
+            assert outcomes2.get("skipped:stale_after_wait") == 1
+        finally:
+            allow_cleanup.set()
+            await backend.aclose()
+
+    asyncio.run(run())
+
+
+def test_channel_deadline_converts_wall_clock_to_monotonic_and_picks_earliest(
+    sample_db,
+):
+    from wuwaterm_telegram.channel import _compute_channel_operation_timeout_seconds
+
+    cfg = BotConfig(
+        core_api_timeout_seconds=45.0,
+        channel_operation_max_seconds=200.0,
+        channel_max_age_seconds=100,
+    )
+    # Wall clock is around 1_700_000_000 while monotonic is arbitrary; only deltas matter.
+    wall_now = 1_700_000_000.0
+    # 1. Base cap = min(45 * 2, 200) = 90s; post age has 80s left; queue has 30s left -> 30s wins.
+    msg = SimpleNamespace(date=datetime.fromtimestamp(wall_now - 20.0, tz=timezone.utc))
+    ctx = SimpleNamespace(_queue_expires_at=wall_now + 30.0, _queue_clock=lambda: wall_now)
+    assert _compute_channel_operation_timeout_seconds(
+        ctx, cfg, msg, planned_calls=2, per_call_timeout=45.0
+    ) == pytest.approx(30.0)
+
+    # 2. Without queue deadline, post age (80s) < base cap (90s) -> 80s wins.
+    ctx_no_q = SimpleNamespace(_queue_clock=lambda: wall_now)
+    assert _compute_channel_operation_timeout_seconds(
+        ctx_no_q, cfg, msg, planned_calls=2, per_call_timeout=45.0
+    ) == pytest.approx(80.0)
+
+    # 3. With fresh post (99s left) and 10 planned calls (450s), configured op cap (200s) wins -> 99s vs 200s -> 99s;
+    #    with channel_max_age_seconds=1000, op cap 200s wins!
+    cfg_long_age = BotConfig(
+        core_api_timeout_seconds=45.0,
+        channel_operation_max_seconds=200.0,
+        channel_max_age_seconds=1000,
+    )
+    assert _compute_channel_operation_timeout_seconds(
+        ctx_no_q, cfg_long_age, msg, planned_calls=10, per_call_timeout=45.0
+    ) == pytest.approx(200.0)
+
+
+def test_channel_newer_edit_cancels_inflight_edit_before_slot_and_leaves_no_leaks(
+    sample_db,
+):
+    from wuwaterm_telegram.channel import _handle_channel_post
+    from wuwaterm_telegram.channel_operations import CHANNEL_OPERATIONS_KEY
+    from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
+
+    edit_a_started = asyncio.Event()
+    edit_a_cancelled = asyncio.Event()
+    seen_texts: list[str] = []
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/meta":
+                return httpx.Response(
+                    200,
+                    json={
+                        "service_version": "0.16.0",
+                        "api_version": "v1",
+                        "term_count": 10,
+                        "llm_configured": True,
+                    },
+                )
+            if request.url.path == "/v1/capabilities":
+                return httpx.Response(
+                    200, json={"api_version": "v1", "capabilities": []}
+                )
+            if request.url.path == "/v1/terms":
+                return httpx.Response(200, json={"query": "x", "matches": []})
+            if request.url.path == "/v1/translations":
+                body = json.loads(request.content)
+                seen_texts.append(body["text"])
+                if len(seen_texts) == 2:
+                    edit_a_started.set()
+                    try:
+                        await asyncio.sleep(30.0)
+                    except asyncio.CancelledError:
+                        edit_a_cancelled.set()
+                        raise
+                return httpx.Response(
+                    200,
+                    json={
+                        "kind": "llm",
+                        "text": f"tr-{len(seen_texts)}",
+                        "direction": "en",
+                        "dictionary_miss": False,
+                    },
+                )
+            raise AssertionError(f"unexpected path: {request.url.path}")
+
+    async def run():
+        cfg = BotConfig(
+            owner_user_id=11,
+            llm_max_concurrency=1,
+            channel_max_pending=0,
+            channel_llm_calls_per_minute=20,
+            core_mode="http",
+            core_api_url="http://127.0.0.1:8788",
+        )
+        ctx, backend = _make_http_channel_context(sample_db, _Transport(), config=cfg)
+        try:
+            now = datetime.now(timezone.utc)
+            orig_u, _ = channel_update(
+                text="初始原帖内容", message_id=6110, update_id=400, date=now
+            )
+            assert (await _handle_channel_post(orig_u, ctx)).kind == "delivered"
+
+            edit_a_u, _ = channel_update(
+                text="第一次编辑内容",
+                message_id=6110,
+                update_id=401,
+                date=now,
+                edit_date=now,
+            )
+            edit_b_u, _ = channel_update(
+                text="第二次编辑内容",
+                message_id=6110,
+                update_id=402,
+                date=now,
+                edit_date=now,
+            )
+            task_a = asyncio.create_task(_handle_channel_post(edit_a_u, ctx))
+            await asyncio.wait_for(edit_a_started.wait(), timeout=1.0)
+            registry = ctx.application.bot_data[CHANNEL_OPERATIONS_KEY]
+            op_a = registry.get_active((-2001, 6110))[0]
+
+            # Edit B arrives with max_active=1, max_pending=0: aborts Edit A before slot,
+            # waits for A's slot release, translates and delivers B once.
+            outcome_b = await asyncio.wait_for(
+                _handle_channel_post(edit_b_u, ctx), timeout=1.0
+            )
+            await asyncio.wait_for(edit_a_cancelled.wait(), timeout=1.0)
+            outcome_a = await asyncio.wait_for(task_a, timeout=1.0)
+
+            assert outcome_a.kind == "already_handled"
+            assert outcome_a.reason == "superseded_by_edit"
+            assert outcome_b.kind == "delivered"
+            assert ctx.bot.edits == [("tr-3", None, -2001, 7110)]
+            assert op_a.budget.cancel_callback_count == 0
+            assert registry.active_count() == 0
+            assert ctx.application.bot_data[CHANNEL_QUEUE_KEY].stats().pending == 0
+            snap = ctx.application.bot_data[CHANNEL_RUNTIME_KEY].snapshot()
+            assert snap.active == 0 and snap.pending == 0
+        finally:
+            await backend.aclose()
+
+    asyncio.run(run())
+
+
+def test_channel_takeover_edit_capacity_expiry_and_non_retryable_outcomes(
+    sample_db,
+):
+    from wuwaterm_telegram.channel import _handle_channel_post, execute_queued_channel_task
+    from wuwaterm_telegram.channel_runtime import ChannelRuntime
+    from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
+
+    started = asyncio.Event()
+    release_blocker = asyncio.Event()
+    allow_cleanup = asyncio.Event()
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/meta":
+                return httpx.Response(
+                    200,
+                    json={
+                        "service_version": "0.16.0",
+                        "api_version": "v1",
+                        "term_count": 10,
+                        "llm_configured": True,
+                    },
+                )
+            if request.url.path == "/v1/capabilities":
+                return httpx.Response(
+                    200, json={"api_version": "v1", "capabilities": []}
+                )
+            if request.url.path == "/v1/terms":
+                return httpx.Response(200, json={"query": "x", "matches": []})
+            if request.url.path == "/v1/translations":
+                body = json.loads(request.content)
+                if body["text"] == "占位帖子":
+                    started.set()
+                    await release_blocker.wait()
+                elif body["text"].startswith("将被中止"):
+                    started.set()
+                    try:
+                        await asyncio.sleep(30.0)
+                    finally:
+                        await allow_cleanup.wait()
+                return httpx.Response(
+                    200,
+                    json={
+                        "kind": "llm",
+                        "text": f"ok:{body['text']}",
+                        "direction": "en",
+                        "dictionary_miss": False,
+                    },
+                )
+            raise AssertionError(f"unexpected path: {request.url.path}")
+
+    async def run():
+        # 1. Takeover edit hits llm_budget (calls_per_minute=1 spent by aborted original)
+        #    -> enqueued with is_edit=False and new content.
+        cfg_budget = BotConfig(
+            owner_user_id=11,
+            channel_llm_calls_per_minute=1,
+            core_mode="http",
+            core_api_url="http://127.0.0.1:8788",
+        )
+        ctx1, backend1 = _make_http_channel_context(
+            sample_db, _Transport(), config=cfg_budget
+        )
+        try:
+            allow_cleanup.set()
+            now = datetime.now(timezone.utc)
+            orig_u, _ = channel_update(
+                text="将被中止的原帖预算测试",
+                text_html=None,
+                message_id=6120,
+                update_id=500,
+                date=now,
+            )
+            edit_u, _ = channel_update(
+                text="接手但预算不足的新编辑",
+                text_html=None,
+                message_id=6120,
+                update_id=501,
+                date=now,
+                edit_date=now,
+            )
+            orig_task = asyncio.create_task(_handle_channel_post(orig_u, ctx1))
+            await asyncio.wait_for(started.wait(), timeout=1.0)
+            edit_outcome = await asyncio.wait_for(
+                _handle_channel_post(edit_u, ctx1), timeout=1.0
+            )
+            orig_outcome = await asyncio.wait_for(orig_task, timeout=1.0)
+            assert orig_outcome.reason == "superseded_by_edit"
+            assert edit_outcome.kind == "retryable_failure"
+            assert edit_outcome.reason == "llm_budget"
+            q1 = ctx1.application.bot_data[CHANNEL_QUEUE_KEY]
+            queued = q1.get(-2001, 6120)
+            assert queued is not None
+            assert queued.is_edit is False
+            assert queued.plain == "接手但预算不足的新编辑"
+            # Once budget window recovers (reset runtime), replay sends once.
+            ctx1.application.bot_data[CHANNEL_RUNTIME_KEY] = ChannelRuntime(
+                max_active=4, max_pending=16, llm_calls_per_minute=10
+            )
+            replay = await execute_queued_channel_task(ctx1.application, queued)
+            assert replay.status == "completed"
+            channel_sends = [m for m in ctx1.bot.sent_messages if m[0] == -2001]
+            assert channel_sends == [(-2001, "ok:接手但预算不足的新编辑")]
+        finally:
+            await backend1.aclose()
+
+        # 2. Takeover edit hits non-retryable failure (too_long) -> explicit permanent_skip,
+        #    nothing silently dropped and nothing enqueued.
+        started.clear()
+        cfg_short = BotConfig(
+            owner_user_id=11,
+            channel_text_limit=20,
+            channel_llm_calls_per_minute=10,
+            core_mode="http",
+            core_api_url="http://127.0.0.1:8788",
+        )
+        ctx2, backend2 = _make_http_channel_context(
+            sample_db, _Transport(), config=cfg_short
+        )
+        try:
+            now = datetime.now(timezone.utc)
+            orig_u2, orig_m2 = channel_update(
+                text="将被中止的短帖",
+                text_html=None,
+                message_id=6121,
+                update_id=510,
+                date=now,
+            )
+            edit_u2, edit_m2 = channel_update(
+                text="超长接手编辑" * 10,
+                text_html=None,
+                message_id=6121,
+                update_id=511,
+                date=now,
+                edit_date=now,
+            )
+            orig_task2 = asyncio.create_task(_handle_channel_post(orig_u2, ctx2))
+            await asyncio.wait_for(started.wait(), timeout=1.0)
+            edit_outcome2 = await asyncio.wait_for(
+                _handle_channel_post(edit_u2, ctx2), timeout=1.0
+            )
+            orig_outcome2 = await asyncio.wait_for(orig_task2, timeout=1.0)
+            assert orig_outcome2.reason == "superseded_by_edit"
+            assert edit_outcome2.kind == "permanent_skip"
+            assert edit_outcome2.reason == "too_long"
+            assert orig_m2.replies == [] and edit_m2.replies == []
+            assert ctx2.application.bot_data[CHANNEL_QUEUE_KEY].stats().pending == 0
+        finally:
+            release_blocker.set()
+            await backend2.aclose()
+
+    asyncio.run(run())
+
+
+def test_channel_non_abort_conditions_and_external_cancel_preserve_invariants(
+    sample_db,
+):
+    from wuwaterm_telegram.channel import _handle_channel_post, execute_queued_channel_task
+    from wuwaterm_telegram.channel_operations import CHANNEL_OPERATIONS_KEY
+    from wuwaterm_telegram.channel_queue import ChannelTask, ChannelTaskState
+
+    started = asyncio.Event()
+    release_tr = asyncio.Event()
+    delivering_started = asyncio.Event()
+    release_delivery = asyncio.Event()
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/meta":
+                return httpx.Response(
+                    200,
+                    json={
+                        "service_version": "0.16.0",
+                        "api_version": "v1",
+                        "term_count": 10,
+                        "llm_configured": True,
+                    },
+                )
+            if request.url.path == "/v1/capabilities":
+                return httpx.Response(
+                    200, json={"api_version": "v1", "capabilities": []}
+                )
+            if request.url.path == "/v1/terms":
+                return httpx.Response(200, json={"query": "x", "matches": []})
+            if request.url.path == "/v1/translations":
+                started.set()
+                await release_tr.wait()
+                return httpx.Response(
+                    200,
+                    json={
+                        "kind": "llm",
+                        "text": "Translated body.",
+                        "direction": "en",
+                        "dictionary_miss": False,
+                    },
+                )
+            raise AssertionError(f"unexpected path: {request.url.path}")
+
+    async def run():
+        ctx, backend = _make_http_channel_context(sample_db, _Transport())
+        try:
+            now = datetime.now(timezone.utc)
+            # 1. Partial-chunk resume (kind="resume") must NOT be aborted by a newer edit.
+            reply_index = ctx.application.bot_data[CHANNEL_REPLY_INDEX_KEY]
+            reply_index.remember_many(
+                -2001, 6130, (9101,), complete=False, expected_chunks=2
+            )
+            resume_task_item = ChannelTask(
+                task_id="t-res",
+                chat_id=-2001,
+                message_id=6130,
+                chat_type="supergroup",
+                plain="部分分片续发原文",
+                html=None,
+                is_edit=False,
+                update_id=600,
+                message_date_ts=now.timestamp(),
+                length_limit=4096,
+                state=ChannelTaskState.IN_FLIGHT,
+                attempts=1,
+                created_at=now.timestamp(),
+                updated_at=now.timestamp(),
+                next_attempt_at=now.timestamp(),
+                expires_at=now.timestamp() + 3600.0,
+            )
+            resume_coro = asyncio.create_task(
+                execute_queued_channel_task(ctx.application, resume_task_item)
+            )
+            await asyncio.wait_for(started.wait(), timeout=1.0)
+            registry = ctx.application.bot_data[CHANNEL_OPERATIONS_KEY]
+            res_ops = registry.get_active((-2001, 6130))
+            assert len(res_ops) == 1 and res_ops[0].kind == "resume"
+
+            # Newer edit arrives while resume is translating -> must NOT cancel resume.
+            edit_during_resume, _ = channel_update(
+                text="续发期间的新编辑",
+                message_id=6130,
+                update_id=601,
+                date=now,
+                edit_date=now,
+            )
+            edit_waiter = asyncio.create_task(
+                _handle_channel_post(edit_during_resume, ctx)
+            )
+            await asyncio.sleep(0)
+            assert res_ops[0].budget.is_cancelled is False
+            release_tr.set()
+            res_outcome = await asyncio.wait_for(resume_coro, timeout=1.0)
+            assert res_outcome.status == "completed"
+            await asyncio.wait_for(edit_waiter, timeout=1.0)
+
+            # 2. Delivering phase must NOT be aborted by a newer edit.
+            started.clear()
+            orig_u, orig_m = channel_update(
+                text="正在发送阶段的帖子",
+                text_html=None,
+                message_id=6131,
+                update_id=700,
+                date=now,
+            )
+            orig_reply_text = orig_m.reply_text
+
+            async def slow_reply_text(text: str, **kwargs):
+                delivering_started.set()
+                await release_delivery.wait()
+                return await orig_reply_text(text, **kwargs)
+
+            orig_m.reply_text = slow_reply_text
+            orig_task = asyncio.create_task(_handle_channel_post(orig_u, ctx))
+            await asyncio.wait_for(delivering_started.wait(), timeout=1.0)
+            deliv_ops = registry.get_active((-2001, 6131))
+            assert len(deliv_ops) == 1 and deliv_ops[0].phase == "delivering"
+
+            edit_during_delivery, _ = channel_update(
+                text="发送后到达的新编辑",
+                text_html=None,
+                message_id=6131,
+                update_id=701,
+                date=now,
+                edit_date=now,
+            )
+            edit_deliv_task = asyncio.create_task(
+                _handle_channel_post(edit_during_delivery, ctx)
+            )
+            await asyncio.sleep(0)
+            assert deliv_ops[0].budget.is_cancelled is False
+            release_delivery.set()
+            orig_res = await asyncio.wait_for(orig_task, timeout=1.0)
+            assert orig_res.kind == "delivered"
+            await asyncio.wait_for(edit_deliv_task, timeout=1.0)
+
+            # 3. External task cancellation propagates CancelledError (NOT superseded_by_edit).
+            started.clear()
+            release_tr.clear()
+            ext_u, _ = channel_update(
+                text="将被外部取消的帖子",
+                text_html=None,
+                message_id=6132,
+                update_id=800,
+                date=now,
+            )
+            ext_task = asyncio.create_task(_handle_channel_post(ext_u, ctx))
+            await asyncio.wait_for(started.wait(), timeout=1.0)
+            ext_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(ext_task, timeout=1.0)
+            outcomes = ctx.application.bot_data[CHANNEL_RUNTIME_KEY].snapshot().outcomes
+            assert outcomes.get("skipped:superseded_by_edit", 0) == 0
+            assert registry.active_count() == 0
+            snap = ctx.application.bot_data[CHANNEL_RUNTIME_KEY].snapshot()
+            assert snap.active == 0 and snap.pending == 0
+        finally:
+            release_tr.set()
+            release_delivery.set()
+            await backend.aclose()
+
+    asyncio.run(run())

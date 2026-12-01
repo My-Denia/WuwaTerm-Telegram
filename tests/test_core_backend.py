@@ -1127,3 +1127,581 @@ def test_http_review_preserves_term_report_and_respects_cooldown_when_cached_sem
             await backend.aclose()
 
     asyncio.run(exercise())
+
+
+# ---------------------------------------------------------------------------
+# T1: OperationExecutionBudget, total deadline, cancellation & shared probes
+# ---------------------------------------------------------------------------
+
+
+def test_http_backend_three_segments_share_deadline_and_call_budget():
+    from wuwaterm.application import OperationExecutionBudget
+
+    now = [100.0]
+    post_times: list[float] = []
+    seen_headers: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_headers.append(dict(request.headers))
+        if request.url.path == "/v1/meta":
+            return httpx.Response(200, json=_meta_payload())
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(
+                200,
+                json={
+                    "api_version": "v1",
+                    "capabilities": [CAP_TRANSLATION_CONTEXT],
+                    "request_id": "cap-b1",
+                },
+            )
+        if request.url.path == "/v1/translations":
+            post_times.append(now[0])
+            # Segment 1 exhausts the 10s shared deadline on the controllable clock.
+            now[0] += 10.0
+            return httpx.Response(
+                200,
+                json={
+                    "kind": "llm",
+                    "text": f"seg-{len(post_times)}",
+                    "direction": "en",
+                    "dictionary_miss": False,
+                    "request_id": f"tr-{len(post_times)}",
+                },
+            )
+        raise AssertionError(f"unexpected request: {request.url}")
+
+    three_seg_text = "\n\n".join(["今汐技能测试段。" * 240 for _ in range(3)])
+    assert len(three_seg_text) > 4000
+
+    async def exercise() -> None:
+        backend = HttpCoreBackend(
+            "http://127.0.0.1:8000",
+            transport=httpx.MockTransport(handler),
+            clock=lambda: now[0],
+        )
+        try:
+            # 1. Shared deadline: segment 1 consumes all 10s -> segments 2 & 3 never sent.
+            deadline_budget = OperationExecutionBudget(
+                max_total_calls=5,
+                max_corrective_calls=0,
+                max_corrective_calls_per_segment=0,
+                timeout_seconds=10.0,
+                clock=lambda: now[0],
+            )
+            outcome = await backend.translate_text(
+                three_seg_text,
+                to_chinese=False,
+                execution_budget=deadline_budget,
+            )
+            assert outcome.failed is True
+            assert outcome.error_code == "timeout"
+            assert len(post_times) == 1
+            assert deadline_budget.calls_used == 1
+            # Never send X-Request-Id or local operation metadata to Core.
+            assert all(
+                "x-request-id" not in {k.lower() for k in hdrs}
+                for hdrs in seen_headers
+            )
+
+            # 2. Call-count cap: fast-completing requests stop at max_total_calls=2.
+            post_times.clear()
+            now[0] = 200.0
+            cap_budget = OperationExecutionBudget(
+                max_total_calls=2,
+                max_corrective_calls=0,
+                max_corrective_calls_per_segment=0,
+                timeout_seconds=120.0,
+                clock=lambda: now[0],
+            )
+            cap_outcome = await backend.translate_text(
+                three_seg_text,
+                to_chinese=False,
+                execution_budget=cap_budget,
+            )
+            assert cap_outcome.failed is True
+            assert cap_outcome.error_code == "operation_budget"
+            assert len(post_times) == 2
+            assert cap_budget.calls_used == 2
+        finally:
+            await backend.aclose()
+
+    asyncio.run(exercise())
+
+
+def test_http_backend_probe_time_counts_toward_budget_and_fast_fail_respects_call_cap():
+    from wuwaterm_telegram.channel_operations import ChannelOperationBudget
+
+    now = [100.0]
+    tr_calls = [0]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/meta":
+            now[0] += 6.0  # Probe itself consumes all 5s of the budget!
+            return httpx.Response(200, json=_meta_payload())
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(
+                200, json={"api_version": "v1", "capabilities": [], "request_id": "c"}
+            )
+        if request.url.path == "/v1/translations":
+            tr_calls[0] += 1
+            return httpx.Response(503, json={"error": {"code": "llm_unavailable"}})
+        raise AssertionError(f"unexpected request: {request.url}")
+
+    async def exercise() -> None:
+        backend = HttpCoreBackend(
+            "http://127.0.0.1:8000",
+            transport=httpx.MockTransport(handler),
+            clock=lambda: now[0],
+        )
+        try:
+            # 1. Capability probe consumes the entire 5s post deadline -> 0 /v1/translations sent.
+            probe_budget = ChannelOperationBudget(
+                max_total_calls=3,
+                max_corrective_calls=0,
+                max_corrective_calls_per_segment=0,
+                timeout_seconds=5.0,
+                clock=lambda: now[0],
+            )
+            outcome = await backend.translate_text(
+                "今汐技能测试。",
+                to_chinese=False,
+                execution_budget=probe_budget,
+            )
+            assert outcome.failed is True
+            assert outcome.error_code == "timeout"
+            assert tr_calls[0] == 0
+            assert probe_budget.calls_used == 0
+            assert probe_budget.cancel_callback_count == 0
+
+            # 2. Fast-failing requests still count toward max_total_calls and stop at cap.
+            fast_budget = ChannelOperationBudget(
+                max_total_calls=1,
+                max_corrective_calls=0,
+                max_corrective_calls_per_segment=0,
+                timeout_seconds=30.0,
+                clock=lambda: now[0],
+            )
+            first = await backend.translate_text(
+                "今汐第一段。", to_chinese=False, execution_budget=fast_budget
+            )
+            assert first.failed is True and first.error_code == "upstream"
+            assert tr_calls[0] == 1 and fast_budget.calls_used == 1
+            second = await backend.translate_text(
+                "今汐第二段。", to_chinese=False, execution_budget=fast_budget
+            )
+            assert second.failed is True and second.error_code == "operation_budget"
+            assert tr_calls[0] == 1 and fast_budget.calls_used == 1
+            assert fast_budget.cancel_callback_count == 0
+        finally:
+            await backend.aclose()
+
+    asyncio.run(exercise())
+
+
+def test_http_backend_does_not_double_count_outer_call_attempt_and_shares_fallback_budget():
+    from wuwaterm.application import LLMTranslationError, OperationExecutionBudget
+
+    tr_calls: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/meta":
+            return httpx.Response(200, json=_meta_payload())
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(
+                200,
+                json={
+                    "api_version": "v1",
+                    "capabilities": [CAP_PROTECTED_TRANSLATION],
+                    "request_id": "cap-prot",
+                },
+            )
+        if request.url.path == "/v1/translations":
+            body = json.loads(request.content)
+            tr_calls.append(body)
+            if "protected_text" in body:
+                # Trigger internal invalid_request -> plain fallback inside translate_protected_html.
+                return httpx.Response(400, json={"error": {"code": "invalid_request"}})
+            return httpx.Response(
+                200,
+                json={
+                    "kind": "llm",
+                    "text": "Plain fallback text.",
+                    "direction": "en",
+                    "dictionary_miss": False,
+                    "request_id": "tr-plain",
+                },
+            )
+        raise AssertionError(f"unexpected request: {request.url}")
+
+    async def exercise() -> None:
+        backend = HttpCoreBackend(
+            "http://127.0.0.1:8000",
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            # 1. Outer call_attempt() already entered -> translate_text must NOT double-count.
+            single_budget = OperationExecutionBudget(
+                max_total_calls=1,
+                max_corrective_calls=0,
+                max_corrective_calls_per_segment=0,
+            )
+            with single_budget.call_attempt():
+                outcome = await backend.translate_text(
+                    "今汐来了。",
+                    to_chinese=False,
+                    execution_budget=single_budget,
+                )
+            assert outcome.failed is False
+            assert single_budget.calls_used == 1
+
+            # 2. Protected HTML + plain fallback share one budget: max_total_calls=1 blocks 2nd POST.
+            tr_calls.clear()
+            tight_budget = OperationExecutionBudget(
+                max_total_calls=1,
+                max_corrective_calls=0,
+                max_corrective_calls_per_segment=0,
+            )
+            with pytest.raises(LLMTranslationError) as caught:
+                await backend.translate_protected_html(
+                    "<b>今汐</b>来了。",
+                    to_chinese=False,
+                    execution_budget=tight_budget,
+                )
+            assert caught.value.reason == "operation_budget"
+            assert len(tr_calls) == 1
+            assert tight_budget.calls_used == 1
+
+            # 3. With max_total_calls=2, protected HTML falls back to plain and uses 2 calls total.
+            tr_calls.clear()
+            two_call_budget = OperationExecutionBudget(
+                max_total_calls=2,
+                max_corrective_calls=1,
+                max_corrective_calls_per_segment=1,
+            )
+            out_text, markup_used = await backend.translate_protected_html(
+                "<b>今汐</b>来了。",
+                to_chinese=False,
+                execution_budget=two_call_budget,
+            )
+            assert out_text == "Plain fallback text."
+            assert markup_used is False
+            assert len(tr_calls) == 2
+            assert two_call_budget.calls_used == 2
+        finally:
+            await backend.aclose()
+
+    asyncio.run(exercise())
+
+
+def test_http_backend_enforces_total_deadline_budget_cancel_and_outer_cancel_precedence():
+    from wuwaterm.application import OperationExecutionBudget
+
+    cleanup_finished = [0]
+    started = asyncio.Event()
+
+    class _BlockingTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/meta":
+                return httpx.Response(200, json=_meta_payload())
+            if request.url.path == "/v1/capabilities":
+                return httpx.Response(
+                    200,
+                    json={"api_version": "v1", "capabilities": [], "request_id": "c"},
+                )
+            if request.url.path == "/v1/translations":
+                started.set()
+                try:
+                    await asyncio.sleep(30.0)
+                finally:
+                    cleanup_finished[0] += 1
+                return httpx.Response(200, json={"kind": "llm", "text": "late", "direction": "en"})
+            raise AssertionError(f"unexpected request: {request.url}")
+
+    async def exercise() -> None:
+        backend = HttpCoreBackend(
+            "http://127.0.0.1:8000",
+            timeout_seconds=30.0,
+            transport=_BlockingTransport(),
+        )
+        try:
+            await backend.probe_capabilities()
+
+            # 1. Hard total deadline (0.04s) interrupts blocking transport even though httpx timeout=30s.
+            started.clear()
+            cleanup_finished[0] = 0
+            short_budget = OperationExecutionBudget(
+                max_total_calls=1,
+                max_corrective_calls=0,
+                max_corrective_calls_per_segment=0,
+                timeout_seconds=0.04,
+            )
+            outcome = await asyncio.wait_for(
+                backend.translate_text(
+                    "今汐来了。", to_chinese=False, execution_budget=short_budget
+                ),
+                timeout=1.0,
+            )
+            assert outcome.failed is True
+            assert outcome.error_code == "timeout"
+            assert cleanup_finished[0] == 1
+
+            # 2. Budget cancellation immediately cancels in-flight httpx task and cleans up.
+            started.clear()
+            cleanup_finished[0] = 0
+            cancel_budget = OperationExecutionBudget(
+                max_total_calls=1,
+                max_corrective_calls=0,
+                max_corrective_calls_per_segment=0,
+                timeout_seconds=30.0,
+            )
+            tr_task = asyncio.create_task(
+                backend.translate_text(
+                    "今汐来了。", to_chinese=False, execution_budget=cancel_budget
+                )
+            )
+            await asyncio.wait_for(started.wait(), timeout=1.0)
+            cancel_budget.cancel("superseded_by_edit")
+            cancelled_outcome = await asyncio.wait_for(tr_task, timeout=1.0)
+            assert cancelled_outcome.failed is True
+            assert cancelled_outcome.error_code == "cancelled"
+            assert cleanup_finished[0] == 1
+
+            # 3. External cancellation propagates CancelledError (not budget cancel).
+            started.clear()
+            cleanup_finished[0] = 0
+            ext_budget = OperationExecutionBudget(
+                max_total_calls=1,
+                max_corrective_calls=0,
+                max_corrective_calls_per_segment=0,
+                timeout_seconds=30.0,
+            )
+            ext_task = asyncio.create_task(
+                backend.translate_text(
+                    "今汐来了。", to_chinese=False, execution_budget=ext_budget
+                )
+            )
+            await asyncio.wait_for(started.wait(), timeout=1.0)
+            ext_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(ext_task, timeout=1.0)
+            assert cleanup_finished[0] == 1
+            assert ext_budget.is_cancelled is False
+
+            # 4. Simultaneous budget cancel + external cancel: external CancelledError wins.
+            started.clear()
+            cleanup_finished[0] = 0
+            both_budget = OperationExecutionBudget(
+                max_total_calls=1,
+                max_corrective_calls=0,
+                max_corrective_calls_per_segment=0,
+                timeout_seconds=30.0,
+            )
+            both_task = asyncio.create_task(
+                backend.translate_text(
+                    "今汐来了。", to_chinese=False, execution_budget=both_budget
+                )
+            )
+            await asyncio.wait_for(started.wait(), timeout=1.0)
+            both_budget.cancel("superseded_by_edit")
+            both_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(both_task, timeout=1.0)
+            assert cleanup_finished[0] == 1
+        finally:
+            await backend.aclose()
+
+    asyncio.run(exercise())
+
+
+def test_http_backend_shared_capability_probe_survives_single_waiter_cancellation():
+    from wuwaterm.application import OperationExecutionBudget
+
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+    meta_calls = [0]
+
+    class _SlowProbeTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/meta":
+                meta_calls[0] += 1
+                probe_started.set()
+                await release_probe.wait()
+                return httpx.Response(200, json=_meta_payload())
+            if request.url.path == "/v1/capabilities":
+                return httpx.Response(
+                    200,
+                    json={
+                        "api_version": "v1",
+                        "capabilities": [CAP_TRANSLATION_CONTEXT],
+                        "request_id": "cap-shared",
+                    },
+                )
+            raise AssertionError(f"unexpected request: {request.url}")
+
+    async def exercise() -> None:
+        backend = HttpCoreBackend(
+            "http://127.0.0.1:8000",
+            transport=_SlowProbeTransport(),
+        )
+        try:
+            budget_1 = OperationExecutionBudget(
+                max_total_calls=1,
+                max_corrective_calls=0,
+                max_corrective_calls_per_segment=0,
+                timeout_seconds=30.0,
+            )
+            budget_2 = OperationExecutionBudget(
+                max_total_calls=1,
+                max_corrective_calls=0,
+                max_corrective_calls_per_segment=0,
+                timeout_seconds=30.0,
+            )
+            waiter_1 = asyncio.create_task(
+                backend.probe_capabilities(execution_budget=budget_1)
+            )
+            await asyncio.wait_for(probe_started.wait(), timeout=1.0)
+            waiter_2 = asyncio.create_task(
+                backend.probe_capabilities(execution_budget=budget_2)
+            )
+            await asyncio.sleep(0)
+
+            # Cancel waiter 1 via its budget; shared probe must keep running for waiter 2.
+            budget_1.cancel("superseded_by_edit")
+            with pytest.raises(CoreBackendError) as caught:
+                await asyncio.wait_for(waiter_1, timeout=1.0)
+            assert caught.value.code == "cancelled"
+            assert not waiter_2.done()
+
+            release_probe.set()
+            meta = await asyncio.wait_for(waiter_2, timeout=1.0)
+            assert CAP_TRANSLATION_CONTEXT in meta.capabilities
+            assert meta_calls[0] == 1
+        finally:
+            await backend.aclose()
+
+    asyncio.run(exercise())
+
+
+def test_http_backend_semantic_review_enforces_execution_budget():
+    from wuwaterm.application import OperationExecutionBudget
+
+    sem_calls = [0]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/meta":
+            return httpx.Response(200, json=_meta_payload())
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(
+                200,
+                json={
+                    "api_version": "v1",
+                    "capabilities": [CAP_SEMANTIC_REVIEW],
+                    "request_id": "cap-sem",
+                },
+            )
+        if request.url.path == "/v1/semantic-reviews":
+            sem_calls[0] += 1
+            return httpx.Response(200, json={"status": "complete", "issues": []})
+        raise AssertionError(f"unexpected request: {request.url}")
+
+    async def exercise() -> None:
+        backend = HttpCoreBackend(
+            "http://127.0.0.1:8000",
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            await backend.probe_capabilities()
+
+            # 1. Exhausted call budget -> llm_budget_exhausted with 0 HTTP calls.
+            exhausted = OperationExecutionBudget(
+                max_total_calls=1,
+                max_corrective_calls=0,
+                max_corrective_calls_per_segment=0,
+            )
+            with exhausted.call_attempt():
+                pass
+            with pytest.raises(ReviewBackendError) as caught_budget:
+                await backend.semantic_review(
+                    "今汐来了。",
+                    "Jinhsi arrived.",
+                    direction="en",
+                    explain_language="zh",
+                    context_before=None,
+                    execution_budget=exhausted,
+                )
+            assert caught_budget.value.code == "llm_budget_exhausted"
+            assert sem_calls[0] == 0
+
+            # 2. Cancelled budget -> aborted with 0 HTTP calls.
+            cancelled = OperationExecutionBudget(
+                max_total_calls=2,
+                max_corrective_calls=0,
+                max_corrective_calls_per_segment=0,
+            )
+            cancelled.cancel("aborted")
+            with pytest.raises(ReviewBackendError) as caught_abort:
+                await backend.semantic_review(
+                    "今汐来了。",
+                    "Jinhsi arrived.",
+                    direction="en",
+                    explain_language="zh",
+                    context_before=None,
+                    execution_budget=cancelled,
+                )
+            assert caught_abort.value.code == "aborted"
+            assert sem_calls[0] == 0
+
+            # 3. Expired budget -> timeout with 0 HTTP calls.
+            now = [10.0]
+            expired = OperationExecutionBudget(
+                max_total_calls=2,
+                max_corrective_calls=0,
+                max_corrective_calls_per_segment=0,
+                timeout_seconds=5.0,
+                clock=lambda: now[0],
+            )
+            now[0] = 20.0
+            with pytest.raises(ReviewBackendError) as caught_timeout:
+                await backend.semantic_review(
+                    "今汐来了。",
+                    "Jinhsi arrived.",
+                    direction="en",
+                    explain_language="zh",
+                    context_before=None,
+                    execution_budget=expired,
+                )
+            assert caught_timeout.value.code == "timeout"
+            assert sem_calls[0] == 0
+
+            # 4. Normal call increments calls_used once and stops on 2nd call when cap=1.
+            one_call = OperationExecutionBudget(
+                max_total_calls=1,
+                max_corrective_calls=0,
+                max_corrective_calls_per_segment=0,
+            )
+            data = await backend.semantic_review(
+                "今汐来了。",
+                "Jinhsi arrived.",
+                direction="en",
+                explain_language="zh",
+                context_before=None,
+                execution_budget=one_call,
+            )
+            assert data["status"] == "complete"
+            assert one_call.calls_used == 1
+            assert sem_calls[0] == 1
+            with pytest.raises(ReviewBackendError) as caught_second:
+                await backend.semantic_review(
+                    "今汐来了。",
+                    "Jinhsi arrived.",
+                    direction="en",
+                    explain_language="zh",
+                    context_before=None,
+                    execution_budget=one_call,
+                )
+            assert caught_second.value.code == "llm_budget_exhausted"
+            assert sem_calls[0] == 1
+        finally:
+            await backend.aclose()
+
+    asyncio.run(exercise())
