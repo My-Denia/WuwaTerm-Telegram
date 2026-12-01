@@ -3094,6 +3094,7 @@ def test_t2_delivering_supersede_isolated_from_v070_top_level_supersede(tmp_path
     "raw_content,expected_error",
     [
         ("{corrupt json", "persistence_corrupt_json"),
+        (f'{{"version":1,"tasks":[{{"expires_at":{"9" * 5000}}}]}}', "persistence_corrupt_json"),
         ('{"version":99,"tasks":[]}', "persistence_invalid_schema"),
         ('{"version":1,"tasks":{}}', "persistence_invalid_tasks"),
         ('{"version":1,"tasks":[],"deliveries":[{"bad":"row"}]}', "persistence_invalid_deliveries"),

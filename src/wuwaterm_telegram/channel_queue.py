@@ -2137,7 +2137,7 @@ class ChannelTaskQueue:
                 "persistence_unreadable", safe_error_type(exc)
             )
             return
-        except (UnicodeError, json.JSONDecodeError) as exc:
+        except (UnicodeError, ValueError, RecursionError) as exc:
             self._lock_corrupt_persistence(
                 "persistence_corrupt_json", safe_error_type(exc)
             )
