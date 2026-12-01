@@ -3043,6 +3043,9 @@ def test_channel_edit_uneditable_later_chunk_is_deleted_not_orphaned(
 def test_channel_edit_failed_later_chunk_delete_is_tracked_as_stale_extra(
     monkeypatch, sample_db
 ):
+    from wuwaterm_telegram.channel import _handle_channel_post
+    from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
+
     calls = []
     responses = iter(
         [
@@ -3051,13 +3054,15 @@ def test_channel_edit_failed_later_chunk_delete_is_tracked_as_stale_extra(
         ]
     )
     enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: next(responses))
-    # Chunk 2's tracked reply rejects edits, and deleting it fails too.
+    # Chunk 2's tracked reply rejects edits, and Telegram explicitly refuses
+    # deletion (BadRequest, non-"not found"): the message is definitely still
+    # present, so track it as a stale extra and continue editing chunk 3.
     bot = FakeBot(
         edit_raises=lambda _text, _parse_mode, _chat_id, message_id: (
             BadRequest("Message can't be edited") if message_id == 5306 else None
         ),
         delete_raises=lambda _chat_id, message_id: (
-            TelegramError("transient delete failure") if message_id == 5306 else None
+            BadRequest("Message can't be deleted") if message_id == 5306 else None
         ),
     )
     context = make_context(sample_db, bot=bot)
@@ -3071,15 +3076,72 @@ def test_channel_edit_failed_later_chunk_delete_is_tracked_as_stale_extra(
     edit_update, _ = channel_update(
         text=CN_TEXT, message_id=4305, edit_date=datetime.now(timezone.utc)
     )
-    asyncio.run(channel_post_handler(edit_update, context))
+    outcome = asyncio.run(_handle_channel_post(edit_update, context))
+    assert outcome.kind == "delivered"
+    assert outcome.reason == "stale_chunks_retained"
 
     # Chunk 2 lands on the third tracked reply; the stale uneditable reply
-    # whose delete failed is appended as an extra, NOT at the chunk position
-    # it failed at - otherwise the next edit would map chunk 2 onto it.
+    # whose delete was explicitly rejected is appended as an extra, NOT at the
+    # chunk position it failed at - otherwise the next edit would map chunk 2 onto it.
     assert [edit[3] for edit in bot.edits] == [5305, 5307]
     assert reply_index.get_many(-2001, 4305) == (5305, 5307, 5306)
     outcomes = context.application.bot_data[CHANNEL_RUNTIME_KEY].snapshot().outcomes
     assert outcomes["delivery:stale_chunks_retained"] == 1
+    queue = context.application.bot_data[CHANNEL_QUEUE_KEY]
+    assert queue.has_delivery_unknown(-2001, 4305) is False
+
+
+@pytest.mark.parametrize(
+    "delete_exc_factory,expected_reason",
+    [
+        (lambda: __import__("telegram.error", fromlist=["TimedOut"]).TimedOut("delete timed out"), "TimedOut"),
+        (lambda: TelegramError("transient delete failure"), "TelegramError"),
+    ],
+)
+def test_channel_edit_uncertain_later_chunk_delete_aborts_and_marks_delivery_unknown(
+    monkeypatch, sample_db, delete_exc_factory, expected_reason
+):
+    from wuwaterm_telegram.channel import _handle_channel_post
+    from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
+
+    calls = []
+    responses = iter(
+        [
+            "I" * (TELEGRAM_TEXT_MESSAGE_LIMIT * 2 + 8),  # original: 3 chunks
+            "J" * (TELEGRAM_TEXT_MESSAGE_LIMIT + 6),  # edit: 2 chunks
+        ]
+    )
+    enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: next(responses))
+    # Chunk 2 rejects edits, and deleting it hits TimedOut / generic TelegramError:
+    # delete outcome is unknown -> mark DELIVERY_UNKNOWN, abort editing chunk 3,
+    # and never report delivered.
+    bot = FakeBot(
+        edit_raises=lambda _text, _parse_mode, _chat_id, message_id: (
+            BadRequest("Message can't be edited") if message_id == 5306 else None
+        ),
+        delete_raises=lambda _chat_id, message_id: (
+            delete_exc_factory() if message_id == 5306 else None
+        ),
+    )
+    context = make_context(sample_db, bot=bot)
+
+    new_update, new_message = channel_update(text=CN_TEXT, message_id=4305)
+    assert asyncio.run(_handle_channel_post(new_update, context)).kind == "delivered"
+    assert len(new_message.replies) == 3
+    reply_index = context.application.bot_data[CHANNEL_REPLY_INDEX_KEY]
+    assert reply_index.get_many(-2001, 4305) == (5305, 5306, 5307)
+
+    edit_update, _ = channel_update(
+        text=CN_TEXT, message_id=4305, edit_date=datetime.now(timezone.utc)
+    )
+    outcome = asyncio.run(_handle_channel_post(edit_update, context))
+
+    assert outcome.kind == "uncertain_delivery"
+    assert [edit[3] for edit in bot.edits] == [5305]
+    assert reply_index.get_many(-2001, 4305) == (5305, 5306, 5307)
+    queue = context.application.bot_data[CHANNEL_QUEUE_KEY]
+    assert queue.has_delivery_unknown(-2001, 4305) is True
+    assert queue.get_delivery_unknown(-2001, 4305).reason == expected_reason
 
 
 def test_edit_admitted_on_fresh_window_under_low_budget(monkeypatch, sample_db):

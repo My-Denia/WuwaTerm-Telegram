@@ -3191,3 +3191,226 @@ def test_t2_corrupt_queue_file_fails_closed_preserves_file_and_blocks_delivery(
     assert backups[0].read_text(encoding="utf-8") == raw_content
     asyncio.run(channel_post_handler(upd, context))
     assert len(msg.replies) == 1
+
+
+def _valid_task_row(msg_id: int, state: str = "pending", now: float = 5000.0) -> dict:
+    return {
+        "task_id": f"-2001:{msg_id}:1",
+        "chat_id": -2001,
+        "message_id": msg_id,
+        "chat_type": "supergroup",
+        "plain": f"BODY_{msg_id}",
+        "html": None,
+        "is_edit": False,
+        "update_id": msg_id,
+        "message_date_ts": now,
+        "length_limit": 4096,
+        "state": state,
+        "attempts": 0,
+        "created_at": now,
+        "updated_at": now,
+        "next_attempt_at": now,
+        "expires_at": now + 3600.0,
+        "last_reason": "timeout",
+    }
+
+
+@pytest.mark.parametrize(
+    "case_name,payload_factory,expected_error",
+    [
+        (
+            "task_terminal_completed",
+            lambda: {
+                "version": 1,
+                "tasks": [_valid_task_row(6900, "pending"), _valid_task_row(6901, "completed")],
+            },
+            "persistence_invalid_tasks",
+        ),
+        (
+            "task_terminal_failed",
+            lambda: {"version": 1, "tasks": [_valid_task_row(6901, "failed")]},
+            "persistence_invalid_tasks",
+        ),
+        (
+            "task_terminal_expired",
+            lambda: {"version": 1, "tasks": [_valid_task_row(6901, "expired")]},
+            "persistence_invalid_tasks",
+        ),
+        (
+            "task_invalid_delivery_unknown_in_tasks",
+            lambda: {"version": 1, "tasks": [_valid_task_row(6901, "delivery_unknown")]},
+            "persistence_invalid_tasks",
+        ),
+        (
+            "task_invalid_delivering_in_tasks",
+            lambda: {"version": 1, "tasks": [_valid_task_row(6901, "delivering")]},
+            "persistence_invalid_tasks",
+        ),
+        (
+            "task_unknown_state",
+            lambda: {"version": 1, "tasks": [_valid_task_row(6901, "mystery_state")]},
+            "persistence_invalid_tasks",
+        ),
+        (
+            "task_missing_state",
+            lambda: {
+                "version": 1,
+                "tasks": [{k: v for k, v in _valid_task_row(6901).items() if k != "state"}],
+            },
+            "persistence_invalid_tasks",
+        ),
+        (
+            "task_not_dict",
+            lambda: {"version": 1, "tasks": [_valid_task_row(6900), "not_a_dict"]},
+            "persistence_invalid_tasks",
+        ),
+        (
+            "task_missing_plain",
+            lambda: {
+                "version": 1,
+                "tasks": [{k: v for k, v in _valid_task_row(6901).items() if k != "plain"}],
+            },
+            "persistence_invalid_tasks",
+        ),
+        (
+            "task_bool_chat_id",
+            lambda: {
+                "version": 1,
+                "tasks": [{**_valid_task_row(6901), "chat_id": True}],
+            },
+            "persistence_invalid_tasks",
+        ),
+        (
+            "legacy_in_flight_missing_chat_id",
+            lambda: {
+                "version": 1,
+                "tasks": [
+                    _valid_task_row(6900, "pending"),
+                    {k: v for k, v in _valid_task_row(6901, "in_flight").items() if k != "chat_id"},
+                ],
+            },
+            "persistence_invalid_tasks",
+        ),
+        (
+            "legacy_in_flight_bad_expires_at",
+            lambda: {
+                "version": 1,
+                "tasks": [{**_valid_task_row(6901, "in_flight"), "expires_at": "bad"}],
+            },
+            "persistence_invalid_tasks",
+        ),
+        (
+            "supersede_terminal_completed",
+            lambda: {
+                "version": 1,
+                "tasks": [_valid_task_row(6900, "pending")],
+                "supersede": [_valid_task_row(6901, "completed")],
+            },
+            "persistence_invalid_supersede",
+        ),
+        (
+            "supersede_delivery_unknown_state",
+            lambda: {
+                "version": 1,
+                "tasks": [],
+                "supersede": [_valid_task_row(6901, "delivery_unknown")],
+            },
+            "persistence_invalid_supersede",
+        ),
+        (
+            "supersede_in_flight_state",
+            lambda: {
+                "version": 1,
+                "tasks": [],
+                "supersede": [_valid_task_row(6901, "in_flight")],
+            },
+            "persistence_invalid_supersede",
+        ),
+        (
+            "supersede_missing_required_field",
+            lambda: {
+                "version": 1,
+                "tasks": [_valid_task_row(6900, "pending")],
+                "supersede": [{"state": "pending", "chat_id": -2001}],
+            },
+            "persistence_invalid_supersede",
+        ),
+        (
+            "supersede_not_dict",
+            lambda: {"version": 1, "tasks": [], "supersede": [123]},
+            "persistence_invalid_supersede",
+        ),
+        (
+            "delivery_supersede_invalid_state",
+            lambda: {
+                "version": 1,
+                "tasks": [_valid_task_row(6900, "pending")],
+                "delivery_supersede": [_valid_task_row(6901, "failed")],
+            },
+            "persistence_invalid_delivery_supersede",
+        ),
+        (
+            "delivery_supersede_missing_field",
+            lambda: {
+                "version": 1,
+                "tasks": [],
+                "delivery_supersede": [{"state": "pending", "chat_id": -2001}],
+            },
+            "persistence_invalid_delivery_supersede",
+        ),
+        (
+            "delivery_missing_state",
+            lambda: {
+                "version": 1,
+                "tasks": [],
+                "deliveries": [{"chat_id": -2001, "message_id": 6901}],
+            },
+            "persistence_invalid_deliveries",
+        ),
+        (
+            "version_bool_true",
+            lambda: {"version": True, "tasks": []},
+            "persistence_invalid_schema",
+        ),
+    ],
+)
+def test_t2_corrupt_task_in_flight_and_supersede_rows_fail_closed(
+    tmp_path, case_name, payload_factory, expected_error
+):
+    import json
+
+    now = 5001.0
+    path = tmp_path / f"queue_{case_name}.json"
+    original_raw = json.dumps(payload_factory(), ensure_ascii=False)
+    path.write_text(original_raw, encoding="utf-8")
+
+    queue = ChannelTaskQueue(
+        post_max_age_seconds=86400.0,
+        storage_path=path,
+        clock=lambda: now,
+    )
+    assert queue.is_persistence_corrupt() is True
+    assert queue.persistence_error() == expected_error
+    # Corrupt file MUST NOT be overwritten or silently stripped on load or stop.
+    assert path.read_text(encoding="utf-8") == original_raw
+    # Nothing from earlier valid rows may leak into active queue/counts.
+    stats = queue.stats()
+    assert stats.pending == 0
+    assert stats.delivery_unknown == 0
+    assert stats.completed == 0
+    assert queue.lease_due(now=now) is None
+    assert (
+        queue.begin_delivery(
+            chat_id=-2001,
+            message_id=6900,
+            is_edit=False,
+            update_id=1,
+            message_date_ts=now,
+            expected_chunks=1,
+            source="direct",
+            now=now,
+        ).reason
+        == "persistence_corrupt"
+    )
+    asyncio.run(queue.stop())
+    assert path.read_text(encoding="utf-8") == original_raw

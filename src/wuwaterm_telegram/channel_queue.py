@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from enum import Enum
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -71,6 +72,123 @@ class ChannelTaskState(str, Enum):
     DELIVERY_UNKNOWN = "delivery_unknown"
     FAILED = "failed"
     EXPIRED = "expired"
+
+
+_VALID_PERSISTED_TASK_STATES = frozenset(
+    {
+        ChannelTaskState.PENDING.value,
+        ChannelTaskState.TRANSLATING.value,
+    }
+)
+_VALID_PERSISTED_SUPERSEDE_STATES = frozenset(
+    {
+        ChannelTaskState.PENDING.value,
+    }
+)
+_VALID_PERSISTED_DELIVERY_STATES = frozenset(
+    {
+        ChannelTaskState.DELIVERING.value,
+        ChannelTaskState.DELIVERY_UNKNOWN.value,
+    }
+)
+
+
+def _require_strict_int(item: dict, key: str) -> int:
+    value = item[key]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{key} must be int")
+    return value
+
+
+def _optional_strict_int(
+    item: dict,
+    key: str,
+    *,
+    default: int | None = None,
+    minimum: int | None = None,
+    allow_none: bool = False,
+) -> int | None:
+    if key not in item:
+        return default
+    value = item[key]
+    if value is None:
+        if allow_none:
+            return default
+        raise TypeError(f"{key} must not be null")
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{key} must be int")
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{key} must be >= {minimum}")
+    return value
+
+
+def _require_finite_float(item: dict, key: str) -> float:
+    value = item[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{key} must be number")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{key} must be finite")
+    return result
+
+
+def _optional_finite_float(
+    item: dict,
+    key: str,
+    *,
+    default: float | None = None,
+    allow_none: bool = False,
+) -> float | None:
+    if key not in item:
+        return default
+    value = item[key]
+    if value is None:
+        if allow_none:
+            return default
+        raise TypeError(f"{key} must not be null")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{key} must be number")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{key} must be finite")
+    return result
+
+
+def _require_str(item: dict, key: str, *, non_empty: bool = False) -> str:
+    value = item[key]
+    if not isinstance(value, str):
+        raise TypeError(f"{key} must be str")
+    if non_empty and not value:
+        raise ValueError(f"{key} must be non-empty")
+    return value
+
+
+def _optional_str(
+    item: dict,
+    key: str,
+    *,
+    default: str | None = None,
+    allow_none: bool = False,
+) -> str | None:
+    if key not in item:
+        return default
+    value = item[key]
+    if value is None:
+        if allow_none:
+            return default
+        raise TypeError(f"{key} must not be null")
+    if not isinstance(value, str):
+        raise TypeError(f"{key} must be str")
+    return value
+
+
+def _optional_bool(item: dict, key: str, *, default: bool = False) -> bool:
+    if key not in item:
+        return default
+    value = item[key]
+    if not isinstance(value, bool):
+        raise TypeError(f"{key} must be bool")
+    return value
 
 
 @dataclass
@@ -1821,83 +1939,118 @@ class ChannelTaskQueue:
             "length_limit": rec.length_limit,
         }
 
-    def _deserialize_task(self, item: dict, *, now: float) -> ChannelTask | None:
-        chat_id = int(item["chat_id"])
-        message_id = int(item["message_id"])
-        expires_at = float(item["expires_at"])
-        message_date_ts = (
-            float(item["message_date_ts"])
-            if item.get("message_date_ts") is not None
-            else None
+    def _deserialize_task(
+        self,
+        item: dict,
+        *,
+        now: float,
+        allowed_states: frozenset[str] = _VALID_PERSISTED_TASK_STATES,
+    ) -> ChannelTask | None:
+        raw_state = _require_str(item, "state", non_empty=True)
+        if raw_state not in allowed_states:
+            raise ValueError(f"invalid task state: {raw_state}")
+        task_id = _require_str(item, "task_id", non_empty=True)
+        chat_id = _require_strict_int(item, "chat_id")
+        message_id = _require_strict_int(item, "message_id")
+        plain = _require_str(item, "plain")
+        expires_at = _require_finite_float(item, "expires_at")
+        chat_type = _optional_str(item, "chat_type", default="supergroup")
+        assert chat_type is not None
+        html = _optional_str(item, "html", default=None, allow_none=True)
+        is_edit = _optional_bool(item, "is_edit", default=False)
+        update_id = _optional_strict_int(
+            item, "update_id", default=None, allow_none=True
         )
+        message_date_ts = _optional_finite_float(
+            item, "message_date_ts", default=None, allow_none=True
+        )
+        length_limit = _optional_strict_int(
+            item, "length_limit", default=4096, minimum=1
+        )
+        assert length_limit is not None
+        attempts = _optional_strict_int(item, "attempts", default=0, minimum=0)
+        assert attempts is not None
+        created_at = _optional_finite_float(item, "created_at", default=now)
+        assert created_at is not None
+        _optional_finite_float(item, "updated_at", default=now, allow_none=True)
+        next_attempt_at = _optional_finite_float(
+            item, "next_attempt_at", default=now
+        )
+        assert next_attempt_at is not None
+        last_reason = _optional_str(item, "last_reason", default="")
+        assert last_reason is not None
+
         if self.post_max_age_seconds is not None and message_date_ts is not None:
             expires_at = min(expires_at, message_date_ts + self.post_max_age_seconds)
         if expires_at <= now:
             return None
         return ChannelTask(
-            task_id=str(item["task_id"]),
+            task_id=task_id,
             chat_id=chat_id,
             message_id=message_id,
-            chat_type=str(item.get("chat_type", "supergroup")),
-            plain=str(item["plain"]),
-            html=item.get("html") if isinstance(item.get("html"), str) else None,
-            is_edit=bool(item.get("is_edit", False)),
-            update_id=(
-                int(item["update_id"])
-                if isinstance(item.get("update_id"), int)
-                else None
-            ),
+            chat_type=chat_type,
+            plain=plain,
+            html=html,
+            is_edit=is_edit,
+            update_id=update_id,
             message_date_ts=message_date_ts,
-            length_limit=int(item.get("length_limit", 4096)),
+            length_limit=length_limit,
+            # Both pending and translating never touched Telegram Bot API, so
+            # resuming them as PENDING on restart is safe.
             state=ChannelTaskState.PENDING,
-            attempts=max(0, int(item.get("attempts", 0))),
-            created_at=float(item.get("created_at", now)),
+            attempts=attempts,
+            created_at=created_at,
             updated_at=now,
-            next_attempt_at=max(now, float(item.get("next_attempt_at", now))),
+            next_attempt_at=max(now, next_attempt_at),
             expires_at=min(expires_at, now + self.ttl_seconds),
-            last_reason=str(item.get("last_reason", "")),
+            last_reason=last_reason,
         )
 
     def _deserialize_delivery(
         self, item: dict, *, now: float
     ) -> tuple[DeliveryRecord | None, bool]:
         """Return ``(record, was_mutated_during_recovery)``."""
-        chat_id = int(item["chat_id"])
-        message_id = int(item["message_id"])
-        raw_state = str(item.get("state", "delivery_unknown"))
-        if raw_state not in {
-            ChannelTaskState.DELIVERING.value,
-            ChannelTaskState.DELIVERY_UNKNOWN.value,
-        }:
+        chat_id = _require_strict_int(item, "chat_id")
+        message_id = _require_strict_int(item, "message_id")
+        raw_state = _require_str(item, "state", non_empty=True)
+        if raw_state not in _VALID_PERSISTED_DELIVERY_STATES:
             raise ValueError(f"invalid delivery state: {raw_state}")
-        is_edit = bool(item.get("is_edit", False))
-        message_date_ts = (
-            float(item["message_date_ts"])
-            if item.get("message_date_ts") is not None
-            else None
+        is_edit = _optional_bool(item, "is_edit", default=False)
+        message_date_ts = _optional_finite_float(
+            item, "message_date_ts", default=None, allow_none=True
         )
-        recorded_at = float(item.get("recorded_at", now))
-        raw_expires_at = item.get("expires_at")
+        recorded_at = _optional_finite_float(item, "recorded_at", default=now)
+        assert recorded_at is not None
+        updated_at = _optional_finite_float(item, "updated_at", default=now)
+        assert updated_at is not None
+        raw_expires_at = _optional_finite_float(
+            item, "expires_at", default=None, allow_none=True
+        )
         if raw_expires_at is not None:
-            expires_at = float(raw_expires_at)
+            expires_at = raw_expires_at
         else:
             expires_at = self._compute_delivery_expiry(recorded_at, message_date_ts)
+        expected_chunks = _optional_strict_int(
+            item, "expected_chunks", default=None, minimum=1, allow_none=True
+        )
+        update_id = _optional_strict_int(
+            item, "update_id", default=None, allow_none=True
+        )
+        reason = _optional_str(item, "reason", default="")
+        assert reason is not None
+        source = _optional_str(item, "source", default="queue")
+        assert source is not None
+        chat_type = _optional_str(item, "chat_type", default="supergroup")
+        assert chat_type is not None
+        length_limit = _optional_strict_int(
+            item, "length_limit", default=4096, minimum=1
+        )
+        assert length_limit is not None
+
         if message_date_ts is not None and self.post_max_age_seconds is not None:
             expires_at = min(expires_at, message_date_ts + self.post_max_age_seconds)
         if expires_at <= now:
             return None, True
-        expected_chunks_raw = item.get("expected_chunks")
-        expected_chunks = (
-            int(expected_chunks_raw)
-            if isinstance(expected_chunks_raw, int) and expected_chunks_raw >= 1
-            else None
-        )
-        update_id = (
-            int(item["update_id"])
-            if isinstance(item.get("update_id"), int)
-            else None
-        )
-        reason = str(item.get("reason", ""))
         mutated = False
         if self._reply_index_proves_complete(
             self._reply_index,
@@ -1929,28 +2082,45 @@ class ChannelTaskQueue:
                 update_id=update_id,
                 message_date_ts=message_date_ts,
                 recorded_at=recorded_at,
-                updated_at=now if mutated else float(item.get("updated_at", now)),
+                updated_at=now if mutated else updated_at,
                 expires_at=expires_at,
                 reason=reason,
                 expected_chunks=expected_chunks,
                 lease_id=None,
-                source=str(item.get("source", "queue")),
-                chat_type=str(item.get("chat_type", "supergroup")),
-                length_limit=int(item.get("length_limit", 4096)),
+                source=source,
+                chat_type=chat_type,
+                length_limit=length_limit,
             ),
             mutated,
         )
 
     def _record_legacy_uncertain_task(self, item: dict, *, now: float) -> bool:
-        """Convert legacy ``in_flight`` entry without complete reply to DELIVERY_UNKNOWN."""
-        chat_id = int(item["chat_id"])
-        message_id = int(item["message_id"])
-        is_edit = bool(item.get("is_edit", False))
-        message_date_ts = (
-            float(item["message_date_ts"])
-            if item.get("message_date_ts") is not None
-            else None
+        """Convert legacy v0.7.0 ``in_flight`` entry without complete reply to DELIVERY_UNKNOWN."""
+        _require_str(item, "task_id", non_empty=True)
+        chat_id = _require_strict_int(item, "chat_id")
+        message_id = _require_strict_int(item, "message_id")
+        _require_str(item, "plain")
+        _require_finite_float(item, "expires_at")
+        is_edit = _optional_bool(item, "is_edit", default=False)
+        update_id = _optional_strict_int(
+            item, "update_id", default=None, allow_none=True
         )
+        message_date_ts = _optional_finite_float(
+            item, "message_date_ts", default=None, allow_none=True
+        )
+        chat_type = _optional_str(item, "chat_type", default="supergroup")
+        assert chat_type is not None
+        _optional_str(item, "html", default=None, allow_none=True)
+        length_limit = _optional_strict_int(
+            item, "length_limit", default=4096, minimum=1
+        )
+        assert length_limit is not None
+        _optional_strict_int(item, "attempts", default=0, minimum=0)
+        _optional_finite_float(item, "created_at", default=now)
+        _optional_finite_float(item, "updated_at", default=now, allow_none=True)
+        _optional_finite_float(item, "next_attempt_at", default=now)
+        _optional_str(item, "last_reason", default="")
+
         expires_at = self._compute_delivery_expiry(now, message_date_ts)
         if expires_at <= now:
             self._counts["expired"] += 1
@@ -1972,11 +2142,7 @@ class ChannelTaskQueue:
                 message_id=message_id,
                 state=ChannelTaskState.DELIVERY_UNKNOWN,
                 is_edit=is_edit,
-                update_id=(
-                    int(item["update_id"])
-                    if isinstance(item.get("update_id"), int)
-                    else None
-                ),
+                update_id=update_id,
                 message_date_ts=message_date_ts,
                 recorded_at=now,
                 updated_at=now,
@@ -1985,8 +2151,8 @@ class ChannelTaskQueue:
                 expected_chunks=None,
                 lease_id=None,
                 source="legacy_in_flight",
-                chat_type=str(item.get("chat_type", "supergroup")),
-                length_limit=int(item.get("length_limit", 4096)),
+                chat_type=chat_type,
+                length_limit=length_limit,
             )
             self._counts["delivery_unknown_recorded"] += 1
         return True
@@ -1995,6 +2161,7 @@ class ChannelTaskQueue:
         self._tasks.clear()
         self._pending_supersede.clear()
         self._deliveries.clear()
+        self._counts.clear()
         self._load_error = error_code
         LOGGER.error(
             "channel_queue persistence fail-closed lock error=%s detail=%s",
@@ -2026,7 +2193,12 @@ class ChannelTaskQueue:
                 "persistence_corrupt_json", safe_error_type(exc)
             )
             return
-        if not isinstance(raw, dict) or raw.get("version") != QUEUE_SCHEMA_VERSION:
+        raw_version = raw.get("version") if isinstance(raw, dict) else None
+        if (
+            not isinstance(raw, dict)
+            or isinstance(raw_version, bool)
+            or raw_version != QUEUE_SCHEMA_VERSION
+        ):
             self._lock_corrupt_persistence(
                 "persistence_invalid_schema", "unsupported_or_invalid_version"
             )
@@ -2084,28 +2256,46 @@ class ChannelTaskQueue:
                 # Never evict valid unknown records on load.
                 self._deliveries[rec.post_key] = rec
 
-        # 2. Load tasks: convert legacy in_flight without complete reply to DELIVERY_UNKNOWN.
+        # 2. Load tasks: strictly validate every row (fail closed on corrupt/unknown
+        #    or terminal states; convert valid legacy v0.7.0 `in_flight` to DELIVERY_UNKNOWN).
         for item in entries:
             if not isinstance(item, dict):
-                changed = True
-                continue
-            raw_state = str(item.get("state", "pending"))
-            if raw_state in {
-                "in_flight",
-                ChannelTaskState.DELIVERING.value,
-                ChannelTaskState.DELIVERY_UNKNOWN.value,
-            }:
+                self._lock_corrupt_persistence(
+                    "persistence_invalid_tasks", "task_entry_not_dict"
+                )
+                return
+            try:
+                raw_state = _require_str(item, "state", non_empty=True)
+            except (KeyError, TypeError, ValueError) as exc:
+                self._lock_corrupt_persistence(
+                    "persistence_invalid_tasks", f"invalid_task_state:{safe_error_type(exc)}"
+                )
+                return
+            if raw_state == "in_flight":
                 try:
                     self._record_legacy_uncertain_task(item, now=now)
-                except (KeyError, TypeError, ValueError):
-                    pass
+                except (KeyError, TypeError, ValueError) as exc:
+                    self._lock_corrupt_persistence(
+                        "persistence_invalid_tasks",
+                        f"invalid_legacy_in_flight:{safe_error_type(exc)}",
+                    )
+                    return
                 changed = True
                 continue
+            if raw_state not in _VALID_PERSISTED_TASK_STATES:
+                self._lock_corrupt_persistence(
+                    "persistence_invalid_tasks", "invalid_task_state"
+                )
+                return
             try:
-                task = self._deserialize_task(item, now=now)
-            except (KeyError, TypeError, ValueError):
-                changed = True
-                continue
+                task = self._deserialize_task(
+                    item, now=now, allowed_states=_VALID_PERSISTED_TASK_STATES
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                self._lock_corrupt_persistence(
+                    "persistence_invalid_tasks", safe_error_type(exc)
+                )
+                return
             if task is None:
                 self._counts["expired"] += 1
                 changed = True
@@ -2129,50 +2319,68 @@ class ChannelTaskQueue:
             self._tasks[key] = task
 
         # 3. Load buffered supersede edits (both regular `supersede` and
-        # delivery-isolated `delivery_supersede`): check unknown records first.
-        combined_supersedes: list[object] = []
+        #    delivery-isolated `delivery_supersede`): fail closed on any malformed
+        #    row or non-pending state; check unknown records before promoting.
+        supersede_sections: list[tuple[str, list[object], str]] = []
         if isinstance(supersede_entries, list):
-            combined_supersedes.extend(supersede_entries)
+            supersede_sections.append(
+                ("supersede", supersede_entries, "persistence_invalid_supersede")
+            )
         if isinstance(delivery_supersede_entries, list):
-            combined_supersedes.extend(delivery_supersede_entries)
-        for item in combined_supersedes:
-            if not isinstance(item, dict):
-                changed = True
-                continue
-            try:
-                task = self._deserialize_task(item, now=now)
-            except (KeyError, TypeError, ValueError):
-                changed = True
-                continue
-            if task is None:
-                self._counts["expired"] += 1
-                changed = True
-                continue
-            key = task.post_key
-            if key in self._deliveries:
-                # Unknown record exists: never auto-send buffered edit on recovery.
-                _wipe_task(task, ChannelTaskState.DELIVERY_UNKNOWN)
-                LOGGER.warning(
-                    "channel_queue action=recovery_supersede_blocked_by_unknown "
-                    "chat=%s message=%s",
-                    redact_id(task.chat_id),
-                    redact_id(task.message_id),
+            supersede_sections.append(
+                (
+                    "delivery_supersede",
+                    delivery_supersede_entries,
+                    "persistence_invalid_delivery_supersede",
                 )
+            )
+        for section_name, section_items, error_code in supersede_sections:
+            for item in section_items:
+                if not isinstance(item, dict):
+                    self._lock_corrupt_persistence(
+                        error_code, f"{section_name}_entry_not_dict"
+                    )
+                    return
+                try:
+                    task = self._deserialize_task(
+                        item,
+                        now=now,
+                        allowed_states=_VALID_PERSISTED_SUPERSEDE_STATES,
+                    )
+                except (KeyError, TypeError, ValueError) as exc:
+                    self._lock_corrupt_persistence(
+                        error_code, safe_error_type(exc)
+                    )
+                    return
+                if task is None:
+                    self._counts["expired"] += 1
+                    changed = True
+                    continue
+                key = task.post_key
+                if key in self._deliveries:
+                    # Unknown record exists: never auto-send buffered edit on recovery.
+                    _wipe_task(task, ChannelTaskState.DELIVERY_UNKNOWN)
+                    LOGGER.warning(
+                        "channel_queue action=recovery_supersede_blocked_by_unknown "
+                        "chat=%s message=%s",
+                        redact_id(task.chat_id),
+                        redact_id(task.message_id),
+                    )
+                    changed = True
+                    continue
+                existing = self._tasks.get(key)
+                if existing is not None:
+                    if not _is_older_or_same_version(task.update_id, existing.update_id):
+                        _wipe_task(existing, ChannelTaskState.COMPLETED)
+                        self._tasks[key] = task
+                    changed = True
+                    continue
+                if len(self._tasks) >= self.max_size:
+                    self._counts["dropped_overflow"] += 1
+                    changed = True
+                    continue
+                self._tasks[key] = task
                 changed = True
-                continue
-            existing = self._tasks.get(key)
-            if existing is not None:
-                if not _is_older_or_same_version(task.update_id, existing.update_id):
-                    _wipe_task(existing, ChannelTaskState.COMPLETED)
-                    self._tasks[key] = task
-                changed = True
-                continue
-            if len(self._tasks) >= self.max_size:
-                self._counts["dropped_overflow"] += 1
-                changed = True
-                continue
-            self._tasks[key] = task
-            changed = True
 
         if changed:
             self._persist(now=now)
