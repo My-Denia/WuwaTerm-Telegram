@@ -50,7 +50,6 @@ from wuwaterm.application import (
     error_code_for_llm_reason,
     input_too_long_message,
     llm_configured,
-    translate_request,
     translate_request_async,
 )
 from wuwaterm.logging_utils import redact_id, safe_error_type, safe_text_len
@@ -2574,47 +2573,6 @@ def _telegram_markup_translator(translator: SentenceTranslator):
     return translate_markup
 
 
-def translate_query(
-    service: TermService,
-    translator: SentenceTranslator,
-    query: str,
-    *,
-    forced_to_chinese: bool | None = None,
-) -> str:
-    """Telegram-facing plain-text wrapper over the shared pipeline."""
-    outcome = translate_request(
-        service,
-        translator,
-        TranslationJob(
-            text=strip_telegram_wrapper_noise(query, keep_paragraphs=True),
-            forced_to_chinese=forced_to_chinese,
-        ),
-    )
-    return _telegram_text(outcome)
-
-
-async def translate_query_async(
-    service: TermService,
-    translator: SentenceTranslator,
-    query: str,
-    *,
-    forced_to_chinese: bool | None = None,
-) -> str:
-    """Async Telegram-facing plain-text wrapper over the shared pipeline."""
-    outcome = await translate_request_async(
-        service,
-        translator,
-        TranslationJob(
-            text=strip_telegram_wrapper_noise(query, keep_paragraphs=True),
-            forced_to_chinese=forced_to_chinese,
-        ),
-        # The dictionary stage (exact + full-table fuzzy over sqlite) is
-        # synchronous; keep it off the event loop like the API does.
-        offload=asyncio.to_thread,
-    )
-    return _telegram_text(outcome)
-
-
 def _resolve_direction_for_http(
     prepared: str, forced_to_chinese: bool | None
 ) -> bool:
@@ -2828,24 +2786,6 @@ async def _passes_delivery_gate(
         return False
     config: BotConfig = context.application.bot_data[CONFIG_KEY]
     return _is_owner(update, config)
-
-
-async def _is_authorized_sender(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> bool:
-    if is_group_chat(update):
-        return await _is_authorized_group_sender(update, context)
-    chat = update.effective_chat
-    if chat is None or chat.type != "private":
-        # Channels and any other chat type are outside the service surface.
-        return False
-    user = update.effective_user
-    config: BotConfig = context.application.bot_data[CONFIG_KEY]
-    return (
-        user is not None
-        and config.owner_user_id is not None
-        and user.id == config.owner_user_id
-    )
 
 
 async def _is_group_admin(
