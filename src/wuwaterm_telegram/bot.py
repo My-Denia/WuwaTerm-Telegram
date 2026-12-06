@@ -2797,7 +2797,7 @@ async def _is_group_admin(
     """Pure admin check (no public-mode bypass).
 
     Used by /public itself — public mode must never let a non-admin flip
-    the switch back off. Also the base layer of _is_authorized_group_sender.
+    the switch back off. Also used by _translation_actor and _passes_delivery_gate.
 
     Control-plane callers (the /public toggle) pass ``use_cache=False`` so a
     just-demoted admin cannot keep changing chat-wide access on a stale
@@ -2842,41 +2842,6 @@ async def _is_group_admin(
     verdict = getattr(member, "status", None) in ADMIN_ALLOWED_STATUSES
     cache.put(chat.id, user.id, verdict)
     return verdict
-
-
-async def _is_authorized_group_sender(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> bool:
-    """Authorization for translate commands in a group.
-
-    The chat must be on the allowlist at all: the bot only serves groups it is
-    authorized for, so any chat it should have left (an unauthorized add, a
-    /revoke, or a leave that failed) stops being served even before the bot is
-    actually removed. Within an allowlisted chat: admins always; non-admins only
-    when an admin has flipped /public on.
-    """
-    chat = update.effective_chat
-    if chat is None:
-        return False
-    settings: ChatSettings = context.application.bot_data[CHAT_SETTINGS_KEY]
-    if not settings.is_allowed(chat.id):
-        return False
-    config: BotConfig = context.application.bot_data[CONFIG_KEY]
-    if _is_owner(update, config):
-        return True
-    if await _is_group_admin(update, context):
-        return True
-    # Public mode opens the door only for ORDINARY member messages — never for
-    # a foreign sender_chat identity (a channel posting as itself, or a
-    # linked-channel auto-forward whose text happens to start with /tr). The
-    # anonymous group-admin case (sender_chat == chat.id) is allowed above.
-    message = update.effective_message
-    if (
-        update.effective_user is None
-        or getattr(message, "sender_chat", None) is not None
-    ):
-        return False
-    return settings.is_public(chat.id)
 
 
 def _consume_rate_limit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
