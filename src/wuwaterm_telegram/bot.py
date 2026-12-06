@@ -50,7 +50,6 @@ from wuwaterm.application import (
     error_code_for_llm_reason,
     input_too_long_message,
     llm_configured,
-    translate_request,
     translate_request_async,
 )
 from wuwaterm.logging_utils import redact_id, safe_error_type, safe_text_len
@@ -2574,47 +2573,6 @@ def _telegram_markup_translator(translator: SentenceTranslator):
     return translate_markup
 
 
-def translate_query(
-    service: TermService,
-    translator: SentenceTranslator,
-    query: str,
-    *,
-    forced_to_chinese: bool | None = None,
-) -> str:
-    """Telegram-facing plain-text wrapper over the shared pipeline."""
-    outcome = translate_request(
-        service,
-        translator,
-        TranslationJob(
-            text=strip_telegram_wrapper_noise(query, keep_paragraphs=True),
-            forced_to_chinese=forced_to_chinese,
-        ),
-    )
-    return _telegram_text(outcome)
-
-
-async def translate_query_async(
-    service: TermService,
-    translator: SentenceTranslator,
-    query: str,
-    *,
-    forced_to_chinese: bool | None = None,
-) -> str:
-    """Async Telegram-facing plain-text wrapper over the shared pipeline."""
-    outcome = await translate_request_async(
-        service,
-        translator,
-        TranslationJob(
-            text=strip_telegram_wrapper_noise(query, keep_paragraphs=True),
-            forced_to_chinese=forced_to_chinese,
-        ),
-        # The dictionary stage (exact + full-table fuzzy over sqlite) is
-        # synchronous; keep it off the event loop like the API does.
-        offload=asyncio.to_thread,
-    )
-    return _telegram_text(outcome)
-
-
 def _resolve_direction_for_http(
     prepared: str, forced_to_chinese: bool | None
 ) -> bool:
@@ -2830,24 +2788,6 @@ async def _passes_delivery_gate(
     return _is_owner(update, config)
 
 
-async def _is_authorized_sender(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> bool:
-    if is_group_chat(update):
-        return await _is_authorized_group_sender(update, context)
-    chat = update.effective_chat
-    if chat is None or chat.type != "private":
-        # Channels and any other chat type are outside the service surface.
-        return False
-    user = update.effective_user
-    config: BotConfig = context.application.bot_data[CONFIG_KEY]
-    return (
-        user is not None
-        and config.owner_user_id is not None
-        and user.id == config.owner_user_id
-    )
-
-
 async def _is_group_admin(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -2857,7 +2797,7 @@ async def _is_group_admin(
     """Pure admin check (no public-mode bypass).
 
     Used by /public itself — public mode must never let a non-admin flip
-    the switch back off. Also the base layer of _is_authorized_group_sender.
+    the switch back off. Also used by _translation_actor and _passes_delivery_gate.
 
     Control-plane callers (the /public toggle) pass ``use_cache=False`` so a
     just-demoted admin cannot keep changing chat-wide access on a stale
@@ -2902,41 +2842,6 @@ async def _is_group_admin(
     verdict = getattr(member, "status", None) in ADMIN_ALLOWED_STATUSES
     cache.put(chat.id, user.id, verdict)
     return verdict
-
-
-async def _is_authorized_group_sender(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> bool:
-    """Authorization for translate commands in a group.
-
-    The chat must be on the allowlist at all: the bot only serves groups it is
-    authorized for, so any chat it should have left (an unauthorized add, a
-    /revoke, or a leave that failed) stops being served even before the bot is
-    actually removed. Within an allowlisted chat: admins always; non-admins only
-    when an admin has flipped /public on.
-    """
-    chat = update.effective_chat
-    if chat is None:
-        return False
-    settings: ChatSettings = context.application.bot_data[CHAT_SETTINGS_KEY]
-    if not settings.is_allowed(chat.id):
-        return False
-    config: BotConfig = context.application.bot_data[CONFIG_KEY]
-    if _is_owner(update, config):
-        return True
-    if await _is_group_admin(update, context):
-        return True
-    # Public mode opens the door only for ORDINARY member messages — never for
-    # a foreign sender_chat identity (a channel posting as itself, or a
-    # linked-channel auto-forward whose text happens to start with /tr). The
-    # anonymous group-admin case (sender_chat == chat.id) is allowed above.
-    message = update.effective_message
-    if (
-        update.effective_user is None
-        or getattr(message, "sender_chat", None) is not None
-    ):
-        return False
-    return settings.is_public(chat.id)
 
 
 def _consume_rate_limit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
