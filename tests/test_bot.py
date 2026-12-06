@@ -58,6 +58,7 @@ from wuwaterm_telegram.bot import (
     ChannelReplyIndex,
     PerChatRateLimiter,
     StateMigrationError,
+    TranslationRequest,
     about_command,
     GRANT_USAGE,
     grant_command,
@@ -70,7 +71,7 @@ from wuwaterm_telegram.bot import (
     sentence_command,
     status_command,
     term_command,
-    translate_query_async,
+    telegram_translation_reply,
     _inline_translation_html,
     _log_update_error,
     _publish_commands,
@@ -658,18 +659,18 @@ def test_term_command_blank_llm_output_returns_unavailable_notice(
 
 
 @pytest.mark.parametrize("llm_output", ["   ", "\n\n"])
-def test_translate_query_blank_short_miss_does_not_append_dict_miss(
-    monkeypatch, sample_db, llm_output
-):
+def test_blank_short_miss_does_not_append_dict_miss(monkeypatch, sample_db, llm_output):
     calls = []
     enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: llm_output)
     service = TermService(sample_db)
     translator = SentenceTranslator(sample_db)
 
-    result = asyncio.run(translate_query_async(service, translator, "foobar"))
+    reply = asyncio.run(
+        telegram_translation_reply(service, translator, TranslationRequest("foobar"))
+    )
 
-    assert result == TRANSLATION_UNAVAILABLE_NOTICE
-    assert "Not in official dictionary" not in result
+    assert reply.text == TRANSLATION_UNAVAILABLE_NOTICE
+    assert "Not in official dictionary" not in reply.text
     assert len(calls) == 1
 
 
@@ -779,7 +780,6 @@ def test_telegram_tr_keeps_comparators_and_spoilersafe_hashtag(monkeypatch, samp
 def test_telegram_translation_reply_strips_wrappers_on_the_plain_route_only(
     monkeypatch, sample_db
 ):
-    from wuwaterm_telegram.bot import TranslationRequest, telegram_translation_reply
     from wuwaterm.lookup import TermService
     from wuwaterm.sentence import SentenceTranslator
 
@@ -1431,12 +1431,14 @@ def test_llm_concurrency_limit_bounds_inflight_calls(monkeypatch, sample_db):
         service = TermService(sample_db)
         tasks = [
             asyncio.create_task(
-                translate_query_async(service, translator, "今汐说声骸很强")
+                telegram_translation_reply(
+                    service, translator, TranslationRequest("今汐说声骸很强")
+                )
             )
             for _ in range(5)
         ]
 
-        results = await asyncio.gather(*tasks)
+        results = [reply.text for reply in await asyncio.gather(*tasks)]
 
         assert results == ["Jinhsi says Echo"] * 5
         assert max_in_flight == 2
@@ -2735,10 +2737,12 @@ def test_long_query_never_enters_fuzzy_table_scan(sample_db, monkeypatch):
     monkeypatch.setattr(service, "_fuzzy", fail_fuzzy)
 
     result = asyncio.run(
-        translate_query_async(service, translator, "中" * (LLM_INPUT_CHAR_LIMIT + 1))
+        telegram_translation_reply(
+            service, translator, TranslationRequest("中" * (LLM_INPUT_CHAR_LIMIT + 1))
+        )
     )
 
-    assert "too long" in result
+    assert "too long" in result.text
 
 
 def test_llm_config_requires_complete_stripped_http_values(monkeypatch):
