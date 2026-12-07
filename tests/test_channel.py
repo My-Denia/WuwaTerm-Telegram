@@ -5100,7 +5100,8 @@ def test_channel_operation_budget_cancel_invokes_callback_strictly_once(monkeypa
     import wuwaterm_telegram.channel_operations as ch_ops
     from wuwaterm_telegram.channel_operations import ChannelOperationBudget
 
-    # 1. Standard runtime (Core 0.16.x or >=0.17.0): callback fires strictly once.
+    # 1. Standard runtime (pinned Core 0.18.0, which owns _cancel_callbacks and
+    #    dispatches them from cancel()): the callback fires strictly once.
     budget = ChannelOperationBudget(
         max_total_calls=2,
         max_corrective_calls=0,
@@ -5117,12 +5118,13 @@ def test_channel_operation_budget_cancel_invokes_callback_strictly_once(monkeypa
     budget.cancel("superseded_by_edit")
     assert hits[0] == 1
 
-    # 2. Simulate Core >=0.17.0 OperationExecutionBudget that natively owns
-    #    _cancel_callbacks and dispatches them inside cancel(): callback must
-    #    still fire strictly once through ChannelOperationBudget.
+    # 2. Simulate a Core whose OperationExecutionBudget owns _cancel_callbacks
+    #    and dispatches them inside cancel(): the callback must still fire
+    #    strictly once through ChannelOperationBudget. The stand-in base cancel
+    #    is written out instead of calling Core's own cancel(), because Core
+    #    0.18.0 already dispatches there and delegating would count each hit
+    #    twice in this harness.
     from wuwaterm.application import OperationExecutionBudget
-
-    orig_base_cancel = OperationExecutionBudget.cancel
 
     def _native_add_cancel_callback(self, callback):
         if self.is_cancelled:
@@ -5141,11 +5143,10 @@ def test_channel_operation_budget_cancel_invokes_callback_strictly_once(monkeypa
         return _unsub
 
     def _native_cancel(self, reason: str | None = None) -> None:
-        was_cancelled = self.is_cancelled
-        orig_base_cancel(self, reason)
-        if was_cancelled:
-            return
-        for cb in list(getattr(self, "_cancel_callbacks", ())):
+        self._cancelled = True
+        if reason is not None and self._cancel_reason is None:
+            self._cancel_reason = reason
+        for cb in tuple(getattr(self, "_cancel_callbacks", ())):
             cb()
 
     monkeypatch.setattr(
