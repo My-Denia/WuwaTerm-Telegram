@@ -1,8 +1,8 @@
 # Core contract: channel auto-translation, `/tr`, and `/review`
 
-This adapter targets WuwaTerm Core `>=0.16.0,<1.0` (verified against Core `0.16.0`, commit `8565b48b`, ADR 0018, 0019, and 0022, `docs/segmentation-v1.md`, `contracts/semantic-review-v1/`). Runtime startup checks the semantic version range plus runtime capability probing (`core_compat.py`) instead of rejecting newer compatible `0.x` Core releases. Service-consumption mode (`core_backend.py`, `HttpCoreBackend`) negotiates optional capabilities via `GET /v1/capabilities` without modifying `GET /v1/meta`'s exact-key contract.
+This adapter targets WuwaTerm Core `>=0.16.0,<1.0` (verified against Core `0.18.0`, commit `83a7e1df`, ADR 0018, 0019, and 0022, `docs/segmentation-v1.md`, `contracts/semantic-review-v1/`). Runtime startup checks the semantic version range plus runtime capability probing (`core_compat.py`) instead of rejecting newer compatible `0.x` Core releases. Service-consumption mode (`core_backend.py`, `HttpCoreBackend`) negotiates optional capabilities via `GET /v1/capabilities` without modifying `GET /v1/meta`'s exact-key contract.
 
-## What the adapter uses (checked against Core v0.16.0, commit 8565b48b)
+## What the adapter uses (checked against Core v0.18.0, commit 83a7e1df)
 
 - `semantic_review_async(service, translator, SemanticReviewJob, *, request_id,
   before_llm_call, offload, execution_budget)` returns a
@@ -41,14 +41,14 @@ This adapter targets WuwaTerm Core `>=0.16.0,<1.0` (verified against Core `0.16.
   (>2,000 chars) use paragraph-aware balanced HTML segmentation (preserving
   inter-segment blank lines verbatim) when markup is present, or Core's
   `segmentation-v1` + `TranslationContext(before=ContextBefore(...))` for plain
-  text. Local Core `0.16.0`'s `translate_protected_async` does not accept
-  `context` yet, so cross-segment context runs on plain segmentation and plain
-  fallback locally and activates automatically on protected HTML once a newer
-  local Core adds `context` or an HTTP Core advertises both
-  `protected-translation-v1` and `translation-context-v1`. Long HTML replies
-  (>4,096 UTF-16 units) split into balanced HTML chunks rather than stripping
-  all markup, falling back to plain text only when tag validation or Telegram
-  delivery fails. Before delivery, zero-cost
+  text. With Core `0.18.0` local Core `translate_protected_async` accepts
+  `context`, so cross-segment context runs on protected HTML as well as on
+  plain segmentation; an HTTP Core supplies the same input only when it
+  advertises both `protected-translation-v1` and `translation-context-v1`, and
+  a local Core that predates the parameter keeps running plain fallback. Long
+  HTML replies (>4,096 UTF-16 units) split into balanced HTML chunks rather
+  than stripping all markup, falling back to plain text only when tag
+  validation or Telegram delivery fails. Before delivery, zero-cost
   `wuwaterm.structural_checks.check_segment_structure` (`structure-check-v1`)
   verifies numbers, paragraphs, placeholders, and non-empty output. Capacity
   rejections and transient LLM failures enqueue into a bounded recoverable

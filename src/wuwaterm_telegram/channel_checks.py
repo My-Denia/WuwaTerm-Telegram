@@ -1,6 +1,6 @@
 """Zero-cost deterministic output checks for channel translations.
 
-Reuses Core 0.16.0's ``check_segment_structure`` (structure-check-v1: numbers,
+Reuses Core 0.18.0's ``check_segment_structure`` (structure-check-v1: numbers,
 paragraphs, lines, placeholders, empty target) and adds channel-specific
 critical guards (leaked internal WuwaTerm placeholders and extreme truncation
 diagnostics) without spending any model tokens.

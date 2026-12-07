@@ -115,7 +115,7 @@ MANUAL_INTERVENTION_REASONS = frozenset(
 )
 CHANNEL_MANUAL_NOTIFIER_KEY = "wuwaterm_channel_manual_notifier"
 # Transient failure reasons eligible for bounded background queue recovery,
-# aligned with Core 0.16.0's wuwaterm.llm_transport reason vocabulary.
+# aligned with Core 0.18.0's wuwaterm.llm_transport reason vocabulary.
 RECOVERABLE_CHANNEL_REASONS = frozenset(
     {
         "queue_full",
