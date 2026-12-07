@@ -986,8 +986,8 @@ def test_long_html_post_recovers_segment_integrity_via_plain_fallback_and_keeps_
 ):
     from wuwaterm_telegram.telegram_html import translator_supports_protected_context
 
-    # Core 0.16.0 SentenceTranslator.translate_protected_async does not declare context yet.
-    assert translator_supports_protected_context(SentenceTranslator(sample_db)) is False
+    # Core 0.18.0 SentenceTranslator.translate_protected_async declares context.
+    assert translator_supports_protected_context(SentenceTranslator(sample_db)) is True
 
     class _ContextCapableTranslator:
         async def translate_protected_async(

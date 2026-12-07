@@ -161,7 +161,7 @@ def _mock_chat_completion(content: str) -> httpx.Response:
 
 
 def test_core_compat_verifies_pinned_core_symbols() -> None:
-    assert CORE_VERSION == "0.16.0"
+    assert CORE_VERSION == "0.18.0"
     verify_core_compatibility()
     assert missing_review_symbols() == ()
     assert callable(llm_transport.current_execution_budget)
