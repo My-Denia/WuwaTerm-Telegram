@@ -5096,12 +5096,12 @@ def test_channel_budget_expired_or_cancelled_after_reserve_releases_pending_and_
     asyncio.run(run_all())
 
 
-def test_channel_operation_budget_cancel_invokes_callback_strictly_once(monkeypatch):
-    import wuwaterm_telegram.channel_operations as ch_ops
+def test_channel_operation_budget_cancel_invokes_callback_strictly_once():
     from wuwaterm_telegram.channel_operations import ChannelOperationBudget
 
-    # 1. Standard runtime (pinned Core 0.18.0, which owns _cancel_callbacks and
-    #    dispatches them from cancel()): the callback fires strictly once.
+    # Pinned Core 0.18.0 natively owns _cancel_callbacks and dispatches them
+    # from cancel(); ChannelOperationBudget must still fire each callback
+    # strictly once and honor unsubscribe.
     budget = ChannelOperationBudget(
         max_total_calls=2,
         max_corrective_calls=0,
@@ -5112,69 +5112,13 @@ def test_channel_operation_budget_cancel_invokes_callback_strictly_once(monkeypa
     def _cb() -> None:
         hits[0] += 1
 
-    budget.add_cancel_callback(_cb)
+    unsub = budget.add_cancel_callback(_cb)
     assert budget.cancel_callback_count == 1
     budget.cancel("superseded_by_edit")
     budget.cancel("superseded_by_edit")
     assert hits[0] == 1
-
-    # 2. Simulate a Core whose OperationExecutionBudget owns _cancel_callbacks
-    #    and dispatches them inside cancel(): the callback must still fire
-    #    strictly once through ChannelOperationBudget. The stand-in base cancel
-    #    is written out instead of calling Core's own cancel(), because Core
-    #    0.18.0 already dispatches there and delegating would count each hit
-    #    twice in this harness.
-    from wuwaterm.application import OperationExecutionBudget
-
-    def _native_add_cancel_callback(self, callback):
-        if self.is_cancelled:
-            callback()
-            return lambda: None
-        callbacks = getattr(self, "_cancel_callbacks", None)
-        if callbacks is None:
-            callbacks = []
-            self._cancel_callbacks = callbacks
-        callbacks.append(callback)
-
-        def _unsub() -> None:
-            if callback in callbacks:
-                callbacks.remove(callback)
-
-        return _unsub
-
-    def _native_cancel(self, reason: str | None = None) -> None:
-        self._cancelled = True
-        if reason is not None and self._cancel_reason is None:
-            self._cancel_reason = reason
-        for cb in tuple(getattr(self, "_cancel_callbacks", ())):
-            cb()
-
-    monkeypatch.setattr(
-        OperationExecutionBudget,
-        "add_cancel_callback",
-        _native_add_cancel_callback,
-        raising=False,
-    )
-    monkeypatch.setattr(OperationExecutionBudget, "cancel", _native_cancel)
-    monkeypatch.setattr(ch_ops, "_BASE_HAS_CANCEL_CALLBACKS", True)
-
-    sim = ChannelOperationBudget(
-        max_total_calls=2,
-        max_corrective_calls=0,
-        max_corrective_calls_per_segment=0,
-    )
-    sim_hits = [0]
-
-    def _sim_cb() -> None:
-        sim_hits[0] += 1
-
-    unsub = sim.add_cancel_callback(_sim_cb)
-    assert sim.cancel_callback_count == 1
-    sim.cancel("superseded_by_edit")
-    sim.cancel("superseded_by_edit")
-    assert sim_hits[0] == 1
     unsub()
-    assert sim.cancel_callback_count == 0
+    assert budget.cancel_callback_count == 0
 
 
 def test_t2_direct_cancel_during_delivering_records_unknown_before_finally(
