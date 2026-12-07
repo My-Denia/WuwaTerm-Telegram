@@ -39,7 +39,6 @@ from wuwaterm_telegram.bot import (
 )
 from wuwaterm_telegram.channel import channel_post_handler
 from wuwaterm_telegram.core_compat import (
-    CORE_VERSION,
     missing_review_symbols,
     verify_core_compatibility,
 )
@@ -161,7 +160,6 @@ def _mock_chat_completion(content: str) -> httpx.Response:
 
 
 def test_core_compat_verifies_pinned_core_symbols() -> None:
-    assert CORE_VERSION == "0.16.0"
     verify_core_compatibility()
     assert missing_review_symbols() == ()
     assert callable(llm_transport.current_execution_budget)

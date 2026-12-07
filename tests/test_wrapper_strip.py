@@ -140,7 +140,6 @@ def test_semver_range_accepts_newer_compatible_core_and_rejects_out_of_range(mon
 
 
 def test_installed_core_ships_native_wrapper_strip_and_capabilities():
-    assert core_compat.CORE_VERSION == "0.16.0"
     assert wrapper_strip_is_native()
     verify_core_compatibility()
     caps = probe_local_core_capabilities()

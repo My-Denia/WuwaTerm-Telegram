@@ -986,16 +986,8 @@ def test_long_html_post_recovers_segment_integrity_via_plain_fallback_and_keeps_
 ):
     from wuwaterm_telegram.telegram_html import translator_supports_protected_context
 
-    # Core 0.16.0 SentenceTranslator.translate_protected_async does not declare context yet.
-    assert translator_supports_protected_context(SentenceTranslator(sample_db)) is False
-
-    class _ContextCapableTranslator:
-        async def translate_protected_async(
-            self, protected, *, to_chinese=False, context=None, **kwargs
-        ):
-            return protected
-
-    assert translator_supports_protected_context(_ContextCapableTranslator()) is True
+    # Core 0.18.0 SentenceTranslator.translate_protected_async declares context.
+    assert translator_supports_protected_context(SentenceTranslator(sample_db)) is True
 
     monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
     monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
