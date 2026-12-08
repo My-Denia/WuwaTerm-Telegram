@@ -231,7 +231,6 @@ def verify_core_compatibility() -> None:
             "count_latin",
             "error_code_for_llm_reason",
             "llm_configured",
-            "translate_request",
             "translate_request_async",
         )
         for name in required:

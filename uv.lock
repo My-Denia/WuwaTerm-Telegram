@@ -131,7 +131,7 @@ provides-extras = ["build", "api", "dev"]
 
 [[package]]
 name = "wuwaterm-telegram"
-version = "0.8.0"
+version = "0.9.0"
 source = { editable = "." }
 dependencies = [
     { name = "python-telegram-bot" },
