@@ -24,10 +24,16 @@ This adapter targets WuwaTerm Core `>=0.16.0,<1.0` (verified against Core `0.18.
 - `review_pair(..., review_version="review-v2")` for the dictionary track;
   `direction` is the language of the translation. The term findings come from
   Core's CJK matcher (`wuwaterm-cjk-matcher-v9` through Core 0.12.0,
-  `wuwaterm-cjk-matcher-v10` on 0.13.0; only the revision label moved, the
+  `wuwaterm-cjk-matcher-v10` on 0.13.0, `wuwaterm-cjk-matcher-v11` from 0.14.0;
+  v11 took no matcher input over from v10, so every matcher function, the
+  lexicon slice and the single-character name sets are still v10's and the
   admission decisions are the same), so single-character CJK names are
   admitted only at plausible right boundaries and translation reference
-  admission and `review-v2` share the same matcher helper.
+  admission and `review-v2` share the same matcher helper. v11 adds the opt-in
+  `ambiguous-mention-v1` `review-v2` feature on top: a one-character resonator
+  name the matcher could not settle but whose surrounding source gives enough
+  evidence comes back as a `not_evaluated` finding. The adapter asks for no
+  review feature, so its `/review` report stays the v10 one.
 - `/tr` & rich HTML: `translate_request_async` activates Core's single-segment
   `OperationExecutionBudget` (at most 2 upstream calls and 1 shared corrective
   slot across HTML-to-plain fallback, timeout fallback, and paragraph repair),
