@@ -2655,26 +2655,12 @@ def _default_delivery_session(
 def _resolve_session(
     context: ContextTypes.DEFAULT_TYPE,
     session: _DeliverySession | None,
-    *,
-    reply_index: ChannelReplyIndex,
-    message,
-    chat_id: int | None,
-    chat_type: str,
-    is_edit: bool,
-    edit_work_token: int | None = None,
+    **session_args,
 ) -> _DeliverySession:
     """Reuse the caller's delivery session, or build the default one for this call."""
     if session is not None:
         return session
-    return _default_delivery_session(
-        context,
-        reply_index=reply_index,
-        message=message,
-        chat_id=chat_id,
-        chat_type=chat_type,
-        is_edit=is_edit,
-        edit_work_token=edit_work_token,
-    )
+    return _default_delivery_session(context, **session_args)
 
 
 async def _emit(
