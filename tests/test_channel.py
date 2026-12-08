@@ -41,12 +41,12 @@ from wuwaterm_telegram.channel import (
     validate_telegram_html,
 )
 from wuwaterm_telegram.runtime_keys import CHANNEL_CAPACITY_NOTIFIER_KEY
+from wuwaterm.llm_transport import llm_error_from_response
 from wuwaterm.lookup import TermService
 from wuwaterm.sentence import (
     DEFAULT_LLM_TIMEOUT_SECONDS,
     LLMTranslationError,
     SentenceTranslator,
-    _llm_error_from_response,
 )
 from wuwaterm_telegram.settings import ChatSettings
 
@@ -1148,7 +1148,7 @@ def test_budget_exhaustion_is_silent_with_one_clean_warning(
         transport=None,
         **_kwargs,
     ):
-        raise _llm_error_from_response(
+        raise llm_error_from_response(
             httpx.Response(429, text='{"error":"max_budget exceeded"}')
         )
 
@@ -5099,7 +5099,7 @@ def test_channel_budget_expired_or_cancelled_after_reserve_releases_pending_and_
 def test_channel_operation_budget_cancel_invokes_callback_strictly_once():
     from wuwaterm_telegram.channel_operations import ChannelOperationBudget
 
-    # Pinned Core 0.18.0 natively owns _cancel_callbacks and dispatches them
+    # Pinned Core 0.20.0 natively owns _cancel_callbacks and dispatches them
     # from cancel(); ChannelOperationBudget must still fire each callback
     # strictly once and honor unsubscribe.
     budget = ChannelOperationBudget(

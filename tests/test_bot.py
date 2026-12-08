@@ -77,6 +77,7 @@ from wuwaterm_telegram.bot import (
     _publish_commands,
     _validate_llm_config_env,
 )
+from wuwaterm.llm_transport import llm_error_from_response
 from wuwaterm.lookup import TermService
 from wuwaterm_telegram.channel_runtime import ChannelRuntime
 from wuwaterm.sentence import (
@@ -84,7 +85,6 @@ from wuwaterm.sentence import (
     LLMTranslationError,
     TRANSLATION_UNAVAILABLE_NOTICE,
     SentenceTranslator,
-    _llm_error_from_response,
 )
 from wuwaterm_telegram.settings import ChatSettings, ChatSettingsDurabilityError
 from wuwaterm_telegram.telegram_text import telegram_text_units
@@ -688,7 +688,7 @@ def test_term_command_budget_exhaustion_returns_clean_bot_reply(monkeypatch, sam
         transport=None,
         **_kwargs,
     ):
-        raise _llm_error_from_response(
+        raise llm_error_from_response(
             httpx.Response(429, text='{"error":"max_budget exceeded"}')
         )
 
@@ -3386,26 +3386,36 @@ def test_short_english_word_is_not_hijacked_by_pinyin_fuzzy(monkeypatch, sample_
     assert "声骸" not in message.replies[0][0]
 
 
-def test_full_pinyin_and_abbrev_queries_still_answer_from_dictionary(monkeypatch, sample_db):
-    from wuwaterm.application import _fuzzy_dictionary_answer
+def test_full_pinyin_answers_from_dictionary_while_abbrev_stays_in_lookup(
+    monkeypatch, sample_db
+):
+    from wuwaterm.application import fuzzy_dictionary_answer
 
     service = TermService(sample_db)
-    assert _fuzzy_dictionary_answer(service, "shenghai", to_chinese=False) == "Echo"
-    assert _fuzzy_dictionary_answer(service, "sh", to_chinese=False) == "Echo"
-    assert _fuzzy_dictionary_answer(service, "he", to_chinese=False) is None
-    assert _fuzzy_dictionary_answer(service, "eng", to_chinese=False) is None
+    assert fuzzy_dictionary_answer(service, "shenghai", to_chinese=False) == "Echo"
+    assert service.lookup("sh").best.entry.en == "Echo"
+    # Core 0.20.0 (#427/#432) keeps pinyin-abbrev in explicit lookup while the
+    # translation short-circuit refuses initials guesses.
+    assert fuzzy_dictionary_answer(service, "sh", to_chinese=False) is None
+    assert fuzzy_dictionary_answer(service, "he", to_chinese=False) is None
+    assert fuzzy_dictionary_answer(service, "eng", to_chinese=False) is None
 
     calls = []
-    enable_mock_llm(monkeypatch, calls, lambda _t, _l: "should not run")
-    for query in ("shenghai", "sh"):
-        update, message = fake_update()
-        context = fake_context(sample_db, ["--to", "en", query])
-
-        asyncio.run(term_command(update, context))
-
-        assert message.replies == [("Echo", None)]
-        assert message.reply_kwargs == [{"do_quote": False}]
+    enable_mock_llm(monkeypatch, calls, lambda _t, _l: "llm-sh")
+    update, message = fake_update()
+    context = fake_context(sample_db, ["--to", "en", "shenghai"])
+    asyncio.run(term_command(update, context))
+    assert message.replies == [("Echo", None)]
+    assert message.reply_kwargs == [{"do_quote": False}]
     assert calls == []
+
+    update, message = fake_update()
+    context = fake_context(sample_db, ["--to", "en", "sh"])
+    asyncio.run(term_command(update, context))
+    assert len(calls) == 1
+    assert message.replies
+    assert message.replies[0][0].startswith("llm-sh")
+    assert "Echo" not in message.replies[0][0]
 
 
 

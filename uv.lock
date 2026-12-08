@@ -101,13 +101,13 @@ wheels = [
 
 [[package]]
 name = "wuwaterm"
-version = "0.18.0"
-source = { url = "https://github.com/My-Denia/WuwaTerm/releases/download/v0.18.0/wuwaterm-0.18.0-py3-none-any.whl" }
+version = "0.20.0"
+source = { url = "https://github.com/My-Denia/WuwaTerm/releases/download/v0.20.0/wuwaterm-0.20.0-py3-none-any.whl" }
 dependencies = [
     { name = "httpx" },
 ]
 wheels = [
-    { url = "https://github.com/My-Denia/WuwaTerm/releases/download/v0.18.0/wuwaterm-0.18.0-py3-none-any.whl", hash = "sha256:a193aa70ee377aae56f51a7b50a6a34d61f425b8fbd17e3edf24ed771880e155" },
+    { url = "https://github.com/My-Denia/WuwaTerm/releases/download/v0.20.0/wuwaterm-0.20.0-py3-none-any.whl", hash = "sha256:67bfae93cec6ab06148fe767c244f3c14b8d8f2d5d5a2ad5c02924a7bb580847" },
 ]
 
 [package.metadata]
@@ -117,20 +117,17 @@ requires-dist = [
     { name = "fastapi", marker = "extra == 'dev'", specifier = ">=0.115,<1" },
     { name = "httpx", specifier = ">=0.27,<1" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=2.4,<2.5" },
-    { name = "numpy", marker = "extra == 'rag-onnx'", specifier = ">=1.26,<3" },
-    { name = "onnxruntime", marker = "extra == 'rag-onnx'", specifier = ">=1.19,<2" },
     { name = "pypinyin", marker = "extra == 'build'", specifier = ">=0.54,<1" },
     { name = "pypinyin", marker = "extra == 'dev'", specifier = ">=0.54,<1" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0,<10" },
     { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=6.0,<8" },
+    { name = "pytest-xdist", marker = "extra == 'dev'", specifier = ">=3.6,<4" },
     { name = "pyyaml", marker = "extra == 'dev'", specifier = ">=6.0,<7" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.16,<0.18" },
-    { name = "sqlite-vec", marker = "extra == 'rag-vec'", specifier = ">=0.1.6,<1" },
-    { name = "tokenizers", marker = "extra == 'rag-onnx'", specifier = ">=0.20,<1" },
     { name = "uvicorn", marker = "extra == 'api'", specifier = ">=0.30,<1" },
     { name = "uvicorn", marker = "extra == 'dev'", specifier = ">=0.30,<1" },
 ]
-provides-extras = ["build", "api", "rag-onnx", "rag-vec", "dev"]
+provides-extras = ["build", "api", "dev"]
 
 [[package]]
 name = "wuwaterm-telegram"
@@ -144,5 +141,5 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "python-telegram-bot", specifier = ">=22.7,<23" },
-    { name = "wuwaterm", url = "https://github.com/My-Denia/WuwaTerm/releases/download/v0.18.0/wuwaterm-0.18.0-py3-none-any.whl" },
+    { name = "wuwaterm", url = "https://github.com/My-Denia/WuwaTerm/releases/download/v0.20.0/wuwaterm-0.20.0-py3-none-any.whl" },
 ]

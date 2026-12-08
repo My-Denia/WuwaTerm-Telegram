@@ -128,7 +128,7 @@ _PRE_SEND_REJECT_MAP: dict[str, tuple[str, str, ChannelOutcomeKind]] = {
 # ``_emit_unchecked`` results that mean no Bot API call happened.
 _PRE_SEND_REJECT_REASONS = frozenset({"gated", "aborted", *_PRE_SEND_REJECT_MAP})
 # Transient failure reasons eligible for bounded background queue recovery,
-# aligned with Core 0.18.0's wuwaterm.llm_transport reason vocabulary.
+# aligned with Core 0.20.0's wuwaterm.llm_transport reason vocabulary.
 RECOVERABLE_CHANNEL_REASONS = frozenset(
     {
         "queue_full",
