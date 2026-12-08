@@ -55,6 +55,7 @@ def test_default_context_uses_the_given_lock_and_stages_the_probe(tmp_path, monk
     context = prepare(monkeypatch, tmp_path, "--lock", str(lock_path), "--core", str(core),
                       "--telegram", str(telegram), "--telegram-sha256", telegram_sha)
     assert (context / "core-lock.json").read_bytes() == lock_path.read_bytes()
+    assert (context / "requirements.lock").read_bytes() == (ROOT / "requirements.lock").read_bytes()
     assert (context / "scripts/install_probe.py").read_bytes() == (ROOT / "scripts/install_probe.py").read_bytes()
     assert (ROOT / "core-lock.json").read_bytes() == committed
     assert "CORE_WHEEL_SHA256" not in capsys.readouterr().out
@@ -66,7 +67,7 @@ def test_local_core_context_has_no_lock_and_names_the_build_arg(tmp_path, monkey
     context = prepare(monkeypatch, tmp_path, "--local-core-wheel", str(core), "--local-core-sha256", core_sha,
                       "--telegram", str(telegram), "--telegram-sha256", telegram_sha)
     assert "core-lock.json" not in files(context)
-    assert {"scripts/install_probe.py", "scripts/install_verified.py", f"wheels/{core.name}"} <= files(context)
+    assert {"requirements.lock", "scripts/install_probe.py", "scripts/install_verified.py", f"wheels/{core.name}"} <= files(context)
     assert (context / "wheels/core.filename").read_text() == core.name + "\n"
     assert f"--build-arg CORE_WHEEL_SHA256={core_sha}" in capsys.readouterr().out
     assert (ROOT / "core-lock.json").read_bytes() == committed
@@ -114,7 +115,11 @@ def test_install_verified_local_core_reaches_pip_only_after_a_match(tmp_path, mo
     assert calls == []
     monkeypatch.setattr(sys, "argv", [*argv, core_sha])
     install_verified.main()
+    assert len(calls) == 2
+    assert "--no-deps" in calls[0]
     assert [Path(a).name for a in calls[0][-2:]] == [core.name, telegram.name]
+    assert "--no-deps" in calls[1] and "--require-hashes" in calls[1]
+    assert Path(calls[1][-1]).name == "requirements.lock"
 
 
 DOCKERFILE = (ROOT / "deploy/Dockerfile").read_text()

@@ -1,13 +1,14 @@
 name: Dependency audit
 
-# Advisory gate for the dependency set the image actually installs.
+# Advisory gate for the locked dependency set the image actually installs.
 #
-# There is no lock file here to scan. `pyproject.toml` declares ranges,
-# `core-lock.json` pins the Core wheel's SHA-256 and not its dependency graph,
-# and `deploy/Dockerfile` lets pip resolve at image build time. So this workflow
-# rebuilds the same two wheels the release flow builds, installs them through
-# `scripts/install_verified.py` (the installer CI and the image use), freezes
-# the result and audits that pinned list with `--no-deps`.
+# `uv.lock` and its exported `requirements.lock` pin the PyPI runtime graph,
+# `core-lock.json` pins the Core wheel's SHA-256, and `deploy/Dockerfile` installs
+# both wheels and the locked runtime dependencies via `scripts/install_verified.py`
+# with `--no-deps` and `--require-hashes`. This workflow rebuilds
+# the same two wheels the release flow builds, installs them through
+# `scripts/install_verified.py`, freezes the result and audits that pinned list
+# with `--no-deps`.
 #
 # This is deliberately not a job inside ci.yml:
 #
@@ -30,6 +31,7 @@ on:
     # this workflow at all.
     paths:
       - pyproject.toml
+      - requirements.lock
       - core-lock.json
       - scripts/install_verified.py
       - scripts/verify_wheels.py

@@ -3,7 +3,7 @@ FROM python:3.11-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 # The reviewed lock is absent from an explicit local-Core context (see below).
-COPY pyproject.toml core-lock.json* ./
+COPY pyproject.toml requirements.lock core-lock.json* ./
 COPY scripts ./scripts
 COPY src/wuwaterm_telegram/core_compat.py ./src/wuwaterm_telegram/core_compat.py
 COPY wheels ./wheels
@@ -22,7 +22,7 @@ RUN python -c 'import pathlib,re,sys; r=sys.argv[1]; assert not r or re.fullmatc
 LABEL org.opencontainers.image.revision="$WUWATERM_SOURCE_REVISION"
 
 # The context builder verifies both wheels. Repeat the checks inside the image
-# before pip sees either artifact, then let pip resolve their dependencies.
+# before pip sees either artifact, then install both wheels and the locked runtime dependency hashes.
 RUN core="$(cat wheels/core.filename)" && telegram="$(cat wheels/telegram.filename)" && \
     telegram_sha="$(cat wheels/telegram.sha256)" && \
     if [ -n "$CORE_WHEEL_SHA256" ]; then \

@@ -28,6 +28,7 @@ def main() -> None:
         for source, target in (
             *lock,
             (ROOT / "pyproject.toml", "pyproject.toml"),
+            (ROOT / "requirements.lock", "requirements.lock"),
             (ROOT / "src/wuwaterm_telegram/core_compat.py", "src/wuwaterm_telegram/core_compat.py"),
             (ROOT / "scripts/core_lock.py", "scripts/core_lock.py"),
             (ROOT / "scripts/verify_wheels.py", "scripts/verify_wheels.py"),

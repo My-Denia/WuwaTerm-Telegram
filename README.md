@@ -56,7 +56,7 @@ python3 scripts/fetch_core.py --lock core-lock.json --output-dir artifacts
 .venv/bin/python -m pip check
 ```
 
-Both wheel hashes and metadata are checked before pip starts. Pip installs both wheels together using its normal dependency resolver. The lock and the release checksum record are the trust roots; a checksum taken only from the same untrusted download does not establish provenance. See [artifact verification](docs/artifact-verification.md).
+Both wheel hashes and metadata are checked before pip starts. Pip installs both wheels with `--no-deps` and installs the pinned PyPI runtime dependencies from `requirements.lock` with `--require-hashes`. The lock and the release checksum record are the trust roots; a checksum taken only from the same untrusted download does not establish provenance. See [artifact verification](docs/artifact-verification.md).
 
 Set the environment variables needed by your deployment using [the example](deploy/env.example), then start the bot:
 

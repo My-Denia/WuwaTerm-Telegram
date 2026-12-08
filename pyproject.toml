@@ -18,6 +18,16 @@ dependencies = [
 [project.scripts]
 wuwaterm-telegram = "wuwaterm_telegram.cli:main"
 
+[tool.uv]
+# certifi is transitive (httpx -> httpcore/certifi) and nobody imports it
+# directly. Pin the floor above the compromised emSign ECC Root CA - G3
+# bundle (GHSA-6q48-6c7w-9gw2 / PYSEC-2026-4320) as a re-lock guard.
+constraint-dependencies = ["certifi>=2026.10.19"]
+
+[tool.uv.sources]
+# Matches the reviewed Core release wheel pinned in core-lock.json.
+wuwaterm = { url = "https://github.com/My-Denia/WuwaTerm/releases/download/v0.18.0/wuwaterm-0.18.0-py3-none-any.whl" }
+
 [tool.setuptools.data-files]
 "share/doc/wuwaterm-telegram" = ["PROVENANCE.md", "docs/artifact-verification.md"]
 
