@@ -50,7 +50,7 @@ and do not fail the run.
 ## When it runs
 
 Every push to `main`; a pull request that changes one of the resolver, lock, or
-gate inputs (`pyproject.toml`, `uv.lock`, `requirements.lock`, `core-lock.json`,
+gate inputs (`pyproject.toml`, `requirements.lock`, `core-lock.json`,
 `scripts/install_verified.py`, `scripts/verify_wheels.py`, `scripts/fetch_core.py`,
 `scripts/core_lock.py`, `scripts/check_dependency_advisories.py`,
 `tests/test_dependency_advisories.py`, or the workflow itself); the weekly

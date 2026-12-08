@@ -4,7 +4,7 @@
 `uv.lock` and its exported `requirements.lock` pin the runtime PyPI dependencies,
 `core-lock.json` pins the Core wheel's SHA-256, and `deploy/Dockerfile` installs
 both wheels and `requirements.lock` through `scripts/install_verified.py` with
-`--no-deps` and `--require-hashes`. The workflow verifies the lock, installs
+`--no-deps` and `--require-hashes`. The workflow installs
 that exact set as the image does, freezes it, and hands the pinned list to
 pip-audit.
 
