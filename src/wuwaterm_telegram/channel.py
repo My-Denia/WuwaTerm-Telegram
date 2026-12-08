@@ -1512,16 +1512,12 @@ async def _claim_edit(state: _PostState) -> ChannelPostOutcome | None:
                     chat_id, message_id
                 )
             if waited_for_original:
-                if state.expired():
-                    state.event("skipped", "stale_after_wait", is_edit=True)
-                    return ChannelPostOutcome("expired", "stale_after_wait")
-                if not state.authorized():
-                    state.event(
-                        "skipped", "authorization_changed_after_wait", is_edit=True
-                    )
-                    return ChannelPostOutcome(
-                        "expired", "authorization_changed_after_wait"
-                    )
+                # Both events below report this post as an edit, which it is on
+                # this path regardless of the mutable transfer flag.
+                state.is_edit = True
+                expired = state.after_wait_gates()
+                if expired is not None:
+                    return expired
                 state.existing_reply_id = reply_index.get(chat_id, message_id)
 
         # DELIVERY_UNKNOWN is checked before either editing a partial reply or
@@ -1554,13 +1550,11 @@ async def _claim_edit(state: _PostState) -> ChannelPostOutcome | None:
             state.is_edit = True
             return None
         if state.message_date is None:
-            state.event("skipped", "edit_untracked_no_date", is_edit=True)
-            return ChannelPostOutcome("permanent_skip", "edit_untracked_no_date")
+            return state.exit("skipped", "edit_untracked_no_date", "permanent_skip", is_edit=True)
         if chat_id is None or not reply_index.was_observed_without_reply(
             chat_id, message_id
         ):
-            state.event("skipped", "edit_untracked", is_edit=True)
-            return ChannelPostOutcome("permanent_skip", "edit_untracked")
+            return state.exit("skipped", "edit_untracked", "permanent_skip", is_edit=True)
         claim = reply_index.claim_original(
             chat_id,
             message_id,
