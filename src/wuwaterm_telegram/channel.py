@@ -3216,25 +3216,22 @@ async def _delete_reply_chunks(
                 )
             except BadRequest as exc:
                 if _delete_error_means_already_gone(exc):
-                    _log_delete(message, reply_message_id, "already gone", info=True)
+                    _log_delete(message, reply_message_id, "already gone")
                     continue
                 failed_reply_message_ids.append(reply_message_id)
-                _log_delete(message, reply_message_id, "skipped", info=True)
+                _log_delete(message, reply_message_id, "skipped")
             except RetryAfter:
                 failed_reply_message_ids.append(reply_message_id)
-                _log_delete(message, reply_message_id, "rate-limited", info=True)
+                _log_delete(message, reply_message_id, "rate-limited")
             except (TimedOut, TelegramError) as exc:
                 failed_reply_message_ids.append(reply_message_id)
-                # Timeout / network / unknown TelegramError means the delete
-                # outcome is unknown; record DELIVERY_UNKNOWN instead of
-                # clearing DELIVERING as delivered.
-                delivery_session.mark_uncertain(safe_error_type(exc))
+                # Timeout / network / unknown TelegramError leaves the delete
+                # outcome unknown; record DELIVERY_UNKNOWN rather than clearing
+                # DELIVERING as if it had been deleted.
+                error_type = safe_error_type(exc)
+                delivery_session.mark_uncertain(error_type)
                 _log_delete(
-                    message,
-                    reply_message_id,
-                    "uncertain",
-                    info=False,
-                    error_type=safe_error_type(exc),
+                    message, reply_message_id, "uncertain", error_type=error_type
                 )
             else:
                 if reject_reason:
@@ -3246,23 +3243,16 @@ async def _delete_reply_chunks(
     return tuple(failed_reply_message_ids)
 
 
-def _log_delete(message, reply_message_id, outcome: str, *, info: bool, error_type=None) -> None:
+def _log_delete(message, reply_message_id, outcome: str, *, error_type=None) -> None:
     """Log one extra-chunk delete attempt without leaking ids or text."""
-    fields = (redact_id(message.message_id), redact_id(reply_message_id))
-    if error_type is not None:
-        LOGGER.warning(
-            "channel edit extra chunk delete %s "
-            "incoming_message=%s reply_message=%s error_type=%s",
-            outcome,
-            *fields,
-            error_type,
-        )
-        return
-    LOGGER.info(
-        "channel edit extra chunk delete %s "
-        "incoming_message=%s reply_message=%s",
+    log = LOGGER.warning if error_type else LOGGER.info
+    log(
+        "channel edit extra chunk delete %s incoming_message=%s reply_message=%s"
+        + (" error_type=%s" if error_type else ""),
         outcome,
-        *fields,
+        redact_id(message.message_id),
+        redact_id(reply_message_id),
+        *([error_type] if error_type else []),
     )
 
 
