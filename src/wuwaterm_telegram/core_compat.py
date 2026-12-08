@@ -16,7 +16,7 @@ import sqlite3
 # capabilities this adapter still requires, and the probe -- not the floor --
 # decides whether a given install is usable. Only the lock and the "reviewed"
 # version move when the pinned release is refreshed.
-CORE_VERSION = "0.18.0"
+CORE_VERSION = "0.20.0"
 MIN_CORE_VERSION = "0.16.0"
 MAX_CORE_VERSION_EXCLUSIVE = "1.0.0"
 CORE_VERSION_SPEC = ">=0.16.0,<1.0"
