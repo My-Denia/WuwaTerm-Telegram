@@ -8,6 +8,7 @@ from io import BytesIO
 import json
 from pathlib import Path
 import sys
+import tomllib
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request
 from zipfile import ZipFile
@@ -260,6 +261,8 @@ def test_committed_lock_pins_the_stable_core_release():
     assert lock["version"] == core_lock.product_core_version()
     assert lock["filename"] == f"wuwaterm-{lock['version']}-py3-none-any.whl"
     assert lock["tag"] == f"v{lock['version']}"
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["tool"]["uv"]["sources"]["wuwaterm"]["url"] == lock["url"]
 
 
 def release_fetch(lock: dict, wheel: bytes, source: str, calls: list[str]):

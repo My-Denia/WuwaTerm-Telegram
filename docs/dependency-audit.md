@@ -3,11 +3,11 @@
 `.github/workflows/dependency-audit.yml` fails a run when the dependency set the
 bot container installs carries a critical or high advisory.
 
-There is no lock file here to scan. `pyproject.toml` declares ranges
-(`python-telegram-bot>=22.7,<23`), `core-lock.json` pins the Core wheel's
-SHA-256 and not its dependency graph, and `deploy/Dockerfile` lets pip resolve
-at image build time. The object worth auditing is therefore not a lock but the
-pinned list today's resolution installs, which is what the bot process loads.
+`uv.lock` and its exported `requirements.lock` pin the PyPI runtime dependency
+graph with SHA-256 hashes, `core-lock.json` pins the Core wheel's SHA-256, and
+`deploy/Dockerfile` installs both wheels and `requirements.lock` via
+`scripts/install_verified.py` (`--no-deps` and `--require-hashes`). The audited
+object is the exact pinned runtime set the bot container installs.
 
 ## What it audits
 
@@ -30,8 +30,9 @@ own environment, so its own dependencies never join the set being audited.
 ## What fails it
 
 - A critical or high advisory. The fix is to raise the floor in
-  `pyproject.toml`, or add a constraint for a transitive dependency, and record
-  why the advisory does not apply. Editing the gate to go green is not one.
+  `pyproject.toml` (or `[tool.uv] constraint-dependencies` for a transitive
+  dependency), re-lock `uv.lock` and `requirements.lock`, and record why the
+  advisory does not apply. Editing the gate to go green is not one.
 - A severity that cannot be read. `pip-audit` names advisories but not their
   severity, so the gate reads GitHub's label from the OSV record
   (`database_specific.severity`), asking for a `GHSA-` identifier first and
@@ -48,13 +49,14 @@ and do not fail the run.
 
 ## When it runs
 
-Every push to `main`; a pull request that changes one of the resolver or gate
-inputs (`pyproject.toml`, `core-lock.json`, `scripts/install_verified.py`,
-`scripts/verify_wheels.py`, `scripts/fetch_core.py`, `scripts/core_lock.py`,
-`scripts/check_dependency_advisories.py`, `tests/test_dependency_advisories.py`
-or the workflow itself); the weekly schedule, Tuesdays 03:41 UTC; and manual
-dispatch. Advisories are published against versions that never change, so a
-week without a commit can still turn the run red.
+Every push to `main`; a pull request that changes one of the resolver, lock, or
+gate inputs (`pyproject.toml`, `uv.lock`, `requirements.lock`, `core-lock.json`,
+`scripts/install_verified.py`, `scripts/verify_wheels.py`, `scripts/fetch_core.py`,
+`scripts/core_lock.py`, `scripts/check_dependency_advisories.py`,
+`tests/test_dependency_advisories.py`, or the workflow itself); the weekly
+schedule, Tuesdays 03:41 UTC; and manual dispatch. Advisories are published
+against versions that never change, so a week without a commit can still turn
+the run red.
 
 The job is deliberately not part of `ci.yml`, and it must not be a required
 status check. `pull_request.paths` is a workflow-level filter: a pull request
