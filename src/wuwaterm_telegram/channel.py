@@ -622,7 +622,6 @@ async def _send_guarded(
     mode: str,
     send_callable,
     expected_chunks: int | None = None,
-    empty_text: bool = False,
 ) -> tuple[str, object | None]:
     """Run one Bot API call behind the pre-send hook and flood retry.
 
@@ -633,7 +632,7 @@ async def _send_guarded(
     def gate() -> bool:
         return session.prepare_send(
             action=action,
-            text="" if empty_text else text,
+            text=text,
             mode=mode,
             expected_chunks=expected_chunks,
         )[0]
@@ -1132,7 +1131,6 @@ class _PostState:
     queue: ChannelTaskQueue
     op_registry: ChannelOperationRegistry
     message: object
-    update: Update
     chat_id: int | None
     chat_type: str
     is_edit: bool
@@ -1153,7 +1151,6 @@ class _PostState:
     delivery_session: _DeliverySession | None = None
     resuming_partial: bool = False
     allow_known_edit: bool = False
-    resume_observed: bool = False
     aborted_ops: list[ChannelOperation] = field(default_factory=list)
     plain: str = ""
     html_text: str | None = None
@@ -1293,10 +1290,11 @@ async def _claim_post(state: _PostState) -> ChannelPostOutcome | None:
             "channel post blocked by delivery_unknown (manual intervention required)"
         )
         return state.exit("delivery", "delivery_unknown_blocked", "uncertain_delivery")
-    if state.from_queue:
-        state.resume_observed = True
     claim = state.reply_index.claim_original(
-        chat_id, state.message_id, resume_observed=state.resume_observed, resume_partial=state.from_queue
+        chat_id,
+        state.message_id,
+        resume_observed=state.from_queue,
+        resume_partial=state.from_queue,
     )
     if claim.role == "done":
         return state.exit("skipped", "duplicate", "already_handled")
@@ -1391,7 +1389,6 @@ async def _claim_edit(state: _PostState) -> ChannelPostOutcome | None:
                 redact_id(message_id),
             )
             state.is_edit = False
-            state.resume_observed = True
             state.original_claim = claim
             return None
         if claim.role == "waiter":
@@ -1803,7 +1800,6 @@ async def _handle_channel_post(
         queue=_channel_queue(context, config),
         op_registry=_channel_operations(context),
         message=message,
-        update=update,
         chat_id=chat_id,
         chat_type=chat.type if chat else "unknown",
         is_edit=is_edit,
@@ -2789,7 +2785,6 @@ async def _delete_reply_chunks(
                     send_callable=lambda reply_id=reply_id: context.bot.delete_message(
                         chat_id=chat_id, message_id=reply_id
                     ),
-                    empty_text=True,
                 )
             except BadRequest as exc:
                 if "not found" in str(exc).lower():
