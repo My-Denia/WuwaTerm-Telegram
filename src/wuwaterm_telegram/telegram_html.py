@@ -220,19 +220,6 @@ def _legacy_failure(exc: Exception) -> Exception:
     return LLMTranslationError(TRANSLATION_UNAVAILABLE_NOTICE, reason="html_integrity")
 
 
-def translate_html(translator, html_text: str, *, to_chinese: bool = False) -> str:
-    """Translate the visible segments via Core's protected-text API."""
-    protected = protect_telegram_html(html_text)
-    try:
-        translated = translator.translate_protected(protected, to_chinese=to_chinese)
-        return _validate_restored_html(translated, protected)
-    except (LLMTranslationError, TelegramHTMLIntegrityError) as exc:
-        mapped = _legacy_failure(exc)
-        if mapped is exc:
-            raise
-        raise mapped from exc
-
-
 async def translate_html_async(
     translator,
     html_text: str,
