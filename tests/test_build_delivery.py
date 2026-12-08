@@ -412,7 +412,7 @@ class Delivery:
                  iid: str | None = None) -> None:
         self.tmp = tmp_path
         self.repo = tmp_path / "repo"
-        for name in ("pyproject.toml", "deploy/Dockerfile", ".github/workflows/release.yml"):
+        for name in ("pyproject.toml", "requirements.lock", "deploy/Dockerfile", ".github/workflows/release.yml"):
             (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, self.repo / name)
         shutil.copytree(ROOT / "scripts", self.repo / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
