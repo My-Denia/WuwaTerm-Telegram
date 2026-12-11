@@ -26,7 +26,7 @@ constraint-dependencies = ["certifi>=2026.10.19"]
 
 [tool.uv.sources]
 # Matches the reviewed Core release wheel pinned in core-lock.json.
-wuwaterm = { url = "https://github.com/My-Denia/WuwaTerm/releases/download/v0.20.0/wuwaterm-0.20.0-py3-none-any.whl" }
+wuwaterm = { url = "https://github.com/My-Denia/WuwaTerm/releases/download/v0.21.0/wuwaterm-0.21.0-py3-none-any.whl" }
 
 [tool.setuptools.data-files]
 "share/doc/wuwaterm-telegram" = ["PROVENANCE.md", "docs/artifact-verification.md"]
