@@ -162,14 +162,16 @@ def make_backend(data_dir: Path):  # mirrors Core API's translator (terms.db + o
 def _classify_history_post(text: str):
     """Production preprocessing + classification via channel._classify_post."""
     _ensure_src()
+    from html import escape
     from types import SimpleNamespace
     from wuwaterm_telegram.bot import BotConfig
     from wuwaterm_telegram.channel import _classify_post
+    from wuwaterm_telegram.telegram_html import normalize_telegram_html
 
     config = BotConfig()
     state = SimpleNamespace(
         raw_plain=text,
-        raw_html=None,
+        raw_html=normalize_telegram_html(escape(text)),
         had_raw_html=True,
         plain="",
         html_text=None,
@@ -183,7 +185,7 @@ def _classify_history_post(text: str):
     )
     if _classify_post(state) is not None:
         return None
-    return state.pipeline_plain, state.to_chinese, state.direction
+    return state.pipeline_plain, state.html_text, state.to_chinese, state.direction
 
 
 def cmd_ingest(args) -> int:
@@ -214,14 +216,15 @@ def cmd_ingest(args) -> int:
     return 0
 
 
-async def _translate_plain(backend, plain: str, to_chinese: bool):
-    """Production plain path: channel.py:1495-1521 (_plan_operation) + :1748-1759 call site."""
+async def _translate_like_production(backend, plain: str, html_text: str, to_chinese: bool):
+    """Production path: plan via _plan_operation and call _translate_channel_input as in its call site."""
+    from types import SimpleNamespace
     from wuwaterm.application import OperationExecutionBudget
+    from wuwaterm_telegram.bot import BotConfig
     from wuwaterm_telegram.channel import _plan_channel_calls, _translate_channel_input
 
-    html_text = None
-    assert html_text is None  # runtime=None is only safe when html_text is None (channel.py:741)
-    plan = _plan_channel_calls(None, plain, html_text)
+    runtime = SimpleNamespace(llm_calls_per_minute=BotConfig().channel_llm_calls_per_minute)
+    plan = _plan_channel_calls(runtime, plain, html_text)
     budget = OperationExecutionBudget(
         max_total_calls=plan.required_calls,
         max_corrective_calls=plan.max_corrective_calls,
@@ -294,10 +297,10 @@ async def _translate_async(args) -> int:
             if classified is None:
                 skipped += 1
                 continue
-            plain, to_chinese, direction = classified
+            plain, html_text, to_chinese, direction = classified
             started = time.monotonic()
             try:
-                translated_text, _parse_mode, mode = await _translate_plain(backend, plain, to_chinese)
+                translated_text, _, mode = await _translate_like_production(backend, plain, html_text, to_chinese)
             except LLMTranslationError as exc:
                 reason = str(getattr(exc, "reason", "") or "unknown")
                 failed[reason] += 1
@@ -363,7 +366,8 @@ async def _judge_async(args) -> int:
         raise SystemExit("--rounds must be at least 1")
     from wuwaterm_telegram.core_backend import CAP_SEMANTIC_REVIEW
     from wuwaterm_telegram.review_backend import LiveReviewBackend, STOP_CODES
-    from wuwaterm_telegram.review_flow import run_review
+    from wuwaterm_telegram.review_flow import MAX_REVIEW_PAIRS, run_review
+    from wuwaterm_telegram.review_model import PAIR_READY
 
     samples = _latest_by_id(_read_jsonl(args.samples or (args.data_dir / "samples.jsonl")))
     judged_path = args.data_dir / "judgments.jsonl"
@@ -398,14 +402,11 @@ async def _judge_async(args) -> int:
             official_terms = recorded_terms if type(recorded_terms) is int else len(_official_hits(translator, source))
             direction = "zh" if sample.get("direction") == "to_zh" else "en"
             rounds, stop_code = [], None
-            unreviewable = sample.get("origin") == "history" and len(source) > SEGMENT_LIMIT
-            for round_no in range(args.rounds if not unreviewable else 0):
+            ready = [p for p in review_backend.plan_pairs(source, target) if p.status == PAIR_READY]
+            unreviewable = not ready or len(ready) > MAX_REVIEW_PAIRS
+            for round_no in range(0 if unreviewable else args.rounds):
                 started = time.monotonic()
-                try:
-                    report = await run_review(review_backend, source, target, direction)
-                except ValueError:
-                    unreviewable = True
-                    break
+                report = await run_review(review_backend, source, target, direction)
                 if report.stopped_code in STOP_CODES:
                     stop_code = report.stopped_code
                     break
@@ -467,7 +468,7 @@ async def _judge_async(args) -> int:
                     "unreviewable": unreviewable,
                 },
             )
-            done += 1
+            done += not unreviewable
             unreviewable_n += bool(unreviewable)
             failed += not unreviewable and (not rounds or any(r.get("semantic_state") != "done" for r in rounds))
     finally:
@@ -507,7 +508,7 @@ def cmd_report(args) -> int:
     stable_counts, ranked_scores = {}, {}
     name_docs = []
     unknown_latency = completed = unreviewable = 0
-    corpus_omissions = corpus_disagreements = term_not_evaluable = 0
+    corpus_omissions = corpus_disagreements = term_not_evaluable = corpus_term_rows = 0
     for sample, row in joined:
         if row.get("unreviewable"):
             unreviewable += 1
@@ -533,15 +534,19 @@ def cmd_report(args) -> int:
         tag[2] += 1
         for finding in first.get("term_findings", []):
             tag[0][(str(finding.get("verdict")), str(finding.get("reason")))] += 1
-        if first.get("term_findings") and all(f.get("reason") == "no_target_region" for f in first["term_findings"]):
-            term_not_evaluable += 1
+        term_evaluable = not (
+            first.get("term_findings") and all(f.get("reason") == "no_target_region" for f in first["term_findings"])
+        )
+        term_not_evaluable += not term_evaluable
         if type(sample.get("latency_ms")) is int:
             latencies.setdefault(str(sample.get("origin")), []).append(sample["latency_ms"])
         else:
             unknown_latency += 1
         if sample.get("origin") == "corpus":
-            corpus_omissions += int(row.get("corpus_omissions") or 0)
-            corpus_disagreements += int(row.get("corpus_dict_ref_disagreements") or 0)
+            if term_evaluable:
+                corpus_term_rows += 1
+                corpus_omissions += int(row.get("corpus_omissions") or 0)
+                corpus_disagreements += int(row.get("corpus_dict_ref_disagreements") or 0)
             src, tgt = str(sample.get("source", "")), str(sample.get("translation", ""))
             name_docs.append((src, tgt, sample.get("names"), "zh" if sample.get("direction") == "to_zh" else "en"))
     stable_n = min(2, max_rounds) if max_rounds else 0
@@ -583,9 +588,9 @@ def cmd_report(args) -> int:
     ]
     if any(s.get("origin") == "corpus" for s, _ in joined):
         lines.append(
-            f"- Corpus deterministic: omissions={corpus_omissions}; dictionary-reference disagreements={corpus_disagreements} (not scored); H3 name score: {name_hits}/{name_total} ({name_hits / name_total * 100:.1f}%)"
+            f"- Corpus deterministic: omissions={corpus_omissions} over {corpus_term_rows} term-evaluable corpus rows; dictionary-reference disagreements={corpus_disagreements} (not scored); H3 name score: {name_hits}/{name_total} ({name_hits / name_total * 100:.1f}%)"
             if name_total
-            else f"- Corpus deterministic: omissions={corpus_omissions}; dictionary-reference disagreements={corpus_disagreements} (not scored); H3 name score: -"
+            else f"- Corpus deterministic: omissions={corpus_omissions} over {corpus_term_rows} term-evaluable corpus rows; dictionary-reference disagreements={corpus_disagreements} (not scored); H3 name score: -"
         )
     lines += ["", "Latency ms (sample `latency_ms`; production=delivery gap, history=translate time):"]
     for origin in sorted(latencies):

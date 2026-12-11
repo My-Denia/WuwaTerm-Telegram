@@ -35,7 +35,6 @@ def test_reference_gating_and_h3_name_score():
 def test_chunk_source_preserves_paragraphs_within_limit():
     paragraphs = ["a" * 2000, "b" * 2000, "c" * 100, "d" * 5000, "e" * 10]
     chunks = chunk_source("\n\n".join(paragraphs))
-    assert chunks
     assert all(len(chunk) <= 1800 for chunk in chunks)
     for char, count in zip("abcde", [2000, 2000, 100, 5000, 10]):
         assert sum(chunk.count(char) for chunk in chunks) == count
