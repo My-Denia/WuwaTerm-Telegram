@@ -10,8 +10,7 @@ import re
 import sqlite3
 
 
-# Locked Core release used by deterministic CI/container builds, and the
-# runtime semantic version range accepted by the embedded compatibility layer.
+# Locked Core release used by deterministic CI/container builds.
 # The floor stays 0.16.0 on purpose: it is the oldest release whose probed
 # capabilities this adapter still requires, and the probe -- not the floor --
 # decides whether a given install is usable. Only the lock and the "reviewed"
@@ -42,7 +41,11 @@ class CoreCompatibilityError(RuntimeError):
 
 def core_version_spec() -> str:
     """The `wuwaterm` requirement this distribution declares, lower bound first."""
-    for requirement in metadata.requires("wuwaterm-telegram") or ():
+    try:
+        requirements = metadata.requires("wuwaterm-telegram") or ()
+    except metadata.PackageNotFoundError as exc:
+        raise CoreCompatibilityError("wuwaterm-telegram is not installed") from exc
+    for requirement in requirements:
         match = re.match(r"wuwaterm(?![-\w])\s*([<>=!~][^;]*)", requirement)
         if match is None:
             continue
@@ -68,10 +71,9 @@ def _stdlib_final_version_key(version: str) -> tuple[int, tuple[int, ...], int]:
 def is_compatible_core_version(
     version: str,
     *,
-    spec: str | None = None,
+    spec: str,
 ) -> bool:
     """True when ``version`` satisfies the PEP 440 Core version specifier."""
-    spec = core_version_spec() if spec is None else spec
     if _SpecifierSet is not None and _Version is not None:
         try:
             parsed = _Version(version)

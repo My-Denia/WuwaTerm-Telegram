@@ -4,7 +4,7 @@
 
 A standalone Telegram adapter for WuwaTerm's Chinese–English game terminology, centered on **linked-channel auto-translation (P0)** while fully preserving **group/private translation, terminology lookup, and `/review` (P1)**.
 
-- **Core compatibility & service decoupling**: Compatible with WuwaTerm Core `>=0.16.0,<1.0` via semantic version range + runtime capability probing. `core-lock.json` pins the reviewed Core `0.20.0` release wheel and SHA-256 for deterministic CI and container builds. Recommended deployment: **pure HTTP Core mode** (`WUWATERM_CORE_MODE=http`, or `auto` with `WUWATERM_CORE_API_URL` set, which is what Core `deploy/setup.sh --with-telegram` writes; optional `WUWATERM_CORE_API_TOKEN`): Telegram consumes an independently deployed Core HTTP API via `HttpCoreBackend` (with `GET /v1/capabilities` negotiation and hot-swap awareness) and completely skips local `terms.db` verification and in-process translator initialization. The embedded `LocalCoreBackend` remains available as a compatibility fallback (`WUWATERM_CORE_MODE=local`, or `auto` without `WUWATERM_CORE_API_URL`).
+- **Core compatibility & service decoupling**: Compatible with the WuwaTerm Core range declared for `wuwaterm` in `pyproject.toml`, via semantic version range + runtime capability probing. `core-lock.json` pins the reviewed Core `0.20.0` release wheel and SHA-256 for deterministic CI and container builds. Recommended deployment: **pure HTTP Core mode** (`WUWATERM_CORE_MODE=http`, or `auto` with `WUWATERM_CORE_API_URL` set, which is what Core `deploy/setup.sh --with-telegram` writes; optional `WUWATERM_CORE_API_TOKEN`): Telegram consumes an independently deployed Core HTTP API via `HttpCoreBackend` (with `GET /v1/capabilities` negotiation and hot-swap awareness) and completely skips local `terms.db` verification and in-process translator initialization. The embedded `LocalCoreBackend` remains available as a compatibility fallback (`WUWATERM_CORE_MODE=local`, or `auto` without `WUWATERM_CORE_API_URL`).
 
 ## Channel auto-translation (P0)
 
@@ -40,7 +40,7 @@ Without `--to`, `/tr`, `/term` and `/sentence` pick the direction themselves: te
 
 - Python 3.11 or later.
 - A running WuwaTerm Core HTTP API service (`WUWATERM_CORE_MODE=http` + `WUWATERM_CORE_API_URL`), **or** (legacy embedded fallback) a local schema-2 `terms.db` with `WUWATERM_CORE_MODE=local` (or `auto` with `WUWATERM_CORE_API_URL` unset).
-- WuwaTerm Core `>=0.16.0,<1.0` installed (used for shared text/HTML helpers and optional embedded fallback).
+- WuwaTerm Core installed, within the `wuwaterm` range in `pyproject.toml` (used for shared text/HTML helpers and optional embedded fallback).
 - A Telegram bot token. In pure HTTP mode, LLM credentials live on the Core service; in local fallback mode, an OpenAI-compatible model is optional (without it dictionary lookup remains available).
 
 ## Installation from verified artifacts
