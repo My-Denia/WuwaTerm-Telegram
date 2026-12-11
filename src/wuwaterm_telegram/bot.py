@@ -437,6 +437,7 @@ class BotConfig:
     channel_max_pending: int = 16
     channel_llm_calls_per_minute: int = 60
     channel_reply_index_path: str | None = None
+    channel_samples_path: str | None = None
     channel_queue_max_size: int = DEFAULT_QUEUE_MAX_SIZE
     channel_queue_ttl_seconds: int = int(DEFAULT_QUEUE_TTL_SECONDS)
     channel_queue_max_attempts: int = DEFAULT_QUEUE_MAX_ATTEMPTS
@@ -552,6 +553,9 @@ class BotConfig:
             ),
             channel_reply_index_path=(
                 os.getenv("WUWATERM_CHANNEL_REPLY_INDEX_PATH", "").strip() or None
+            ),
+            channel_samples_path=(
+                os.getenv("WUWATERM_CHANNEL_SAMPLES_PATH", "").strip() or None
             ),
             channel_queue_max_size=_env_int(
                 "WUWATERM_CHANNEL_QUEUE_MAX_SIZE",
