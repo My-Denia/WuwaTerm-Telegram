@@ -31,11 +31,13 @@ QUOTA_MARKERS = ("429", "rate_limit", "rate_limited", "usage", "quota", "budget_
 _CJK_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]+")
 _WORD_RE = re.compile(r"[A-Za-z][A-Za-z'\-]*")
 _UA = "Mozilla/5.0 (X11; Linux x86_64) WuwaTerm-ChannelQuality/1.0"
-LIMITATIONS = (
-    "Limitations: the reviewing model and the production translation model are both DeepSeek "
-    "models, so semantic review has a self-evaluation bias. History translations here come "
-    "from `deepseek-v4.1-flash` on opencode, while production uses the production gateway's "
-    "`deepseek-flash`; the two may not be identical.")
+def _limitations() -> str:
+    model = os.getenv("WUWATERM_OPENAI_MODEL", "").strip() or "not configured (WUWATERM_OPENAI_MODEL unset)"
+    return (
+        f"Limitations: the model configured here (WUWATERM_OPENAI_MODEL={model}) serves both "
+        "history translation and semantic review, while production uses the production "
+        "gateway's model, which may differ; when both are DeepSeek models, semantic "
+        "review has a self-evaluation bias.")
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 def _read_jsonl(path: Path) -> list[dict]:
@@ -54,23 +56,8 @@ def _quota_like(exc: BaseException) -> bool:
     return any(m in text for m in QUOTA_MARKERS)
 def _cjk(text: str) -> int:
     return sum(1 for ch in text if "\u3400" <= ch <= "\u9fff" or "\uf900" <= ch <= "\ufaff")
-def _latin(text: str) -> int:
-    return sum(1 for ch in text if ch.isascii() and ch.isalpha())
-def _to_chinese(text: str) -> bool | None:
-    """Mirror channel.py _classify_post thresholds (min_cjk=1, min_latin=2)."""
-    if text and _cjk(text) >= 1:
-        return False
-    if text and _latin(text) >= 2:
-        return True
-    return None
 def _target_lang(sample: dict) -> str:
-    direction = str(sample.get("direction", "")).strip().lower()
-    mapping = {"to_zh": "zh", "zh": "zh", "en_to_zh": "zh", "to_en": "en", "en": "en", "zh_to_en": "en"}
-    if direction in mapping:
-        return mapping[direction]
-    target = str(sample.get("translation", ""))
-    letters = sum(1 for ch in target if ch.isalpha())
-    return "zh" if letters and _cjk(target) * 2 >= letters else "en"
+    return "zh" if sample.get("direction") == "to_zh" else "en"
 def _bot_version() -> str:
     try:
         return version("wuwaterm-telegram")
@@ -129,27 +116,46 @@ def _fetch_page(url: str) -> str:
     request = urllib.request.Request(url, headers={"User-Agent": _UA})
     with urllib.request.urlopen(request, timeout=30) as response:
         return response.read().decode("utf-8", "replace")
+def _page_progress(page_ids, known, counts):
+    """Fold one fetched page into known ids; return (fresh ids, next cursor).
+    Pages repeat pinned posts, so ids seen on more than one page are excluded
+    from the cursor candidates."""
+    for pid in page_ids:
+        counts[pid] += 1
+    fresh = [pid for pid in page_ids if pid not in known]
+    repeated = {pid for pid, c in counts.items() if c >= 2}
+    candidates = [pid for pid in fresh if pid not in repeated]
+    known.update(fresh)
+    return fresh, (min(candidates) if candidates else None)
 def cmd_fetch(args) -> int:
     out_path = args.data_dir / "posts.jsonl"
     known = {int(r["post_id"]) for r in _read_jsonl(out_path)}
+    known_min = min(known) if known else None
+    counts: Counter[int] = Counter()
     fresh: list[dict] = []
     before: int | None = None
     first = True
     while True:
         if not first:
-            time.sleep(args.min_interval)
+            time.sleep(1.5)
         first = False
         url = f"https://t.me/s/{args.channel}" + (f"?before={before}" if before else "")
         page = parse_posts_html(_fetch_page(url))
-        # Pages repeat pinned posts; continue only while a page adds new ids.
-        new_on_page = [p for p in page if int(p["post_id"]) not in known]
-        if not new_on_page:
+        page_ids = [int(p["post_id"]) for p in page]
+        if not page_ids:
             break
-        fresh.extend(new_on_page)
-        known.update(int(p["post_id"]) for p in new_on_page)
-        before = min(int(p["post_id"]) for p in new_on_page)
-        if before <= 1:
+        fresh_ids, cursor = _page_progress(page_ids, known, counts)
+        fresh.extend(p for p in page if int(p["post_id"]) in set(fresh_ids))
+        if known_min is not None and min(page_ids) <= known_min:
             break
+        if cursor is None:
+            if before is None and known_min is not None and min(page_ids) > known_min:
+                before = min(page_ids)
+                continue
+            break
+        if cursor <= 1:
+            break
+        before = cursor
     for post in fresh:
         _append_jsonl(out_path, post)
     print(f"fetched {len(fresh)} new posts; total: {len(known)}")
@@ -199,7 +205,7 @@ async def _filter_async(args) -> int:
         for post in posts:
             hits = await _official_hits(backend, str(post.get("text", "")), cache)
             histogram[min(len(hits), 9)] += 1
-            if len(hits) >= args.min_terms:
+            if len(hits) >= DEFAULT_MIN_TERMS:
                 kept.append(post)
                 if len(kept_ex) < 10:
                     kept_ex.append(_summary(post.get("text", "")))
@@ -209,7 +215,7 @@ async def _filter_async(args) -> int:
         await backend.aclose()
     kept_path = args.data_dir / "kept.jsonl"
     kept_path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in kept), encoding="utf-8")
-    print(f"total={len(posts)} kept={len(kept)} rejected={len(posts) - len(kept)} min_terms={args.min_terms} lookups={len(cache)}")
+    print(f"total={len(posts)} kept={len(kept)} rejected={len(posts) - len(kept)} min_terms={DEFAULT_MIN_TERMS} lookups={len(cache)}")
     print("hits histogram (9=>=9):", dict(sorted(histogram.items())))
     print("kept examples:")
     for line in kept_ex:
@@ -218,6 +224,20 @@ async def _filter_async(args) -> int:
     for line in rej_ex:
         print(f"  - {line}")
     return 0
+def _classify_history_post(text: str):
+    """Production preprocessing + classification via channel._classify_post.
+    Returns (pipeline_plain, to_chinese, direction), or None when production skips."""
+    from types import SimpleNamespace
+    from wuwaterm_telegram.bot import BotConfig
+    from wuwaterm_telegram.channel import _classify_post
+    config = BotConfig()
+    state = SimpleNamespace(raw_plain=text, raw_html=None, had_raw_html=True, plain="", html_text=None,
+        pipeline_plain="", to_chinese=False, direction="unknown", config=config,
+        length_limit=config.channel_text_limit,
+        event=lambda *a, **k: None, exit=lambda *a, **k: object())
+    if _classify_post(state) is not None:
+        return None
+    return state.pipeline_plain, state.to_chinese, state.direction
 async def _translate_async(args) -> int:
     _guard_peak(args.allow_peak)
     posts = _read_jsonl(args.data_dir / "kept.jsonl")
@@ -231,10 +251,11 @@ async def _translate_async(args) -> int:
         meta = await backend.probe_capabilities()
         for post in todo:
             text = str(post.get("text", ""))
-            to_chinese = _to_chinese(text)
-            if to_chinese is None:
+            classified = _classify_history_post(text)
+            if classified is None:
                 skipped += 1
                 continue
+            text, to_chinese, direction = classified
             started = time.monotonic()
             try:
                 outcome = await backend.translate_text(text, to_chinese=to_chinese)
@@ -255,7 +276,7 @@ async def _translate_async(args) -> int:
                 "schema": SCHEMA, "origin": "history", "id": f"post:{post['post_id']}",
                 "edit": False, "post_date": post.get("post_date"), "delivered_at": _now_iso(),
                 "latency_ms": int((time.monotonic() - started) * 1000),
-                "direction": "to_zh" if to_chinese else "to_en", "mode": "plain-no-html",
+                "direction": direction, "mode": "plain-no-html",
                 "source": text, "translation": outcome.text,
                 "core_version": meta.service_version, "bot_version": _bot_version()})
             translated += 1
@@ -266,6 +287,17 @@ async def _translate_async(args) -> int:
     print(f"translated={translated} skipped={skipped} already={len(recent) - len(todo)}"
           + (f" stopped_at={stopped_at}" if stopped_at else ""))
     return 0
+def _span_text(span, text: str):
+    if isinstance(span, dict):
+        start, end = span.get("start"), span.get("end")
+        if type(start) is int and type(end) is int and 0 <= start < end <= len(text):
+            return text[start:end]
+    return None
+def _semantic_issue(issue: dict, source: str, target: str) -> dict:
+    return {"category": issue.get("category"), "confidence": issue.get("confidence"),
+            "rationale": issue.get("rationale"),
+            "source_excerpt": _span_text(issue.get("source_span"), source),
+            "target_excerpt": _span_text(issue.get("target_span"), target)}
 def _latest_by_id(rows: list[dict]) -> list[dict]:
     latest: dict[str, tuple[tuple, dict]] = {}
     for index, row in enumerate(rows):
@@ -278,27 +310,29 @@ async def _judge_async(args) -> int:
     _guard_peak(args.allow_peak)
     samples = _latest_by_id(_read_jsonl(args.samples or (args.data_dir / "samples.jsonl")))
     judged_path = args.data_dir / "judgments.jsonl"
-    judged = {str(r["id"]) for r in _read_jsonl(judged_path) if r.get("id")}
+    judged_versions = {str(r["id"]): r.get("sample_version") for r in _read_jsonl(judged_path) if r.get("id")}
     filtered_path = args.data_dir / "judge-filtered.jsonl"
-    filtered_ids = {str(r["id"]) for r in _read_jsonl(filtered_path) if r.get("id")}
-    already = len(judged | filtered_ids)
+    filtered_versions = {str(r["id"]): r.get("sample_version") for r in _read_jsonl(filtered_path) if r.get("id")}
+    already = len(set(judged_versions) | set(filtered_versions))
     backend, done, filtered_count, stopped_at = make_backend(args.data_dir), 0, 0, None
     cache: dict = {}
     try:
-        if getattr(backend, "backend_kind", None) == "local" and \
-                os.getenv("WUWATERM_SEMANTIC_REVIEW_ENABLED", "").strip().casefold() not in {"1", "true", "yes", "on"}:
+        if os.getenv("WUWATERM_SEMANTIC_REVIEW_ENABLED", "").strip().casefold() not in {"1", "true", "yes", "on"}:
             raise SystemExit("set WUWATERM_SEMANTIC_REVIEW_ENABLED=1 for the local judge backend")
         for sample in samples:
             sample_id, source, target = str(sample["id"]), str(sample.get("source", "")), str(sample.get("translation", ""))
-            if sample_id in judged or sample_id in filtered_ids:
+            version = sample.get("delivered_at")
+            if judged_versions.get(sample_id) == version and sample_id in judged_versions:
+                continue
+            if filtered_versions.get(sample_id) == version and sample_id in filtered_versions:
                 continue
             if done >= args.limit:
                 break
             hits = await _official_hits(backend, source, cache)
-            if len(hits) < args.min_terms:
+            if len(hits) < DEFAULT_MIN_TERMS:
                 _append_jsonl(filtered_path, {"id": sample_id, "origin": sample.get("origin"),
-                    "hits": len(hits), "min_terms": args.min_terms, "at": _now_iso()})
-                filtered_ids.add(sample_id)
+                    "sample_version": version, "hits": len(hits), "min_terms": DEFAULT_MIN_TERMS, "at": _now_iso()})
+                filtered_versions[sample_id] = version
                 filtered_count += 1
                 continue
             direction, started = _target_lang(sample), time.monotonic()
@@ -312,14 +346,16 @@ async def _judge_async(args) -> int:
                 structure_rules = [rule for r in await backend.check_structure([(source, target)]) for rule in r.rule_ids]
             except Exception as exc:  # noqa: BLE001
                 structure_rules = [f"error:{getattr(exc, 'code', type(exc).__name__)}"]
-            issues, status, error, usage = [], "complete", None, None
+            issues, status, error = [], "complete", None
             try:
                 body = await backend.semantic_review(source, target, direction=direction, explain_language="zh", context_before=None)
-                if isinstance(body, dict):
-                    issues = [{"category": i.get("category"), "confidence": i.get("confidence"), "rationale": i.get("rationale"),
-                               "source_excerpt": i.get("source_excerpt"), "target_excerpt": i.get("target_excerpt")}
-                              for i in body.get("issues", []) if isinstance(i, dict)]
-                    usage = body.get("usage") or body.get("token_usage")
+                body_status = body.get("status") if isinstance(body, dict) else None
+                if body_status == "not_reviewed":
+                    status = "not_reviewed"
+                elif body_status == "complete":
+                    issues = [_semantic_issue(i, source, target) for i in body.get("issues", []) if isinstance(i, dict)]
+                else:
+                    status, error = "error", "invalid_response"
             except Exception as exc:  # noqa: BLE001
                 status, error = "error", str(getattr(exc, "code", "") or type(exc).__name__)
                 if _quota_like(exc) or error in {"rate_limited", "llm_budget_exhausted"}:
@@ -328,11 +364,11 @@ async def _judge_async(args) -> int:
                         {"stopped_at": sample_id, "code": error, "at": _now_iso()}), encoding="utf-8")
                     print(f"quota-like stop at {sample_id}: code={error}")
                     break
-            _append_jsonl(judged_path, {"id": sample_id, "origin": sample.get("origin"), "judged_at": _now_iso(),
-                "elapsed_ms": int((time.monotonic() - started) * 1000), "direction": direction,
+            _append_jsonl(judged_path, {"id": sample_id, "origin": sample.get("origin"), "sample_version": version,
+                "judged_at": _now_iso(), "elapsed_ms": int((time.monotonic() - started) * 1000), "direction": direction,
                 "term_verified": term_verified, "term_findings": term_findings, "term_error": term_error,
                 "structure_rules": structure_rules, "semantic_status": status, "semantic_error": error,
-                "semantic_issues": issues, "usage": usage})
+                "semantic_issues": issues})
             done += 1
     finally:
         await backend.aclose()
@@ -349,7 +385,8 @@ def _worst_score(row: dict) -> int:
 def cmd_report(args) -> int:
     samples = {str(r["id"]): r for r in _latest_by_id(_read_jsonl(args.samples or (args.data_dir / "samples.jsonl")))}
     judgments = {str(r["id"]): r for r in _read_jsonl(args.data_dir / "judgments.jsonl") if r.get("id")}
-    joined = [(samples[k], judgments[k]) for k in judgments if k in samples]
+    joined = [(samples[k], judgments[k]) for k in judgments if k in samples
+              and judgments[k].get("sample_version") == samples[k].get("delivered_at") ]
     completed = [(s, r) for s, r in joined if r.get("semantic_status") == "complete"]
     by_origin = Counter(str(s.get("origin")) for s, _ in joined)
     categories, verdicts, rules = Counter(), Counter(), Counter()
@@ -364,8 +401,11 @@ def cmd_report(args) -> int:
         if type(sample.get("latency_ms")) is int:
             latencies.setdefault(str(sample.get("origin")), []).append(sample["latency_ms"])
     unknown_latency = sum(1 for sample, _ in joined if type(sample.get("latency_ms")) is not int)
-    filtered_ids = {str(r["id"]) for r in _read_jsonl(args.data_dir / "judge-filtered.jsonl") if r.get("id")} & set(samples)
-    retained = len(set(judgments) & set(samples))
+    filtered_ids = set()
+    for r in _read_jsonl(args.data_dir / "judge-filtered.jsonl"):
+        rid = str(r.get("id", ""))
+        if rid in samples and r.get("sample_version") == samples[rid].get("delivered_at"):
+            filtered_ids.add(rid)
     ratios = {}
     for confidence in ("high", "medium", "low"):
         flagged = sum(1 for _, r in completed if any(i.get("confidence") == confidence for i in r.get("semantic_issues", [])))
@@ -373,8 +413,9 @@ def cmd_report(args) -> int:
     lines = [
         "# Channel translation quality report", "",
         f"- Samples total: {len(samples)}",
-        f"- Passed deterministic filter (retained): {retained}; filtered out: {len(filtered_ids)}",
-        f"- Samples judged: {len(joined)} ({dict(by_origin) or 'none'})",
+        f"- Filtered out (deterministic): {len(filtered_ids)}",
+        f"- Judged (paired): {len(joined)} ({dict(by_origin) or 'none'})",
+        f"- Unprocessed: {len(samples) - len(filtered_ids) - len(joined)}",
         f"- Actually reviewed (semantic completed): {len(completed)}",
         f"- Posts with semantic issue by confidence: high {ratios['high']}, medium {ratios['medium']}, low {ratios['low']}",
         f"- Semantic issue categories: {dict(categories.most_common()) or 'none'}",
@@ -394,12 +435,12 @@ def cmd_report(args) -> int:
         lines.append(f"- `{sample.get('id')}` [{labels}]")
         lines.append(f"  - source: {_summary(sample.get('source', ''), 140)}")
         lines.append(f"  - translation: {_summary(sample.get('translation', ''), 140)}")
-    lines += ["", LIMITATIONS, "", f"Generated {_now_iso()} from the (uncommitted) data directory.", ""]
+    lines += ["", _limitations(), "", f"Generated {_now_iso()} from the (uncommitted) data directory.", ""]
     out_path = args.output or (args.data_dir / "report.md")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines), encoding="utf-8")
     print(f"report written: {out_path}")
-    print("\n".join(lines[:11]))
+    print("\n".join(lines[:12]))
     return 0
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Channel translation quality sampling (offline ops tool)")
@@ -407,10 +448,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("fetch")
     p.add_argument("--channel", required=True)
-    p.add_argument("--min-interval", type=float, default=1.5)
     p.set_defaults(func=cmd_fetch)
     p = sub.add_parser("filter")
-    p.add_argument("--min-terms", type=int, default=DEFAULT_MIN_TERMS)
     p.set_defaults(func=lambda a: asyncio.run(_filter_async(a)))
     p = sub.add_parser("translate")
     p.add_argument("--limit", type=int, default=None)
@@ -419,7 +458,6 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("judge")
     p.add_argument("--samples", type=Path, default=None)
     p.add_argument("--limit", type=int, default=50)
-    p.add_argument("--min-terms", type=int, default=DEFAULT_MIN_TERMS)
     p.add_argument("--allow-peak", action="store_true")
     p.set_defaults(func=lambda a: asyncio.run(_judge_async(a)))
     p = sub.add_parser("report")
