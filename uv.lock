@@ -101,13 +101,13 @@ wheels = [
 
 [[package]]
 name = "wuwaterm"
-version = "0.20.0"
-source = { url = "https://github.com/My-Denia/WuwaTerm/releases/download/v0.20.0/wuwaterm-0.20.0-py3-none-any.whl" }
+version = "0.21.0"
+source = { url = "https://github.com/My-Denia/WuwaTerm/releases/download/v0.21.0/wuwaterm-0.21.0-py3-none-any.whl" }
 dependencies = [
     { name = "httpx" },
 ]
 wheels = [
-    { url = "https://github.com/My-Denia/WuwaTerm/releases/download/v0.20.0/wuwaterm-0.20.0-py3-none-any.whl", hash = "sha256:67bfae93cec6ab06148fe767c244f3c14b8d8f2d5d5a2ad5c02924a7bb580847" },
+    { url = "https://github.com/My-Denia/WuwaTerm/releases/download/v0.21.0/wuwaterm-0.21.0-py3-none-any.whl", hash = "sha256:48bcd353de8c0ab76485a197c52ce836d4d781e64d164b9130a396eb5f56c15e" },
 ]
 
 [package.metadata]
@@ -141,5 +141,5 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "python-telegram-bot", specifier = ">=22.7,<23" },
-    { name = "wuwaterm", url = "https://github.com/My-Denia/WuwaTerm/releases/download/v0.20.0/wuwaterm-0.20.0-py3-none-any.whl" },
+    { name = "wuwaterm", url = "https://github.com/My-Denia/WuwaTerm/releases/download/v0.21.0/wuwaterm-0.21.0-py3-none-any.whl" },
 ]

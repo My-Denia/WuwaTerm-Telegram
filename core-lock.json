@@ -2,10 +2,10 @@
   "schema": 2,
   "kind": "github-release",
   "repository": "My-Denia/WuwaTerm",
-  "version": "0.20.0",
-  "filename": "wuwaterm-0.20.0-py3-none-any.whl",
-  "sha256": "67bfae93cec6ab06148fe767c244f3c14b8d8f2d5d5a2ad5c02924a7bb580847",
-  "source_commit": "696efffd5fcf7e6a68bb92246e38311e02faf867",
-  "tag": "v0.20.0",
-  "url": "https://github.com/My-Denia/WuwaTerm/releases/download/v0.20.0/wuwaterm-0.20.0-py3-none-any.whl"
+  "version": "0.21.0",
+  "filename": "wuwaterm-0.21.0-py3-none-any.whl",
+  "sha256": "48bcd353de8c0ab76485a197c52ce836d4d781e64d164b9130a396eb5f56c15e",
+  "source_commit": "aef81b41d9a4a7cedfd597f9eaa2c508619898c5",
+  "tag": "v0.21.0",
+  "url": "https://github.com/My-Denia/WuwaTerm/releases/download/v0.21.0/wuwaterm-0.21.0-py3-none-any.whl"
 }

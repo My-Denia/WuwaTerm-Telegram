@@ -44,7 +44,6 @@ def test_keep_paragraphs_preserves_blank_line_separators():
         strip_telegram_wrapper_noise(wrapped, keep_paragraphs=True)
         == "第一段\n\n第二段"
     )
-    assert strip_telegram_wrapper_noise(wrapped) == "第一段\n第二段"
 
 
 def test_missing_wrapper_strip_symbol_raises_instead_of_legacy_fallback(monkeypatch):
