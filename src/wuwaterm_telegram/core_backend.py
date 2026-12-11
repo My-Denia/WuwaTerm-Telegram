@@ -273,8 +273,6 @@ class CoreMeta:
 class CoreTermMatch:
     zh: str
     en: str
-    category: str = ""
-    score: float = 0.0
     reason: str = ""
 
 
@@ -1105,8 +1103,6 @@ class HttpCoreBackend:
             CoreTermMatch(
                 zh=str(item.get("zh", "")),
                 en=str(item.get("en", "")),
-                category=str(item.get("category", "")),
-                score=float(item.get("score", 0.0)),
                 reason=str(item.get("reason", "")),
             )
             for item in matches
