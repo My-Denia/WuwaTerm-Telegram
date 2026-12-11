@@ -185,7 +185,8 @@ def _classify_history_post(text: str):
     )
     if _classify_post(state) is not None:
         return None
-    return state.pipeline_plain, state.html_text, state.to_chinese, state.direction
+    runtime = SimpleNamespace(llm_calls_per_minute=config.channel_llm_calls_per_minute)
+    return state.pipeline_plain, state.html_text, runtime, state.to_chinese, state.direction
 
 
 def cmd_ingest(args) -> int:
@@ -216,14 +217,12 @@ def cmd_ingest(args) -> int:
     return 0
 
 
-async def _translate_like_production(backend, plain: str, html_text: str, to_chinese: bool):
+async def _translate_like_production(backend, plain: str, html_text: str, runtime, to_chinese: bool):
     """Production path: plan via _plan_operation and call _translate_channel_input as in its call site."""
-    from types import SimpleNamespace
     from wuwaterm.application import OperationExecutionBudget
-    from wuwaterm_telegram.bot import BotConfig
     from wuwaterm_telegram.channel import _plan_channel_calls, _translate_channel_input
+    from wuwaterm_telegram.telegram_html import strip_telegram_html
 
-    runtime = SimpleNamespace(llm_calls_per_minute=BotConfig().channel_llm_calls_per_minute)
     plan = _plan_channel_calls(runtime, plain, html_text)
     budget = OperationExecutionBudget(
         max_total_calls=plan.required_calls,
@@ -231,7 +230,7 @@ async def _translate_like_production(backend, plain: str, html_text: str, to_chi
         max_corrective_calls_per_segment=plan.max_corrective_per_segment,
     )
     with budget.activate():
-        return await _translate_channel_input(
+        text, parse_mode, mode = await _translate_channel_input(
             None,
             plain,
             html_text,
@@ -243,6 +242,7 @@ async def _translate_like_production(backend, plain: str, html_text: str, to_chi
             planned_plain_segments=plan.plain_segments,
             http_backend=backend,
         )
+    return (strip_telegram_html(text) if parse_mode == "HTML" else text), mode
 
 
 async def _translate_async(args) -> int:
@@ -297,10 +297,10 @@ async def _translate_async(args) -> int:
             if classified is None:
                 skipped += 1
                 continue
-            plain, html_text, to_chinese, direction = classified
+            plain, html_text, runtime, to_chinese, direction = classified
             started = time.monotonic()
             try:
-                translated_text, _, mode = await _translate_like_production(backend, plain, html_text, to_chinese)
+                translated_text, mode = await _translate_like_production(backend, plain, html_text, runtime, to_chinese)
             except LLMTranslationError as exc:
                 reason = str(getattr(exc, "reason", "") or "unknown")
                 failed[reason] += 1
@@ -481,6 +481,10 @@ def _percentile(values: list[int], pct: float) -> int | None:
     return sorted(values)[max(0, math.ceil(pct / 100 * len(values)) - 1)] if values else None
 
 
+def _rate(k: int, n: int) -> str:
+    return f"{k}/{n} ({k / n * 100:.1f}%)" if n else "-"
+
+
 def _worst_score(round_row: dict) -> int:
     return sum(
         {"high": 3, "medium": 2, "low": 1}.get(str(i.get("confidence")), 1)
@@ -552,20 +556,8 @@ def cmd_report(args) -> int:
     stable_n = min(2, max_rounds) if max_rounds else 0
     stable = sum(1 for count in stable_counts.values() if stable_n and count >= stable_n)
     name_hits, name_total = h3_name_score(name_docs)
-    round_rates = [
-        f"round {i + 1}: {round_flagged[i]}/{round_denom[i]} ({round_flagged[i] / round_denom[i] * 100:.1f}%)"
-        if round_denom[i]
-        else f"round {i + 1}: -"
-        for i in range(max_rounds)
-    ]
-    ratios = {
-        c: (
-            f"{confidence_flagged[c]}/{completed} ({confidence_flagged[c] / completed * 100:.1f}%)"
-            if completed
-            else "-"
-        )
-        for c in ("high", "medium", "low")
-    }
+    round_rates = [f"round {i + 1}: {_rate(round_flagged[i], round_denom[i])}" for i in range(max_rounds)]
+    ratios = {c: _rate(confidence_flagged[c], completed) for c in ("high", "medium", "low")}
     lines = [
         "# Channel translation quality report",
         "",
@@ -575,22 +567,18 @@ def cmd_report(args) -> int:
         f"- Actually reviewed (semantic completed): {completed}",
         f"- Unreviewable: {unreviewable}",
         f"- Semantic issue rate by round: {'; '.join(round_rates) or '-'}",
-        f"- Stable semantic issue rate (>= {stable_n} rounds): {stable}/{completed} ({stable / completed * 100:.1f}%)"
-        if completed and stable_n
-        else f"- Stable semantic issue rate (>= {stable_n} rounds): -",
-        f"- Posts with semantic issue by confidence: high {ratios['high']}, medium {ratios['medium']}, low {ratios['low']}",
-        f"- Semantic issue categories: {dict(categories.most_common()) or 'none'}",
+        f"- Stable semantic issue rate (>= {stable_n} rounds): {_rate(stable, completed) if stable_n else '-'}",
+        f"- Posts with semantic issue by confidence (round 1): high {ratios['high']}, medium {ratios['medium']}, low {ratios['low']}",
+        f"- Semantic issue categories (round 1): {dict(categories.most_common()) or 'none'}",
         f"- Term-review verdicts (official_terms >= 1, n={term_by_tag[True][2]}): {dict(term_by_tag[True][0].most_common()) or 'none'}; verified total: {term_by_tag[True][1]}",
         f"- Term-review verdicts (official_terms = 0, n={term_by_tag[False][2]}): {dict(term_by_tag[False][0].most_common()) or 'none'}; verified total: {term_by_tag[False][1]}",
         f"- Term-review verdicts (official_terms unknown, n={term_by_tag[None][2]}): {dict(term_by_tag[None][0].most_common()) or 'none'}; verified total: {term_by_tag[None][1]}",
-        f"- Term-review evaluable findings (excluding no_target_region/ordinary_word): {sum(c for counter, _, _ in term_by_tag.values() for (_, r), c in counter.items() if r not in ('no_target_region', 'ordinary_word'))}",
+        f"- Term-review evaluable findings (excluding not_evaluated findings): {sum(c for counter, _, _ in term_by_tag.values() for (v, _), c in counter.items() if v != 'not_evaluated')}",
         f"- Term-track not-evaluable rows (all findings no_target_region): {term_not_evaluable}",
     ]
     if any(s.get("origin") == "corpus" for s, _ in joined):
         lines.append(
-            f"- Corpus deterministic: omissions={corpus_omissions} over {corpus_term_rows} term-evaluable corpus rows; dictionary-reference disagreements={corpus_disagreements} (not scored); H3 name score: {name_hits}/{name_total} ({name_hits / name_total * 100:.1f}%)"
-            if name_total
-            else f"- Corpus deterministic: omissions={corpus_omissions} over {corpus_term_rows} term-evaluable corpus rows; dictionary-reference disagreements={corpus_disagreements} (not scored); H3 name score: -"
+            f"- Corpus deterministic: omissions={corpus_omissions} over {corpus_term_rows} term-evaluable corpus rows; dictionary-reference disagreements={corpus_disagreements} (not scored); H3 name score: {_rate(name_hits, name_total)}"
         )
     lines += ["", "Latency ms (sample `latency_ms`; production=delivery gap, history=translate time):"]
     for origin in sorted(latencies):
