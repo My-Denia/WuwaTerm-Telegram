@@ -53,24 +53,6 @@ def _stdlib_final_version_key(version: str) -> tuple[int, tuple[int, ...], int]:
     return (epoch, tuple(parts), post)
 
 
-def parse_version_tuple(version: str) -> tuple[int, int, int]:
-    """Extract the (major, minor, patch) numeric tuple of a final PEP 440 version."""
-    _epoch, parts, _post = _stdlib_final_version_key(version)
-    return (parts[0], parts[1], parts[2])
-
-
-def _version_at_least(version: str, minimum: str) -> bool:
-    if _Version is not None:
-        try:
-            return _Version(version) >= _Version(minimum)
-        except _InvalidVersion:
-            return False
-    try:
-        return _stdlib_final_version_key(version) >= _stdlib_final_version_key(minimum)
-    except ValueError:
-        return False
-
-
 def is_compatible_core_version(
     version: str,
     *,
