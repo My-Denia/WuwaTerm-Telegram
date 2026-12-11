@@ -180,7 +180,7 @@ def cmd_ingest(args) -> int:
     for path in files:
         for document in _read_jsonl(path):
             source = str(document.get("source", ""))
-            # Review pairs cap both sides at SEGMENT_LIMIT; measured zh->en expansion was 3.35 median / 4.14 max (21 chunks), so 400*4.14<1800. Paragraph-count chunking cannot help single-paragraph rows. Reuse production classification (length gate lifted for whole documents).
+            # Size zh->en chunks so the translation fits SEGMENT_LIMIT (measurement in README); the length gate is lifted only to read the production direction of the whole document.
             classified = _classify_history_post(source, text_limit=len(source))
             limit = int(SEGMENT_LIMIT // 4.5) if classified and classified[4] == "to_en" else SEGMENT_LIMIT
             for index, chunk in enumerate(chunk_source(source, limit)):
@@ -559,7 +559,7 @@ def cmd_report(args) -> int:
         f"- Judged (paired): {len(joined)} ({dict(Counter(str(s.get('origin')) for s, _ in joined)) or 'none'})",
         f"- Unprocessed: {len(samples) - len(joined)}",
         f"- Actually reviewed (semantic completed): {completed}",
-        f"- Unreviewable: {unreviewable} (no ready pair: {unreviewable_by_reason.get('no ready pair', 0)}; more than 12 ready pairs: {unreviewable_by_reason.get('more than 12 ready pairs', 0)}; unknown: {unreviewable_by_reason.get('unknown', 0)})",
+        f"- Unreviewable: {unreviewable} ({dict(unreviewable_by_reason.most_common()) or 'none'})",
         f"- Semantic issue rate by round: {'; '.join(round_rates) or '-'}",
         f"- Stable semantic issue rate (>= {stable_n} rounds): {_rate(stable, completed) if stable_n else '-'}",
         f"- Posts with semantic issue by confidence (first completed round): high {ratios['high']}, medium {ratios['medium']}, low {ratios['low']}",
