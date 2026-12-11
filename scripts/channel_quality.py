@@ -13,7 +13,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from wuwaterm.segmentation import SEGMENT_LIMIT
+from wuwaterm.segmentation import SEGMENT_LIMIT, segment_text
 
 SCHEMA = "channel-sample-v1"
 PEAK_WINDOWS = ((1, 4), (6, 10))  # UTC hours Mon-Fri, DeepSeek peak
@@ -60,28 +60,8 @@ def _ensure_src() -> None:
 
 
 def chunk_source(source: str, limit: int = SEGMENT_LIMIT) -> list[str]:
-    """Greedily pack paragraphs into chunks of at most ``limit`` chars."""
-    chunks: list[str] = []
-    current = ""
-    for paragraph in source.split("\n\n"):
-        if not paragraph.strip():
-            continue
-        while len(paragraph) > limit:
-            if current:
-                chunks.append(current)
-                current = ""
-            chunks.append(paragraph[:limit])
-            paragraph = paragraph[limit:]
-        if not current:
-            current = paragraph
-        elif len(current) + 2 + len(paragraph) <= limit:
-            current += "\n\n" + paragraph
-        else:
-            chunks.append(current)
-            current = paragraph
-    if current:
-        chunks.append(current)
-    return chunks
+    """Pack paragraphs/sentences into chunks of at most ``limit`` chars (Core segmentation cuts oversize paragraphs at sentence boundaries)."""
+    return [chunk for chunk in (source[s.start : s.end].strip() for s in segment_text(source, limit)) if chunk]
 
 
 def reference_gated_conflicts(findings, reference: str, direction: str = "en") -> tuple[int, int]:
@@ -159,7 +139,7 @@ def make_backend(data_dir: Path):  # mirrors Core API's translator (terms.db + o
     return LocalCoreBackend(service, translator), translator
 
 
-def _classify_history_post(text: str):
+def _classify_history_post(text: str, text_limit: int | None = None):
     """Production preprocessing + classification via channel._classify_post."""
     _ensure_src()
     from html import escape
@@ -168,7 +148,7 @@ def _classify_history_post(text: str):
     from wuwaterm_telegram.channel import _classify_post
     from wuwaterm_telegram.telegram_html import normalize_telegram_html
 
-    config = BotConfig()
+    config = BotConfig() if text_limit is None else BotConfig(channel_text_limit=text_limit)
     state = SimpleNamespace(
         raw_plain=text,
         raw_html=normalize_telegram_html(escape(text)),
@@ -199,7 +179,11 @@ def cmd_ingest(args) -> int:
     rows: list[dict] = []
     for path in files:
         for document in _read_jsonl(path):
-            for index, chunk in enumerate(chunk_source(str(document.get("source", "")))):
+            source = str(document.get("source", ""))
+            # Size zh->en chunks so the translation fits SEGMENT_LIMIT (measurement in README); the length gate is lifted only to read the production direction of the whole document.
+            classified = _classify_history_post(source, text_limit=len(source))
+            limit = int(SEGMENT_LIMIT // 4.5) if classified and classified[4] == "to_en" else SEGMENT_LIMIT
+            for index, chunk in enumerate(chunk_source(source, limit)):
                 rows.append(
                     {
                         "id": f"{document['id']}#{index}",
@@ -403,7 +387,14 @@ async def _judge_async(args) -> int:
             direction = "zh" if sample.get("direction") == "to_zh" else "en"
             rounds, stop_code = [], None
             ready = [p for p in review_backend.plan_pairs(source, target) if p.status == PAIR_READY]
-            unreviewable = not ready or len(ready) > MAX_REVIEW_PAIRS
+            unreviewable_reason = (
+                "no ready pair"
+                if not ready
+                else f"more than {MAX_REVIEW_PAIRS} ready pairs"
+                if len(ready) > MAX_REVIEW_PAIRS
+                else None
+            )
+            unreviewable = unreviewable_reason is not None
             for round_no in range(0 if unreviewable else args.rounds):
                 started = time.monotonic()
                 report = await run_review(review_backend, source, target, direction)
@@ -466,6 +457,7 @@ async def _judge_async(args) -> int:
                     "corpus_omissions": omissions,
                     "corpus_dict_ref_disagreements": disagreements,
                     "unreviewable": unreviewable,
+                    "unreviewable_reason": unreviewable_reason,
                 },
             )
             done += not unreviewable
@@ -512,10 +504,12 @@ def cmd_report(args) -> int:
     stable_counts, ranked_scores = {}, {}
     name_docs = []
     unknown_latency = completed = unreviewable = 0
+    unreviewable_by_reason = Counter()
     corpus_omissions = corpus_disagreements = term_not_evaluable = corpus_term_rows = 0
     for sample, row in joined:
         if row.get("unreviewable"):
             unreviewable += 1
+            unreviewable_by_reason[str(row.get("unreviewable_reason") or "unknown")] += 1
             continue
         rounds = row.get("rounds") or []
         first = rounds[0] if rounds else {}
@@ -565,7 +559,7 @@ def cmd_report(args) -> int:
         f"- Judged (paired): {len(joined)} ({dict(Counter(str(s.get('origin')) for s, _ in joined)) or 'none'})",
         f"- Unprocessed: {len(samples) - len(joined)}",
         f"- Actually reviewed (semantic completed): {completed}",
-        f"- Unreviewable: {unreviewable}",
+        f"- Unreviewable: {unreviewable} ({dict(unreviewable_by_reason.most_common()) or 'none'})",
         f"- Semantic issue rate by round: {'; '.join(round_rates) or '-'}",
         f"- Stable semantic issue rate (>= {stable_n} rounds): {_rate(stable, completed) if stable_n else '-'}",
         f"- Posts with semantic issue by confidence (first completed round): high {ratios['high']}, medium {ratios['medium']}, low {ratios['low']}",
