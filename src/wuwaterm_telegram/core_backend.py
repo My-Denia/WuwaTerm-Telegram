@@ -386,7 +386,7 @@ class LocalCoreBackend:
                 score=float(item.score),
                 reason=str(item.reason),
             )
-            for item in result.matches
+            for item in result.candidates
         ]
 
     async def lookup_exact(
