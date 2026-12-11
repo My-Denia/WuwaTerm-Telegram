@@ -144,17 +144,22 @@ An optional `WUWATERM_SOURCE_REVISION` build argument may be supplied as a full 
 
 ## Channel quality sampling
 
-`scripts/channel_quality.py` is an offline operations tool for evaluating production channel translation accuracy and latency. It fetches the channel's public web-preview history, keeps posts hitting at least 2 distinct official terms (deterministic, no LLM), translates them through the same `CoreBackend.translate_text` path as production, and `judge` applies the same deterministic filter before judging `channel-sample-v1` samples from either history or production with `term_review`, `check_structure`, then `semantic_review`. This is not the retired offline research harness removed from Core in #415: there is no separate benchmark corpus or judge prompt — sampling targets live production traffic through the existing Core abstraction, using `LocalCoreBackend` over a copied `terms.db`/`knowledge.db`.
+`scripts/channel_quality.py` is an offline operations tool with two evaluation lines sharing the production translation and review paths (`LocalCoreBackend` over a copied `terms.db`/`knowledge.db`):
+
+- **Production line**: seed channel posts from `posts.jsonl` in the data directory and delivered production samples, with no reference translation. `filter` keeps seed posts with at least 1 distinct production-locked term or reference (deterministic, via the translator's `lock_terms`), `translate` runs the production channel input path, and `judge` applies that filter and reviews each sample with the dictionary and semantic tracks (`--rounds` repetitions; the report gives per-round and stable issue rates).
+- **Corpus accuracy line**: documents with official references (sets A, H3 and N) and community posts (set B), ingested from a private corpus directory passed with `--corpus-dir`. `ingest` greedily packs each document's paragraphs into posts of at most `channel_text_limit` chars; `translate` and `judge` then run as above, and `judge` additionally records reference-gated deterministic checks (a dictionary conflict counts as an omission only when the official form appears in the full reference) and the H3 name score. Corpus reports print only ids and counts, never document text.
+
+Keep the corpus directory outside every repository worktree; no corpus path is hard-coded in the tool. Samples use the `channel-sample-v1` schema with `origin` set to `history`, `production` or `corpus`; corpus rows also carry `reference` and `names`, and production rows carry both as null.
 
 ```sh
-python scripts/channel_quality.py --data-dir data/channel-quality fetch --channel <username>
 python scripts/channel_quality.py --data-dir data/channel-quality filter
+python scripts/channel_quality.py --data-dir data/channel-quality ingest --corpus-dir <corpus-dir>
 python scripts/channel_quality.py --data-dir data/channel-quality translate --limit 50
-python scripts/channel_quality.py --data-dir data/channel-quality judge --limit 50
+python scripts/channel_quality.py --data-dir data/channel-quality judge --limit 50 --rounds 3
 python scripts/channel_quality.py --data-dir data/channel-quality report
 ```
 
-Copy the production databases into the data directory first; the channel username is only a CLI argument. All posts, samples, judgments and reports stay under `--data-dir` (`data/` is gitignored) and are never committed. `translate`/`judge` refuse to start during DeepSeek peak hours (Mon–Fri 01:00–04:00 and 06:00–10:00 UTC) unless `--allow-peak` is passed, and `judge` needs `WUWATERM_SEMANTIC_REVIEW_ENABLED=1` with the usual `WUWATERM_OPENAI_*` settings. 网关要求额外请求头时，把 `WUWATERM_OPENAI_BASE_URL` 指向本地转发 adapter。
+Copy the production databases into the data directory first. All posts, corpus rows, samples, judgments and reports stay under `--data-dir` (`data/` is gitignored) and are never committed. `translate`/`judge` refuse to start during DeepSeek peak hours (Mon–Fri 01:00–04:00 and 06:00–10:00 UTC) unless `--allow-peak` is passed, and `judge` needs `WUWATERM_SEMANTIC_REVIEW_ENABLED=1` with the usual `WUWATERM_OPENAI_*` settings. If your gateway needs extra request headers, point `WUWATERM_OPENAI_BASE_URL` at a local forwarding proxy.
 
 ## Dependency audit
 
