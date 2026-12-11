@@ -373,7 +373,7 @@ def test_long_html_output_preserves_balanced_html_across_multiple_chunks(
     part2 = "Second translated section. " * 100
 
     async def fake_translate_protected_async(
-        self, protected, *, to_chinese=False, before_llm_call=None, execution_budget=None
+        self, protected, *, to_chinese=False, before_llm_call=None, execution_budget=None, context=None
     ):
         if before_llm_call is not None:
             before_llm_call()
@@ -418,7 +418,7 @@ def test_channel_blocks_leaked_placeholder_and_enqueues_for_recovery(
     monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
 
     async def fake_translate_protected_async(
-        self, protected, *, to_chinese=False, before_llm_call=None, execution_budget=None
+        self, protected, *, to_chinese=False, before_llm_call=None, execution_budget=None, context=None
     ):
         if before_llm_call is not None:
             before_llm_call()
@@ -618,7 +618,7 @@ def test_channel_queue_recovers_post_after_transient_llm_failure_and_reports_sta
     attempts = [0]
 
     async def flaky_protected(
-        self, protected, *, to_chinese=False, before_llm_call=None, execution_budget=None
+        self, protected, *, to_chinese=False, before_llm_call=None, execution_budget=None, context=None
     ):
         if before_llm_call is not None:
             before_llm_call()
@@ -858,7 +858,7 @@ def test_channel_enqueues_core_016_transient_transport_reasons(
     monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
 
     async def failing_protected(
-        self, protected, *, to_chinese=False, before_llm_call=None, execution_budget=None
+        self, protected, *, to_chinese=False, before_llm_call=None, execution_budget=None, context=None
     ):
         if before_llm_call is not None:
             before_llm_call()
@@ -984,11 +984,6 @@ def test_channel_queue_separates_post_max_age_from_queue_ttl_and_enforces_inflig
 def test_long_html_post_recovers_segment_integrity_via_plain_fallback_and_keeps_blank_lines(
     monkeypatch, sample_db
 ):
-    from wuwaterm_telegram.telegram_html import translator_supports_protected_context
-
-    # Core's SentenceTranslator.translate_protected_async declares context.
-    assert translator_supports_protected_context(SentenceTranslator(sample_db)) is True
-
     monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
     monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
@@ -997,7 +992,7 @@ def test_long_html_post_recovers_segment_integrity_via_plain_fallback_and_keeps_
     fallback_contexts: list[TranslationContext | None] = []
 
     async def fake_translate_protected_async(
-        self, protected, *, to_chinese=False, before_llm_call=None, execution_budget=None
+        self, protected, *, to_chinese=False, before_llm_call=None, execution_budget=None, context=None
     ):
         if before_llm_call is not None:
             before_llm_call()
@@ -1069,7 +1064,7 @@ def test_subsequent_html_chunk_badrequest_rechecks_delivery_gate_before_plain_fa
     part2 = "Chunk two text. " * 140
 
     async def fake_protected(
-        self, protected, *, to_chinese=False, before_llm_call=None, execution_budget=None
+        self, protected, *, to_chinese=False, before_llm_call=None, execution_budget=None, context=None
     ):
         if before_llm_call is not None:
             before_llm_call()
@@ -1378,7 +1373,7 @@ def test_long_html_spanning_tag_preserves_inner_blank_line_at_split_boundary(
     call_idx = [0]
 
     async def stripping_protected(
-        self, protected, *, to_chinese=False, before_llm_call=None, execution_budget=None
+        self, protected, *, to_chinese=False, before_llm_call=None, execution_budget=None, context=None
     ):
         if before_llm_call is not None:
             before_llm_call()
@@ -1881,7 +1876,7 @@ def test_t2_persist_failure_blocks_all_delivery_paths_without_calling_bot_api(
     fail_persist[0] = False
 
     async def fake_protected(
-        self, protected, *, to_chinese=False, before_llm_call=None, execution_budget=None
+        self, protected, *, to_chinese=False, before_llm_call=None, execution_budget=None, context=None
     ):
         if before_llm_call is not None:
             before_llm_call()

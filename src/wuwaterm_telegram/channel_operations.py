@@ -7,10 +7,9 @@ process memory: it is never sent to WuwaTerm Core and never persisted to disk.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import hashlib
 import json
-import logging
 import secrets
 import time
 from typing import Callable, Literal
@@ -18,7 +17,6 @@ from typing import Callable, Literal
 from wuwaterm.application import OperationExecutionBudget
 
 
-LOGGER = logging.getLogger(__name__)
 CHANNEL_OPERATIONS_KEY = "wuwaterm_channel_operations"
 
 ChannelOperationKind = Literal["original", "edit", "resume"]
@@ -40,127 +38,23 @@ def compute_content_key(plain: str, html_text: str | None) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-_BASE_HAS_CANCEL_CALLBACKS = callable(
-    getattr(OperationExecutionBudget, "add_cancel_callback", None)
-)
-
-
 @dataclass
 class ChannelOperationBudget(OperationExecutionBudget):
-    """``OperationExecutionBudget`` subclass with synchronous cancel callbacks.
+    """``OperationExecutionBudget`` that fires cancel callbacks strictly once.
 
-    Delegates to ``OperationExecutionBudget``'s native callback list on Core
-    versions that provide ``add_cancel_callback`` (avoiding duplicate
-    invocation), and maintains a separate fallback list on Core 0.16.x.
+    Core's native ``add_cancel_callback`` (present since Core 0.17.0)
+    owns registration and dispatch; this subclass only guards
+    ``cancel`` so a second cancel does not re-invoke the callbacks.
     """
-
-    _tg_cancel_callbacks: list[Callable[[], None]] = field(
-        default_factory=list, init=False, repr=False, compare=False
-    )
 
     @property
     def cancel_callback_count(self) -> int:
-        if _BASE_HAS_CANCEL_CALLBACKS:
-            return len(getattr(self, "_cancel_callbacks", ()))
-        return len(self._tg_cancel_callbacks)
-
-    def add_cancel_callback(
-        self, callback: Callable[[], None]
-    ) -> Callable[[], None]:
-        if self.is_cancelled:
-            _invoke_cancel_callback(callback)
-            return _noop_unsubscribe
-        if _BASE_HAS_CANCEL_CALLBACKS:
-            return super().add_cancel_callback(callback)  # type: ignore[misc]
-        self._tg_cancel_callbacks.append(callback)
-
-        def _unsubscribe() -> None:
-            self.remove_cancel_callback(callback)
-
-        return _unsubscribe
-
-    def remove_cancel_callback(self, callback: Callable[[], None]) -> None:
-        if _BASE_HAS_CANCEL_CALLBACKS:
-            callbacks = getattr(self, "_cancel_callbacks", None)
-            if isinstance(callbacks, list):
-                try:
-                    callbacks.remove(callback)
-                except ValueError:
-                    pass
-            return
-        try:
-            self._tg_cancel_callbacks.remove(callback)
-        except ValueError:
-            pass
+        return len(getattr(self, "_cancel_callbacks", ()))
 
     def cancel(self, reason: str | None = None) -> None:
-        was_cancelled = self.is_cancelled
-        if _BASE_HAS_CANCEL_CALLBACKS:
-            if was_cancelled:
-                return
-            super().cancel(reason)
+        if self.is_cancelled:
             return
         super().cancel(reason)
-        if was_cancelled:
-            return
-        for callback in list(self._tg_cancel_callbacks):
-            _invoke_cancel_callback(callback)
-
-
-def _noop_unsubscribe() -> None:
-    return None
-
-
-def _invoke_cancel_callback(callback: Callable[[], None]) -> None:
-    try:
-        callback()
-    except Exception:  # noqa: BLE001 - never let one callback break cancellation
-        LOGGER.debug("execution budget cancel callback raised", exc_info=True)
-
-
-def add_budget_cancel_callback(
-    budget: OperationExecutionBudget,
-    callback: Callable[[], None],
-) -> Callable[[], None]:
-    """Subscribe to cooperative cancellation on any ``OperationExecutionBudget``.
-
-    Works natively with ``ChannelOperationBudget`` and also supports plain
-    Core ``OperationExecutionBudget`` instances passed directly to backends.
-    """
-    add_fn = getattr(budget, "add_cancel_callback", None)
-    if callable(add_fn):
-        return add_fn(callback)
-    if budget.is_cancelled:
-        _invoke_cancel_callback(callback)
-        return _noop_unsubscribe
-
-    callbacks: list[Callable[[], None]] | None = getattr(
-        budget, "_tg_cancel_callbacks", None
-    )
-    if callbacks is None:
-        callbacks = []
-        setattr(budget, "_tg_cancel_callbacks", callbacks)
-        orig_cancel = budget.cancel
-
-        def _wrapped_cancel(reason: str | None = None) -> None:
-            was_cancelled = budget.is_cancelled
-            orig_cancel(reason)
-            if was_cancelled:
-                return
-            for cb in list(callbacks):
-                _invoke_cancel_callback(cb)
-
-        setattr(budget, "cancel", _wrapped_cancel)
-
-    callbacks.append(callback)
-
-    def _unsubscribe() -> None:
-        try:
-            callbacks.remove(callback)
-        except ValueError:
-            pass
-
-    return _unsubscribe
 
 
 @dataclass
