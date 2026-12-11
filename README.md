@@ -62,7 +62,7 @@ Set the environment variables needed by your deployment using [the example](depl
 
 ```sh
 # Pure HTTP Core mode (recommended; no local terms.db required):
-WUWATERM_CORE_MODE=http WUWATERM_CORE_API_URL=http://127.0.0.1:8000 \
+WUWATERM_CORE_MODE=http WUWATERM_CORE_API_URL=http://127.0.0.1:8788 \
   WUWATERM_STATE_DIR=state .venv/bin/wuwaterm-telegram
 
 # Legacy embedded local-DB fallback:
