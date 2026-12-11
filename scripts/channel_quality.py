@@ -1,287 +1,354 @@
 #!/usr/bin/env python3
-"""Offline channel-translation quality sampling (operations tool).
-Fetches a channel's web-preview history, keeps posts hitting enough distinct
-official terms, translates them via the production ``CoreBackend`` path,
-judges samples (term/structure checks + ``semantic_review``), and writes a
-markdown report. Corpora stay in ``--data-dir``; the username is CLI-only.
-Backend: ``LocalCoreBackend`` over a copied production DB — same protocol as
-production HttpCoreBackend, without a second local API process. LLM config
-comes from the environment only (``WUWATERM_OPENAI_*``; judge also needs
-``WUWATERM_SEMANTIC_REVIEW_ENABLED=1``).
-"""
+"""Offline channel-translation quality evaluation (operations tool). Two lines share production paths: production/seed samples (no reference) and corpus samples from a private directory outside every worktree (plus reference-gated deterministic checks). Samples and reports stay in ``--data-dir``; LLM config comes from ``WUWATERM_OPENAI_*``."""
+
 from __future__ import annotations
 import argparse
 import asyncio
 import json
 import math
 import os
-import re
 import sys
 import time
-import urllib.request
 from collections import Counter
 from datetime import datetime, timezone
-from html.parser import HTMLParser
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from wuwaterm.segmentation import SEGMENT_LIMIT
+
 SCHEMA = "channel-sample-v1"
-DEFAULT_MIN_TERMS = 2
 PEAK_WINDOWS = ((1, 4), (6, 10))  # UTC hours Mon-Fri, DeepSeek peak
-QUOTA_MARKERS = ("429", "rate_limit", "rate_limited", "usage", "quota", "budget_exhausted", "llm_budget")
-_CJK_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]+")
-_WORD_RE = re.compile(r"[A-Za-z][A-Za-z'\-]*")
-_UA = "Mozilla/5.0 (X11; Linux x86_64) WuwaTerm-ChannelQuality/1.0"
-def _limitations() -> str:
-    model = os.getenv("WUWATERM_OPENAI_MODEL", "").strip() or "not configured (WUWATERM_OPENAI_MODEL unset)"
-    return (
-        f"Limitations: the model configured here (WUWATERM_OPENAI_MODEL={model}) serves both "
-        "history translation and semantic review, while production uses the production "
-        "gateway's model, which may differ; when both are DeepSeek models, semantic "
-        "review has a self-evaluation bias.")
+
+
+def _limitations(sample_rows, judgment_rows) -> str:
+    translate_models = sorted({str(r.get("model")) for r in sample_rows if r.get("model")})
+    judge_models = sorted({str(r.get("model")) for r in judgment_rows if r.get("model")})
+    return f"Limitations: translate model(s): {', '.join(translate_models) or 'not recorded'}; judge model(s): {', '.join(judge_models) or 'not recorded'}; when both tracks use the same model, semantic review has a self-evaluation bias, and production may use a different gateway model."
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _read_jsonl(path: Path) -> list[dict]:
     rows = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
     return [json.loads(line) for line in rows if line.strip()]
+
+
 def _append_jsonl(path: Path, row: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
 def _guard_peak(allow_peak: bool) -> None:
     now = datetime.now(timezone.utc)
     if now.weekday() < 5 and any(lo <= now.hour < hi for lo, hi in PEAK_WINDOWS) and not allow_peak:
         raise SystemExit("DeepSeek peak (Mon-Fri 01:00-04:00, 06:00-10:00 UTC): refusing; use --allow-peak")
-def _quota_like(exc: BaseException) -> bool:
-    text = f"{getattr(exc, 'code', '')} {exc}".lower()
-    return any(m in text for m in QUOTA_MARKERS)
-def _cjk(text: str) -> int:
-    return sum(1 for ch in text if "\u3400" <= ch <= "\u9fff" or "\uf900" <= ch <= "\ufaff")
-def _target_lang(sample: dict) -> str:
-    return "zh" if sample.get("direction") == "to_zh" else "en"
+
+
 def _bot_version() -> str:
     try:
         return version("wuwaterm-telegram")
     except PackageNotFoundError:
         return "unknown"
-def _summary(text: object, width: int = 90) -> str:
-    return " ".join(str(text).split())[:width]
-class _PreviewParser(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.posts: list[dict] = []
-        self._stack: list[tuple[str, str]] = []
-        self._post: dict | None = None
-        self._parts: list[str] = []
-    def _in_text(self) -> bool:
-        return any(kind == "text" for _, kind in self._stack)
-    def handle_starttag(self, tag, attrs):
-        attr = dict(attrs)
-        kind = "other"
-        if tag == "div" and attr.get("data-post"):
-            kind = "post"
-            self._post = {"post_id": int(attr["data-post"].rsplit("/", 1)[-1]), "post_date": None}
-            self._parts = []
-        elif self._post is not None and "tgme_widget_message_text" in (attr.get("class") or "").split():
-            kind = "text"
-        if tag == "time" and self._post is not None and attr.get("datetime"):
-            self._post["post_date"] = attr["datetime"]
-        if self._in_text() and (tag == "br" or (tag in ("p", "div") and self._parts)):
-            self._parts.append("\n")
-        self._stack.append((tag, kind))
-    def handle_endtag(self, tag):
-        kind = next((k for t, k in reversed(self._stack) if t == tag), "other")
-        for index in range(len(self._stack) - 1, -1, -1):
-            if self._stack[index][0] == tag:
-                del self._stack[index:]
-                break
-        if self._in_text() and tag in ("p", "div"):
-            self._parts.append("\n")
-        if kind in ("text", "post") and self._post is not None:
-            if kind == "text":
-                self._parts.append("\n")
-            else:
-                text = re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]+\n", "\n", "".join(self._parts))).strip()
-                if text:
-                    self._post["text"] = text
-                    self.posts.append(self._post)
-                self._post, self._parts = None, []
-    def handle_data(self, data):
-        if self._in_text():
-            self._parts.append(data)
-def parse_posts_html(html: str) -> list[dict]:
-    parser = _PreviewParser()
-    parser.feed(html)
-    return parser.posts
-def _fetch_page(url: str) -> str:
-    request = urllib.request.Request(url, headers={"User-Agent": _UA})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return response.read().decode("utf-8", "replace")
-def cmd_fetch(args) -> int:
-    # Full walk every run: pages ascend by id and carry no pinned markers, so
-    # the next cursor is simply this page's smallest id below the current one.
-    fetched: dict[int, dict] = {}
-    before: int | None = None
-    first = True
-    while True:
-        if not first:
-            time.sleep(1.5)
-        first = False
-        url = f"https://t.me/s/{args.channel}" + (f"?before={before}" if before else "")
-        page = parse_posts_html(_fetch_page(url))
-        if not page:
-            break
-        for post in page:
-            fetched[int(post["post_id"])] = post
-        smaller = [int(p["post_id"]) for p in page if before is None or int(p["post_id"]) < before]
-        if not smaller:
-            break
-        before = min(smaller)
-    out_path = args.data_dir / "posts.jsonl"
-    merged = {int(r["post_id"]): r for r in _read_jsonl(out_path)}
-    merged.update(fetched)  # latest fetched text wins (posts may be edited)
-    rows = [merged[pid] for pid in sorted(merged)]
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
-    print(f"fetched {len(fetched)} posts this run; total: {len(rows)}")
-    return 0
-def make_backend(data_dir: Path):  # same construction as bot.py local mode
+
+
+def _ensure_src() -> None:
     src = Path(__file__).resolve().parent.parent / "src"
     if src.is_dir() and str(src) not in sys.path:
         sys.path.insert(0, str(src))
+
+
+def chunk_source(source: str, limit: int = SEGMENT_LIMIT) -> list[str]:
+    """Greedily pack paragraphs into chunks of at most ``limit`` chars."""
+    chunks: list[str] = []
+    current = ""
+    for paragraph in source.split("\n\n"):
+        if not paragraph.strip():
+            continue
+        while len(paragraph) > limit:
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(paragraph[:limit])
+            paragraph = paragraph[limit:]
+        if not current:
+            current = paragraph
+        elif len(current) + 2 + len(paragraph) <= limit:
+            current += "\n\n" + paragraph
+        else:
+            chunks.append(current)
+            current = paragraph
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def reference_gated_conflicts(findings, reference: str, direction: str = "en") -> tuple[int, int]:
+    """(omissions, disagreements): a conflict is an omission only when the official target form appears in the full reference; other verdicts never count."""
+    omissions = disagreements = 0
+    for finding in findings or []:
+        if finding.get("verdict") != "confirmed_conflict":
+            continue
+        index = 0 if direction == "zh" else 1
+        official = [str(c[index]) for c in finding.get("candidates") or [] if len(c) > index]
+        if reference and any(form and form in reference for form in official):
+            omissions += 1
+        else:
+            disagreements += 1
+    return omissions, disagreements
+
+
+def name_counts(source: str, translation: str, names, direction: str) -> list[dict]:
+    """Per-name counts for one direction ("en" = zh->en, "zh" = en->zh); spellings of a name merge by summing."""
+    details = []
+    for name in names or []:
+        zh = str(name.get("zh", ""))
+        en_forms = name.get("en") or []
+        en_forms = [str(f) for f in ([en_forms] if isinstance(en_forms, str) else en_forms) if f]
+        if direction == "zh":
+            src_forms, tgt_forms = en_forms, [zh] if zh else []
+        else:
+            src_forms, tgt_forms = [zh] if zh else [], en_forms
+        details.append(
+            {
+                "zh": zh,
+                "source": sum(source.count(f) for f in src_forms),
+                "translation": sum(translation.count(f) for f in tgt_forms),
+            }
+        )
+    return details
+
+
+def h3_name_score(documents) -> tuple[int, int]:
+    """(hits, total) over (source, translation, names, direction) documents: per name, min(source count, translation count)."""
+    hits = total = 0
+    for source, translation, names, direction in documents:
+        for detail in name_counts(source, translation, names, direction):
+            hits += min(detail["source"], detail["translation"])
+            total += detail["source"]
+    return hits, total
+
+
+def _official_hits(translator, text: str) -> set[tuple[str, str]]:
+    locked = translator.lock_terms(text)
+    return {(zh, en) for _, zh, en in locked.locks}
+
+
+def make_backend(data_dir: Path):  # mirrors Core API's translator (terms.db + optional knowledge.db)
+    _ensure_src()
     from wuwaterm.application import build_term_service, build_translator
+    from wuwaterm_api.settings import ApiSettings
     from wuwaterm_telegram.core_backend import LocalCoreBackend
+
     db_path = data_dir / "terms.db"
     if not db_path.exists():
         raise SystemExit(f"missing terms database: {db_path}")
     service = build_term_service(db_path)
     knowledge = data_dir / "knowledge.db"
-    translator = build_translator(db_path, service=service, knowledge_db_path=knowledge if knowledge.exists() else None)
-    return LocalCoreBackend(service, translator)
-def _candidates(text: str) -> set[str]:
-    seen: set[str] = set()
-    for run in _CJK_RE.findall(text):
-        for size in (2, 3, 4, 5, 6):
-            for i in range(len(run) - size + 1):
-                seen.add(run[i:i + size].casefold())
-    words = _WORD_RE.findall(text)
-    seen.update(w.casefold() for w in words if len(w) >= 2)
-    for size in (2, 3):
-        for i in range(len(words) - size + 1):
-            seen.add(" ".join(words[i:i + size]).casefold())
-    return seen
-async def _official_hits(backend, text: str, cache: dict) -> set[tuple[str, str]]:
-    # lookup_exact (not the raw term list): exact official form per candidate.
-    # Distinct hits key on the (zh, en) pair reconstructed from the candidate.
-    hits: set[tuple[str, str]] = set()
-    for candidate in _candidates(text):
-        if candidate not in cache:
-            is_latin = not _cjk(candidate)
-            official = await backend.lookup_exact(candidate, to_chinese=is_latin)
-            key = ((official, candidate) if is_latin else (candidate, official.casefold())) if official else None
-            cache[candidate] = frozenset({key}) if key else frozenset()
-        hits.update(cache[candidate])
-    return hits
-async def _filter_async(args) -> int:
-    posts = _read_jsonl(args.data_dir / "posts.jsonl")
-    backend, cache = make_backend(args.data_dir), {}
-    kept, kept_ex, rej_ex, histogram = [], [], [], Counter()
-    try:
-        for post in posts:
-            hits = await _official_hits(backend, str(post.get("text", "")), cache)
-            histogram[min(len(hits), 9)] += 1
-            if len(hits) >= DEFAULT_MIN_TERMS:
-                kept.append(post)
-                if len(kept_ex) < 10:
-                    kept_ex.append(_summary(post.get("text", "")))
-            elif len(rej_ex) < 10:
-                rej_ex.append(_summary(post.get("text", "")))
-    finally:
-        await backend.aclose()
-    kept_path = args.data_dir / "kept.jsonl"
-    kept_path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in kept), encoding="utf-8")
-    print(f"total={len(posts)} kept={len(kept)} rejected={len(posts) - len(kept)} min_terms={DEFAULT_MIN_TERMS} lookups={len(cache)}")
-    print("hits histogram (9=>=9):", dict(sorted(histogram.items())))
-    print("kept examples:")
-    for line in kept_ex:
-        print(f"  + {line}")
-    print("rejected examples:")
-    for line in rej_ex:
-        print(f"  - {line}")
-    return 0
+    api = ApiSettings.from_env()
+    translator = build_translator(
+        db_path,
+        service=service,
+        timeout=api.llm_timeout_seconds,
+        max_concurrency=api.llm_max_concurrency,
+        max_transient_retries=api.llm_max_transient_retries,
+        en_zh_protocol=True,
+        knowledge_db_path=knowledge if knowledge.exists() else None,
+    )
+    return LocalCoreBackend(service, translator), translator
+
+
 def _classify_history_post(text: str):
-    """Production preprocessing + classification via channel._classify_post.
-    Returns (pipeline_plain, to_chinese, direction), or None when production skips."""
+    """Production preprocessing + classification via channel._classify_post."""
+    _ensure_src()
+    from html import escape
     from types import SimpleNamespace
     from wuwaterm_telegram.bot import BotConfig
     from wuwaterm_telegram.channel import _classify_post
+    from wuwaterm_telegram.telegram_html import normalize_telegram_html
+
     config = BotConfig()
-    state = SimpleNamespace(raw_plain=text, raw_html=None, had_raw_html=True, plain="", html_text=None,
-        pipeline_plain="", to_chinese=False, direction="unknown", config=config,
+    state = SimpleNamespace(
+        raw_plain=text,
+        raw_html=normalize_telegram_html(escape(text)),
+        had_raw_html=True,
+        plain="",
+        html_text=None,
+        pipeline_plain="",
+        to_chinese=False,
+        direction="unknown",
+        config=config,
         length_limit=config.channel_text_limit,
-        event=lambda *a, **k: None, exit=lambda *a, **k: object())
+        event=lambda *a, **k: None,
+        exit=lambda *a, **k: object(),
+    )
     if _classify_post(state) is not None:
         return None
-    return state.pipeline_plain, state.to_chinese, state.direction
+    runtime = SimpleNamespace(llm_calls_per_minute=config.channel_llm_calls_per_minute)
+    return state.pipeline_plain, state.html_text, runtime, state.to_chinese, state.direction
+
+
+def cmd_ingest(args) -> int:
+    _ensure_src()
+    out_path = args.data_dir / "corpus.jsonl"
+    files = sorted(args.corpus_dir.rglob("*.jsonl")) if args.corpus_dir.is_dir() else []
+    files = [p for p in files if p.resolve() != out_path.resolve()]
+    if not files:
+        raise SystemExit(f"no .jsonl corpus files under: {args.corpus_dir}")
+    rows: list[dict] = []
+    for path in files:
+        for document in _read_jsonl(path):
+            for index, chunk in enumerate(chunk_source(str(document.get("source", "")))):
+                rows.append(
+                    {
+                        "id": f"{document['id']}#{index}",
+                        "corpus_id": str(document["id"]),
+                        "set": document.get("set"),
+                        "level": document.get("level"),
+                        "source": chunk,
+                        "reference": document.get("reference"),
+                        "names": document.get("names"),
+                    }
+                )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    print(f"ingested documents={len({r['corpus_id'] for r in rows})} chunks={len(rows)} -> {out_path}")
+    return 0
+
+
+async def _translate_like_production(backend, plain: str, html_text: str, runtime, to_chinese: bool):
+    """Production path: plan via _plan_operation and call _translate_channel_input as in its call site."""
+    from wuwaterm.application import OperationExecutionBudget
+    from wuwaterm_telegram.channel import _plan_channel_calls, _translate_channel_input
+    from wuwaterm_telegram.telegram_html import strip_telegram_html
+
+    plan = _plan_channel_calls(runtime, plain, html_text)
+    budget = OperationExecutionBudget(
+        max_total_calls=plan.required_calls,
+        max_corrective_calls=plan.max_corrective_calls,
+        max_corrective_calls_per_segment=plan.max_corrective_per_segment,
+    )
+    with budget.activate():
+        text, parse_mode, mode = await _translate_channel_input(
+            None,
+            plain,
+            html_text,
+            to_chinese=to_chinese,
+            before_llm_call=lambda: None,
+            allow_plain_fallback=plan.allow_plain_fallback,
+            execution_budget=budget,
+            planned_html_segments=plan.html_segments,
+            planned_plain_segments=plan.plain_segments,
+            http_backend=backend,
+        )
+    return (strip_telegram_html(text) if parse_mode == "HTML" else text), mode
+
+
 async def _translate_async(args) -> int:
+    _ensure_src()
     _guard_peak(args.allow_peak)
-    posts = _read_jsonl(args.data_dir / "kept.jsonl")
+    from wuwaterm.application import LLMTranslationError
+    from wuwaterm_telegram.review_backend import STOP_CODES
+
+    posts = _read_jsonl(args.data_dir / "posts.jsonl")
+    corpus_rows = _read_jsonl(args.data_dir / "corpus.jsonl")
     out_path = args.data_dir / "samples.jsonl"
-    done_ids = {str(r["id"]) for r in _read_jsonl(out_path) if r.get("origin") == "history"}
+    done_ids = {str(r["id"]) for r in _read_jsonl(out_path) if r.get("id")}
     recent = sorted(posts, key=lambda r: int(r["post_id"]), reverse=True)
-    recent = recent[:args.limit] if args.limit is not None else recent
-    todo = [p for p in recent if f"post:{p['post_id']}" not in done_ids]
-    backend, translated, skipped, stopped_at = make_backend(args.data_dir), 0, 0, None
+    todo = [
+        {
+            "id": str(c["id"]),
+            "origin": "corpus",
+            "post_date": None,
+            "source_text": str(c.get("source", "")),
+            "reference": c.get("reference"),
+            "names": c.get("names"),
+            "corpus_id": c.get("corpus_id"),
+            "set": c.get("set"),
+            "level": c.get("level"),
+        }
+        for c in corpus_rows
+        if str(c["id"]) not in done_ids
+    ]
+    todo += [
+        {
+            "id": f"post:{p['post_id']}",
+            "origin": "history",
+            "post_date": p.get("post_date"),
+            "source_text": str(p.get("text", "")),
+            "reference": None,
+            "names": None,
+            "corpus_id": None,
+            "set": None,
+            "level": None,
+        }
+        for p in recent
+        if f"post:{p['post_id']}" not in done_ids
+    ]
+    todo = todo[: args.limit] if args.limit is not None else todo
+    backend, translator = make_backend(args.data_dir)
+    translated = skipped = 0
+    failed, stopped_at, consec_failed = Counter(), None, 0
     try:
         meta = await backend.probe_capabilities()
-        for post in todo:
-            text = str(post.get("text", ""))
-            classified = _classify_history_post(text)
+        for item in todo:
+            classified = _classify_history_post(item["source_text"])
             if classified is None:
                 skipped += 1
                 continue
-            text, to_chinese, direction = classified
+            plain, html_text, runtime, to_chinese, direction = classified
             started = time.monotonic()
             try:
-                outcome = await backend.translate_text(text, to_chinese=to_chinese)
-            except Exception as exc:  # noqa: BLE001
-                if not _quota_like(exc):
-                    raise
-                stopped_at = f"post:{post['post_id']}"
-                print(f"quota-like stop at {stopped_at}: code={getattr(exc, 'code', '')}")
-                break
-            if outcome.failed:
-                skipped += 1
-                if any(m in str(outcome.error_code).lower() for m in QUOTA_MARKERS):
-                    stopped_at = f"post:{post['post_id']}"
-                    print(f"quota-like stop at {stopped_at}: error_code={outcome.error_code}")
+                translated_text, mode = await _translate_like_production(backend, plain, html_text, runtime, to_chinese)
+            except LLMTranslationError as exc:
+                reason = str(getattr(exc, "reason", "") or "unknown")
+                failed[reason] += 1
+                consec_failed += 1
+                if reason in STOP_CODES:
+                    stopped_at = item["id"]
+                    print(f"quota stop at {stopped_at}: reason={reason}")
+                    break
+                if consec_failed >= 3:
+                    stopped_at = item["id"]
+                    print(f"consecutive failure stop at {stopped_at}: reason={reason}")
                     break
                 continue
-            _append_jsonl(out_path, {
-                "schema": SCHEMA, "origin": "history", "id": f"post:{post['post_id']}",
-                "edit": False, "post_date": post.get("post_date"), "delivered_at": _now_iso(),
-                "latency_ms": int((time.monotonic() - started) * 1000),
-                "direction": direction, "mode": "plain-no-html",
-                "source": text, "translation": outcome.text,
-                "core_version": meta.service_version, "bot_version": _bot_version()})
-            translated += 1
-            if translated % 10 == 0:
-                print(f"translated {translated} ...")
+            _append_jsonl(
+                out_path,
+                {
+                    "schema": SCHEMA,
+                    "origin": item["origin"],
+                    "id": item["id"],
+                    "edit": False,
+                    "post_date": item["post_date"],
+                    "delivered_at": _now_iso(),
+                    "latency_ms": int((time.monotonic() - started) * 1000),
+                    "direction": direction,
+                    "mode": mode,
+                    "official_terms": len(_official_hits(translator, plain)),
+                    "model": os.getenv("WUWATERM_OPENAI_MODEL") or None,
+                    "source": plain,
+                    "translation": translated_text,
+                    "reference": item["reference"],
+                    "names": item["names"],
+                    "corpus_id": item["corpus_id"],
+                    "set": item["set"],
+                    "level": item["level"],
+                    "core_version": meta.service_version,
+                    "bot_version": _bot_version(),
+                },
+            )
+            translated, consec_failed = translated + 1, 0
     finally:
         await backend.aclose()
-    print(f"translated={translated} skipped={skipped} already={len(recent) - len(todo)}"
-          + (f" stopped_at={stopped_at}" if stopped_at else ""))
-    return 0
-def _span_text(span, text: str):
-    if isinstance(span, dict):
-        start, end = span.get("start"), span.get("end")
-        if type(start) is int and type(end) is int and 0 <= start < end <= len(text):
-            return text[start:end]
-    return None
-def _semantic_issue(issue: dict, source: str, target: str) -> dict:
-    return {"category": issue.get("category"), "confidence": issue.get("confidence"),
-            "rationale": issue.get("rationale"),
-            "source_excerpt": _span_text(issue.get("source_span"), source),
-            "target_excerpt": _span_text(issue.get("target_span"), target)}
+    print(
+        f"translated={translated} skipped={skipped} failed={dict(failed)}"
+        + (f" stopped_at={stopped_at}" if stopped_at else "")
+    )
+    return 1 if stopped_at or failed else 0
+
+
 def _latest_by_id(rows: list[dict]) -> list[dict]:
     latest: dict[str, tuple[tuple, dict]] = {}
     for index, row in enumerate(rows):
@@ -290,151 +357,282 @@ def _latest_by_id(rows: list[dict]) -> list[dict]:
         if row_id and (row_id not in latest or key > latest[row_id][0]):
             latest[row_id] = (key, row)
     return [row for _, row in sorted(latest.values(), key=lambda e: e[0][1])]
+
+
 async def _judge_async(args) -> int:
+    _ensure_src()
     _guard_peak(args.allow_peak)
+    if args.rounds < 1:
+        raise SystemExit("--rounds must be at least 1")
+    from wuwaterm_telegram.core_backend import CAP_SEMANTIC_REVIEW
+    from wuwaterm_telegram.review_backend import LiveReviewBackend, STOP_CODES
+    from wuwaterm_telegram.review_flow import MAX_REVIEW_PAIRS, run_review
+    from wuwaterm_telegram.review_model import PAIR_READY
+
     samples = _latest_by_id(_read_jsonl(args.samples or (args.data_dir / "samples.jsonl")))
     judged_path = args.data_dir / "judgments.jsonl"
-    judged_versions = {str(r["id"]): r.get("sample_version") for r in _read_jsonl(judged_path) if r.get("id")}
-    filtered_path = args.data_dir / "judge-filtered.jsonl"
-    filtered_versions = {str(r["id"]): r.get("sample_version") for r in _read_jsonl(filtered_path) if r.get("id")}
-    already = len(set(judged_versions) | set(filtered_versions))
-    backend, done, filtered_count, stopped_at = make_backend(args.data_dir), 0, 0, None
-    cache: dict = {}
+    judged_versions = {
+        str(r["id"]): r.get("sample_version")
+        for r in _read_jsonl(judged_path)
+        if r.get("id")
+        and (r.get("unreviewable") or any(x.get("semantic_state") == "done" for x in r.get("rounds") or []))
+    }
+    backend, translator = make_backend(args.data_dir)
+    done = failed = unreviewable_n = 0
+    stopped_at, model = None, os.getenv("WUWATERM_OPENAI_MODEL") or None
     try:
-        if os.getenv("WUWATERM_SEMANTIC_REVIEW_ENABLED", "").strip().casefold() not in {"1", "true", "yes", "on"}:
-            raise SystemExit("set WUWATERM_SEMANTIC_REVIEW_ENABLED=1 for the local judge backend")
+        meta = await backend.probe_capabilities()
+        if CAP_SEMANTIC_REVIEW not in meta.capabilities:
+            raise SystemExit(
+                f"semantic review capability {CAP_SEMANTIC_REVIEW} is not available; configure WUWATERM_SEMANTIC_REVIEW_ENABLED=1 and the LLM settings for the local judge backend"
+            )
+        review_backend = LiveReviewBackend(translator.service, translator)
         for sample in samples:
-            sample_id, source, target = str(sample["id"]), str(sample.get("source", "")), str(sample.get("translation", ""))
+            sample_id, source, target = (
+                str(sample["id"]),
+                str(sample.get("source", "")),
+                str(sample.get("translation", "")),
+            )
             version = sample.get("delivered_at")
             if judged_versions.get(sample_id) == version and sample_id in judged_versions:
                 continue
-            if filtered_versions.get(sample_id) == version and sample_id in filtered_versions:
-                continue
             if done >= args.limit:
                 break
-            hits = await _official_hits(backend, source, cache)
-            if len(hits) < DEFAULT_MIN_TERMS:
-                _append_jsonl(filtered_path, {"id": sample_id, "origin": sample.get("origin"),
-                    "sample_version": version, "hits": len(hits), "min_terms": DEFAULT_MIN_TERMS, "at": _now_iso()})
-                filtered_versions[sample_id] = version
-                filtered_count += 1
-                continue
-            direction, started = _target_lang(sample), time.monotonic()
-            try:
-                review = await backend.term_review(source, target, _target_lang(sample))
-                term_verified, term_error = int(review.verified), None
-                term_findings = [{"verdict": f.verdict, "reason": getattr(f, "reason", None)} for f in review.findings]
-            except Exception as exc:  # noqa: BLE001
-                term_verified, term_error, term_findings = 0, str(getattr(exc, "code", "") or type(exc).__name__), []
-            try:
-                structure_rules = [rule for r in await backend.check_structure([(source, target)]) for rule in r.rule_ids]
-            except Exception as exc:  # noqa: BLE001
-                structure_rules = [f"error:{getattr(exc, 'code', type(exc).__name__)}"]
-            issues, status, error = [], "complete", None
-            try:
-                body = await backend.semantic_review(source, target, direction=direction, explain_language="zh", context_before=None)
-                body_status = body.get("status") if isinstance(body, dict) else None
-                if body_status == "not_reviewed":
-                    status = "not_reviewed"
-                elif body_status == "complete":
-                    issues = [_semantic_issue(i, source, target) for i in body.get("issues", []) if isinstance(i, dict)]
-                else:
-                    status, error = "error", "invalid_response"
-            except Exception as exc:  # noqa: BLE001
-                status, error = "error", str(getattr(exc, "code", "") or type(exc).__name__)
-                if _quota_like(exc) or error in {"rate_limited", "llm_budget_exhausted"}:
-                    stopped_at = sample_id
-                    (args.data_dir / "judge-stop.json").write_text(json.dumps(
-                        {"stopped_at": sample_id, "code": error, "at": _now_iso()}), encoding="utf-8")
-                    print(f"quota-like stop at {sample_id}: code={error}")
+            recorded_terms = sample.get("official_terms")
+            official_terms = recorded_terms if type(recorded_terms) is int else len(_official_hits(translator, source))
+            direction = "zh" if sample.get("direction") == "to_zh" else "en"
+            rounds, stop_code = [], None
+            ready = [p for p in review_backend.plan_pairs(source, target) if p.status == PAIR_READY]
+            unreviewable = not ready or len(ready) > MAX_REVIEW_PAIRS
+            for round_no in range(0 if unreviewable else args.rounds):
+                started = time.monotonic()
+                report = await run_review(review_backend, source, target, direction)
+                if report.stopped_code in STOP_CODES:
+                    stop_code = report.stopped_code
                     break
-            _append_jsonl(judged_path, {"id": sample_id, "origin": sample.get("origin"), "sample_version": version,
-                "judged_at": _now_iso(), "elapsed_ms": int((time.monotonic() - started) * 1000), "direction": direction,
-                "term_verified": term_verified, "term_findings": term_findings, "term_error": term_error,
-                "structure_rules": structure_rules, "semantic_status": status, "semantic_error": error,
-                "semantic_issues": issues})
-            done += 1
+                rounds.append(
+                    {
+                        "round": round_no,
+                        "model": model,
+                        "elapsed_ms": int((time.monotonic() - started) * 1000),
+                        "semantic_state": report.semantic_state,
+                        "stopped_code": report.stopped_code,
+                        "term_verified": report.term_matches_verified,
+                        "term_error": report.term_track_error,
+                        "term_findings": [
+                            {
+                                "verdict": f.verdict,
+                                "reason": f.reason,
+                                "candidates": [list(c) for c in f.candidates],
+                                "source_excerpt": f.source_span.text if f.source_span else None,
+                                "target_excerpt": f.target_span.text if f.target_span else None,
+                            }
+                            for f in report.term_findings
+                        ],
+                        "semantic_issues": [
+                            {
+                                "category": i.category,
+                                "confidence": i.confidence,
+                                "rationale": i.rationale,
+                                "source_excerpt": i.source_excerpt,
+                                "target_excerpt": i.target_excerpt,
+                            }
+                            for i in report.issues
+                        ],
+                    }
+                )
+            if stop_code:
+                stopped_at = sample_id
+                print(f"quota stop at {sample_id}: code={stop_code}")
+                break
+            omissions, disagreements = None, None
+            if sample.get("origin") == "corpus":
+                omissions, disagreements = reference_gated_conflicts(
+                    rounds[0]["term_findings"] if rounds else [], str(sample.get("reference") or ""), direction
+                )
+            _append_jsonl(
+                judged_path,
+                {
+                    "id": sample_id,
+                    "origin": sample.get("origin"),
+                    "sample_version": version,
+                    "corpus_id": sample.get("corpus_id"),
+                    "set": sample.get("set"),
+                    "judged_at": _now_iso(),
+                    "direction": direction,
+                    "official_terms": official_terms,
+                    "model": model,
+                    "rounds": rounds,
+                    "corpus_omissions": omissions,
+                    "corpus_dict_ref_disagreements": disagreements,
+                    "unreviewable": unreviewable,
+                },
+            )
+            done += not unreviewable
+            unreviewable_n += bool(unreviewable)
+            failed += not unreviewable and (not rounds or any(r.get("semantic_state") != "done" for r in rounds))
     finally:
         await backend.aclose()
-    print(f"judged={done} filtered_out={filtered_count} skipped_already={already}"
-          + (f" stopped_at={stopped_at}" if stopped_at else ""))
-    return 0
+    print(f"judged={done} unreviewable={unreviewable_n} failed={failed}")
+    return 1 if stopped_at or failed else 0
+
+
 def _percentile(values: list[int], pct: float) -> int | None:
-    ordered = sorted(values)
-    return ordered[max(0, math.ceil(pct / 100 * len(ordered)) - 1)] if ordered else None
-def _worst_score(row: dict) -> int:
-    weights = {"high": 3, "medium": 2, "low": 1}
-    return (sum(weights.get(str(i.get("confidence")), 1) for i in row.get("semantic_issues", []))
-            + 2 * sum(1 for f in row.get("term_findings", []) if f.get("verdict") == "confirmed_conflict"))
+    return sorted(values)[max(0, math.ceil(pct / 100 * len(values)) - 1)] if values else None
+
+
+def _rate(k: int, n: int) -> str:
+    return f"{k}/{n} ({k / n * 100:.1f}%)" if n else "-"
+
+
+def _worst_score(round_row: dict) -> int:
+    return sum(
+        {"high": 3, "medium": 2, "low": 1}.get(str(i.get("confidence")), 1)
+        for i in round_row.get("semantic_issues", [])
+    ) + 2 * sum(1 for f in round_row.get("term_findings", []) if f.get("verdict") == "confirmed_conflict")
+
+
 def cmd_report(args) -> int:
-    samples = {str(r["id"]): r for r in _latest_by_id(_read_jsonl(args.samples or (args.data_dir / "samples.jsonl")))}
-    judgments = {str(r["id"]): r for r in _read_jsonl(args.data_dir / "judgments.jsonl") if r.get("id")}
-    joined = [(samples[k], judgments[k]) for k in judgments if k in samples
-              and judgments[k].get("sample_version") == samples[k].get("delivered_at") ]
-    completed = [(s, r) for s, r in joined if r.get("semantic_status") == "complete"]
-    by_origin = Counter(str(s.get("origin")) for s, _ in joined)
-    categories, verdicts, rules = Counter(), Counter(), Counter()
-    latencies: dict[str, list[int]] = {}
+    sample_rows = _latest_by_id(_read_jsonl(args.samples or (args.data_dir / "samples.jsonl")))
+    samples = {str(r["id"]): r for r in sample_rows}
+    judgment_rows = _read_jsonl(args.data_dir / "judgments.jsonl")
+    judgments = {
+        str(r["id"]): r
+        for r in judgment_rows
+        if r.get("id")
+        and str(r["id"]) in samples
+        and r.get("sample_version") == samples[str(r["id"])].get("delivered_at")
+    }
+    joined = [(samples[k], judgments[k]) for k in judgments]
+    categories, confidence_flagged, latencies = Counter(), Counter(), {}
+    term_by_tag = {True: [Counter(), 0, 0], False: [Counter(), 0, 0], None: [Counter(), 0, 0]}
+    max_rounds = max((len(r.get("rounds") or []) for _, r in joined), default=0)
+    round_denom = [0] * max_rounds
+    round_flagged = [0] * max_rounds
+    stable_counts, ranked_scores = {}, {}
+    name_docs = []
+    unknown_latency = completed = unreviewable = 0
+    corpus_omissions = corpus_disagreements = term_not_evaluable = corpus_term_rows = 0
     for sample, row in joined:
-        for i in row.get("semantic_issues", []):
-            categories[str(i.get("category"))] += 1
-        for f in row.get("term_findings", []):
-            verdicts[str(f.get("verdict"))] += 1
-        for rule in row.get("structure_rules", []):
-            rules[str(rule)] += 1
+        if row.get("unreviewable"):
+            unreviewable += 1
+            continue
+        rounds = row.get("rounds") or []
+        first = rounds[0] if rounds else {}
+        done_rounds = [r for r in rounds if r.get("semantic_state") == "done"]
+        completed += bool(done_rounds)
+        reviewed = done_rounds[0] if done_rounds else {}
+        stable_counts[str(sample.get("id"))] = sum(1 for r in done_rounds if r.get("semantic_issues"))
+        ranked_scores[str(sample.get("id"))] = _worst_score(reviewed)
+        for index, round_row in enumerate(rounds):
+            if round_row.get("semantic_state") == "done":
+                round_denom[index] += 1
+                round_flagged[index] += bool(round_row.get("semantic_issues"))
+        for issue in reviewed.get("semantic_issues", []):
+            categories[str(issue.get("category"))] += 1
+        for confidence in {i.get("confidence") for i in reviewed.get("semantic_issues", [])}:
+            confidence_flagged[str(confidence)] += 1
+        recorded_terms = row.get("official_terms")
+        tag = term_by_tag[recorded_terms >= 1 if type(recorded_terms) is int else None]
+        tag[1] += int(first.get("term_verified") or 0)
+        tag[2] += 1
+        for finding in first.get("term_findings", []):
+            tag[0][(str(finding.get("verdict")), str(finding.get("reason")))] += 1
+        term_evaluable = not (
+            first.get("term_findings") and all(f.get("reason") == "no_target_region" for f in first["term_findings"])
+        )
+        term_not_evaluable += not term_evaluable
         if type(sample.get("latency_ms")) is int:
             latencies.setdefault(str(sample.get("origin")), []).append(sample["latency_ms"])
-    unknown_latency = sum(1 for sample, _ in joined if type(sample.get("latency_ms")) is not int)
-    filtered_ids = set()
-    for r in _read_jsonl(args.data_dir / "judge-filtered.jsonl"):
-        rid = str(r.get("id", ""))
-        if rid in samples and r.get("sample_version") == samples[rid].get("delivered_at"):
-            filtered_ids.add(rid)
-    ratios = {}
-    for confidence in ("high", "medium", "low"):
-        flagged = sum(1 for _, r in completed if any(i.get("confidence") == confidence for i in r.get("semantic_issues", [])))
-        ratios[confidence] = f"{flagged}/{len(completed)} ({flagged / len(completed) * 100:.1f}%)" if completed else "-"
+        else:
+            unknown_latency += 1
+        if sample.get("origin") == "corpus":
+            if term_evaluable:
+                corpus_term_rows += 1
+                corpus_omissions += int(row.get("corpus_omissions") or 0)
+                corpus_disagreements += int(row.get("corpus_dict_ref_disagreements") or 0)
+            src, tgt = str(sample.get("source", "")), str(sample.get("translation", ""))
+            name_docs.append((src, tgt, sample.get("names"), "zh" if sample.get("direction") == "to_zh" else "en"))
+    stable_n = min(2, max_rounds) if max_rounds else 0
+    stable = sum(1 for count in stable_counts.values() if stable_n and count >= stable_n)
+    name_hits, name_total = h3_name_score(name_docs)
+    round_rates = [f"round {i + 1}: {_rate(round_flagged[i], round_denom[i])}" for i in range(max_rounds)]
+    ratios = {c: _rate(confidence_flagged[c], completed) for c in ("high", "medium", "low")}
     lines = [
-        "# Channel translation quality report", "",
+        "# Channel translation quality report",
+        "",
         f"- Samples total: {len(samples)}",
-        f"- Filtered out (deterministic): {len(filtered_ids)}",
-        f"- Judged (paired): {len(joined)} ({dict(by_origin) or 'none'})",
-        f"- Unprocessed: {len(samples) - len(filtered_ids) - len(joined)}",
-        f"- Actually reviewed (semantic completed): {len(completed)}",
-        f"- Posts with semantic issue by confidence: high {ratios['high']}, medium {ratios['medium']}, low {ratios['low']}",
-        f"- Semantic issue categories: {dict(categories.most_common()) or 'none'}",
-        f"- Term-review verdicts: {dict(verdicts.most_common()) or 'none'}; verified total: {sum(int(r.get('term_verified') or 0) for _, r in joined)}",
-        f"- Structure-check rules: {dict(rules.most_common()) or 'none'}", "",
-        "Latency ms (sample `latency_ms`; production=delivery gap, history=translate time):",
+        f"- Judged (paired): {len(joined)} ({dict(Counter(str(s.get('origin')) for s, _ in joined)) or 'none'})",
+        f"- Unprocessed: {len(samples) - len(joined)}",
+        f"- Actually reviewed (semantic completed): {completed}",
+        f"- Unreviewable: {unreviewable}",
+        f"- Semantic issue rate by round: {'; '.join(round_rates) or '-'}",
+        f"- Stable semantic issue rate (>= {stable_n} rounds): {_rate(stable, completed) if stable_n else '-'}",
+        f"- Posts with semantic issue by confidence (first completed round): high {ratios['high']}, medium {ratios['medium']}, low {ratios['low']}",
+        f"- Semantic issue categories (first completed round): {dict(categories.most_common()) or 'none'}",
+        f"- Term-review verdicts (official_terms >= 1, n={term_by_tag[True][2]}): {dict(term_by_tag[True][0].most_common()) or 'none'}; verified total: {term_by_tag[True][1]}",
+        f"- Term-review verdicts (official_terms = 0, n={term_by_tag[False][2]}): {dict(term_by_tag[False][0].most_common()) or 'none'}; verified total: {term_by_tag[False][1]}",
+        f"- Term-review verdicts (official_terms unknown, n={term_by_tag[None][2]}): {dict(term_by_tag[None][0].most_common()) or 'none'}; verified total: {term_by_tag[None][1]}",
+        f"- Term-review evaluable findings (excluding not_evaluated findings): {sum(c for counter, _, _ in term_by_tag.values() for (v, _), c in counter.items() if v != 'not_evaluated')}",
+        f"- Term-track not-evaluable rows (all findings no_target_region): {term_not_evaluable}",
     ]
+    if any(s.get("origin") == "corpus" for s, _ in joined):
+        lines.append(
+            f"- Corpus deterministic: omissions={corpus_omissions} over {corpus_term_rows} term-evaluable corpus rows; dictionary-reference disagreements={corpus_disagreements} (not scored); H3 name score: {_rate(name_hits, name_total)}"
+        )
+    lines += ["", "Latency ms (sample `latency_ms`; production=delivery gap, history=translate time):"]
     for origin in sorted(latencies):
-        v = latencies[origin]
-        lines.append(f"- {origin}: n={len(v)} p50={_percentile(v, 50)} p90={_percentile(v, 90)}")
-    lines.append(f"- 时间未知 {unknown_latency} 条 (latency_ms null; excluded from percentiles)")
+        lines.append(
+            f"- {origin}: n={len(latencies[origin])} p50={_percentile(latencies[origin], 50)} p90={_percentile(latencies[origin], 90)}"
+        )
+    lines.append(f"- unknown latency: {unknown_latency} (latency_ms null; excluded from percentiles)")
     lines += ["", "Worst examples:", ""]
-    for sample, row in sorted(joined, key=lambda p: _worst_score(p[1]), reverse=True)[:8]:
-        if not _worst_score(row):
+    for sample, row in sorted(
+        joined,
+        key=lambda p: (stable_counts.get(str(p[0].get("id")), 0), ranked_scores.get(str(p[0].get("id")), 0)),
+        reverse=True,
+    )[:8]:
+        rounds = row.get("rounds") or []
+        reviewed = next((r for r in rounds if r.get("semantic_state") == "done"), {})
+        if sample.get("origin") == "corpus":
+            doc_direction = "zh" if sample.get("direction") == "to_zh" else "en"
+            src, tgt = str(sample.get("source", "")), str(sample.get("translation", ""))
+            hits, total = h3_name_score([(src, tgt, sample.get("names"), doc_direction)])
+            lines.append(
+                f"- `{sample.get('id')}` [corpus] omissions={row.get('corpus_omissions')} dictionary-reference disagreements={row.get('corpus_dict_ref_disagreements')} names={hits}/{total}"
+            )
             continue
-        labels = ", ".join(f"{i.get('category')}/{i.get('confidence')}" for i in row.get("semantic_issues", [])) or "term conflict"
+        if not _worst_score(reviewed):
+            continue
+        labels = (
+            ", ".join(f"{i.get('category')}/{i.get('confidence')}" for i in reviewed.get("semantic_issues", []))
+            or "term conflict"
+        )
         lines.append(f"- `{sample.get('id')}` [{labels}]")
-        lines.append(f"  - source: {_summary(sample.get('source', ''), 140)}")
-        lines.append(f"  - translation: {_summary(sample.get('translation', ''), 140)}")
-    lines += ["", _limitations(), "", f"Generated {_now_iso()} from the (uncommitted) data directory.", ""]
+        lines.append(f"  - source: {' '.join(str(sample.get('source', '')).split())[:140]}")
+        lines.append(f"  - translation: {' '.join(str(sample.get('translation', '')).split())[:140]}")
+    lines += [
+        "",
+        _limitations(sample_rows, judgment_rows),
+        "",
+        f"Generated {_now_iso()} from the (uncommitted) data directory.",
+        "",
+    ]
     out_path = args.output or (args.data_dir / "report.md")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines), encoding="utf-8")
     print(f"report written: {out_path}")
-    print("\n".join(lines[:12]))
+    print("\n".join(lines[:14]))
     return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Channel translation quality sampling (offline ops tool)")
     parser.add_argument("--data-dir", type=Path, default=Path("data/channel-quality"))
     sub = parser.add_subparsers(dest="command", required=True)
-    p = sub.add_parser("fetch")
-    p.add_argument("--channel", required=True)
-    p.set_defaults(func=cmd_fetch)
-    p = sub.add_parser("filter")
-    p.set_defaults(func=lambda a: asyncio.run(_filter_async(a)))
+    p = sub.add_parser("ingest")
+    p.add_argument("--corpus-dir", type=Path, required=True)
+    p.set_defaults(func=cmd_ingest)
     p = sub.add_parser("translate")
     p.add_argument("--limit", type=int, default=None)
     p.add_argument("--allow-peak", action="store_true")
@@ -442,6 +640,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("judge")
     p.add_argument("--samples", type=Path, default=None)
     p.add_argument("--limit", type=int, default=50)
+    p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--allow-peak", action="store_true")
     p.set_defaults(func=lambda a: asyncio.run(_judge_async(a)))
     p = sub.add_parser("report")
@@ -449,8 +648,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--output", type=Path, default=None)
     p.set_defaults(func=cmd_report)
     return parser
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     return int(args.func(args))
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
