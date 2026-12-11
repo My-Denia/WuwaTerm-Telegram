@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 from contextlib import AbstractContextManager, nullcontext
 import inspect
+import json
 import logging
+import os
 import time
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from html import escape as html_escape
+from importlib import metadata
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Literal
 
@@ -1092,6 +1095,54 @@ def _channel_event(
     )
 
 
+def _iso_utc(value: datetime) -> str:
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def _record_channel_sample(
+    state: "_PostState", *, text: str, parse_mode: str | None, mode: str
+) -> None:
+    """Append one delivered channel translation to the evaluation sample log.
+
+    Sampling is off unless ``WUWATERM_CHANNEL_SAMPLES_PATH`` is set. A write
+    failure is logged without post text and never affects delivery.
+    """
+    path = state.config.channel_samples_path
+    if not path:
+        return
+    try:
+        delivered_at = datetime.now(timezone.utc)
+        post_date = getattr(state.message, "edit_date", None) if state.is_edit else None
+        post_date = post_date or state.message.date
+        record = {
+            "schema": "channel-sample-v1",
+            "origin": "production",
+            "id": f"{redact_id(state.chat_id)}:{state.message_id}",
+            "edit": state.is_edit,
+            "post_date": _iso_utc(post_date),
+            "delivered_at": _iso_utc(delivered_at),
+            "latency_ms": int((delivered_at - post_date).total_seconds() * 1000),
+            "direction": state.direction,
+            "mode": mode,
+            "source": state.pipeline_plain,
+            "translation": (
+                strip_telegram_html(text) if parse_mode == "HTML" else text
+            ),
+            "core_version": metadata.version("wuwaterm"),
+            "bot_version": metadata.version("wuwaterm-telegram"),
+        }
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception as exc:  # Sampling must never affect delivery.
+        LOGGER.warning(
+            "channel_sample_write_failed chat=%s incoming_message=%s error=%s",
+            redact_id(state.chat_id),
+            redact_id(state.message_id),
+            safe_error_type(exc),
+        )
+
+
 def _message_is_fresh(message, max_age_seconds: int) -> bool:
     message_date = getattr(message, "date", None)
     if message_date is None:
@@ -1566,7 +1617,10 @@ async def _deliver(
         mode=mode,
         delivery_session=session,
     )
-    return await _settle_delivery(state, outcome)
+    outcome = await _settle_delivery(state, outcome)
+    if outcome.kind == "delivered":
+        _record_channel_sample(state, text=text, parse_mode=parse_mode, mode=mode)
+    return outcome
 
 
 async def _settle_delivery(

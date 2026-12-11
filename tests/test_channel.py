@@ -5338,3 +5338,43 @@ def test_t2_stale_chunk_delete_timeout_marks_delivery_unknown_not_delivered(
     assert edit_outcome2.kind == "delivered"
     assert edit_outcome2.reason == "stale_chunks_retained"
     assert queue2.has_delivery_unknown(-2001, 8302) is False
+
+
+def test_channel_samples_record_delivered_post_only_when_enabled(
+    monkeypatch, sample_db, tmp_path
+):
+    samples = tmp_path / "channel_samples.jsonl"
+    calls = []
+    enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: "translated")
+    post_date = datetime.now(timezone.utc) - timedelta(seconds=2)
+
+    update, _message = channel_update(text=CN_TEXT, message_id=4091, date=post_date)
+    asyncio.run(channel_post_handler(update, make_context(sample_db)))
+    assert not samples.exists()
+
+    context = make_context(
+        sample_db,
+        config=BotConfig(
+            rate_limit_per_minute=10,
+            owner_user_id=11,
+            channel_samples_path=str(samples),
+        ),
+    )
+    update, message = channel_update(text=CN_TEXT, message_id=4092, date=post_date)
+    asyncio.run(channel_post_handler(update, context))
+
+    assert message.replies == [("translated", "HTML", 4092)]
+    [line] = samples.read_text(encoding="utf-8").splitlines()
+    record = json.loads(line)
+    assert record["schema"] == "channel-sample-v1"
+    assert record["origin"] == "production"
+    assert record["id"] == f"{redact_id(-2001)}:4092"
+    assert record["edit"] is False
+    assert record["post_date"] == post_date.isoformat()
+    assert record["latency_ms"] >= 0
+    assert record["direction"] == "to_en"
+    assert record["mode"] == "HTML"
+    assert record["source"] == CN_TEXT
+    assert record["translation"] == "translated"
+    assert record["core_version"] and record["bot_version"]
+    assert samples.stat().st_mode & 0o777 == 0o600
