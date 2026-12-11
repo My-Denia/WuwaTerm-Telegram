@@ -1,8 +1,8 @@
 # Core contract: channel auto-translation, `/tr`, and `/review`
 
-This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (verified against Core `0.20.0`, commit `696efffd`, ADR 0018, 0019, and 0022, `docs/segmentation-v1.md`, `contracts/semantic-review-v1/`). Runtime startup checks the semantic version range plus runtime capability probing (`core_compat.py`) instead of rejecting newer compatible `0.x` Core releases. Service-consumption mode (`core_backend.py`, `HttpCoreBackend`) negotiates optional capabilities via `GET /v1/capabilities` without modifying `GET /v1/meta`'s exact-key contract.
+This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (verified against Core `0.21.0`, commit `aef81b41`, ADR 0018, 0019, and 0022, `docs/segmentation-v1.md`, `contracts/semantic-review-v1/`). Runtime startup checks the semantic version range plus runtime capability probing (`core_compat.py`) instead of rejecting newer compatible `0.x` Core releases. Service-consumption mode (`core_backend.py`, `HttpCoreBackend`) negotiates optional capabilities via `GET /v1/capabilities` without modifying `GET /v1/meta`'s exact-key contract.
 
-## What the adapter uses (checked against Core v0.20.0, commit 696efffd)
+## What the adapter uses
 
 - `semantic_review_async(service, translator, SemanticReviewJob, *, request_id,
   before_llm_call, offload, execution_budget)` returns a
@@ -67,6 +67,10 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (verif
   API's `<pre><code class="language-{language}">` on input and delivery.
 - Telegram wrapper cleanup: the adapter owns screenshot marker removal via Core's
   native `wuwaterm.normalize.strip_telegram_wrapper_noise(..., keep_paragraphs=True)`.
+  From Core 0.21.0 (#461) paragraph blank lines are always kept, so
+  `keep_paragraphs` no longer changes the result; the adapter still passes it
+  because the declared range includes older Core releases where the default
+  folds paragraphs onto one line.
   The pre-0.13.0 `normalize_user_text` fallback has been removed (`MY-360`
   documentation aligned). `/tr` and linked-channel plain routes strip markers;
   HTML payloads stay untouched so placeholders remain aligned. Line-leading

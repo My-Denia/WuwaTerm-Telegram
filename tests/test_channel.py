@@ -5099,7 +5099,7 @@ def test_channel_budget_expired_or_cancelled_after_reserve_releases_pending_and_
 def test_channel_operation_budget_cancel_invokes_callback_strictly_once():
     from wuwaterm_telegram.channel_operations import ChannelOperationBudget
 
-    # Pinned Core 0.20.0 natively owns _cancel_callbacks and dispatches them
+    # Pinned Core natively owns _cancel_callbacks and dispatches them
     # from cancel(); ChannelOperationBudget must still fire each callback
     # strictly once and honor unsubscribe.
     budget = ChannelOperationBudget(

@@ -822,9 +822,7 @@ def test_telegram_translation_reply_strips_wrappers_on_the_plain_route_only(
     assert "Wuthering Waves 3.7" in html_reply.text
     assert "[spoiler]" in html_reply.text
 
-    # 2. The plain route strips the wrapper markers; both paragraphs survive
-    #    (Core's preparation collapses the blank line afterwards, which is the
-    #    shared pipeline's business, not the wrapper strip's).
+    # 2. The plain route strips the wrapper markers; both paragraphs survive.
     captured.clear()
     plain_reply = asyncio.run(
         telegram_translation_reply(

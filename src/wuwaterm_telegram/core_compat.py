@@ -17,7 +17,7 @@ import sqlite3
 # version move when the pinned release is refreshed. The accepted range itself
 # lives only in pyproject.toml; `core_version_spec` reads it back from the
 # installed metadata.
-CORE_VERSION = "0.20.0"
+CORE_VERSION = "0.21.0"
 DATABASE_SCHEMA_VERSION = "2"
 
 _PEP440_FINAL_RE = re.compile(
