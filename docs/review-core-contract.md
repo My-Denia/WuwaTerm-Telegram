@@ -47,11 +47,10 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (verif
   (>2,000 chars) use paragraph-aware balanced HTML segmentation (preserving
   inter-segment blank lines verbatim) when markup is present, or Core's
   `segmentation-v1` + `TranslationContext(before=ContextBefore(...))` for plain
-  text. From Core `0.18.0` on, local Core `translate_protected_async` accepts
+  text. From Core `0.17.0` on, local Core `translate_protected_async` accepts
   `context`, so cross-segment context runs on protected HTML as well as on
   plain segmentation; an HTTP Core supplies the same input only when it
-  advertises both `protected-translation-v1` and `translation-context-v1`, and
-  a local Core that predates the parameter keeps running plain fallback. Long
+  advertises both `protected-translation-v1` and `translation-context-v1`. Long
   HTML replies (>4,096 UTF-16 units) split into balanced HTML chunks rather
   than stripping all markup, falling back to plain text only when tag
   validation or Telegram delivery fails. Before delivery, zero-cost

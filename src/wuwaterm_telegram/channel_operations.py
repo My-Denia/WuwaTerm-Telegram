@@ -57,8 +57,6 @@ class ChannelOperationBudget(OperationExecutionBudget):
         super().cancel(reason)
 
 
-
-
 @dataclass
 class ChannelOperation:
     operation_id: str
