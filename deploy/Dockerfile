@@ -1,6 +1,9 @@
 FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+# Default writable state directory for chat settings and channel state.
+# deploy/docker-compose.yml sets the same value and mounts state/ there.
+ENV WUWATERM_STATE_DIR=/app/state
 WORKDIR /app
 # The reviewed lock is absent from an explicit local-Core context (see below).
 COPY pyproject.toml requirements.lock core-lock.json* ./

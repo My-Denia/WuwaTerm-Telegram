@@ -1971,14 +1971,15 @@ def test_create_application_shutdown_flushes_even_if_translator_close_fails(
 
 
 def test_state_dir_keeps_runtime_state_writable_when_db_parent_is_read_only(
-    monkeypatch, sample_db
+    monkeypatch, caplog, sample_db
 ):
     data_dir = sample_db.parent
     state_dir = data_dir.with_name(f"{data_dir.name}-state")
     monkeypatch.setenv("WUWATERM_STATE_DIR", str(state_dir))
     os.chmod(data_dir, 0o555)
     try:
-        app = create_application("123:ABC", sample_db, config=BotConfig())
+        with caplog.at_level(logging.INFO, logger="wuwaterm_telegram.bot"):
+            app = create_application("123:ABC", sample_db, config=BotConfig())
         settings = app.bot_data[CHAT_SETTINGS_KEY]
         reply_index = app.bot_data[CHANNEL_REPLY_INDEX_KEY]
 
@@ -1992,6 +1993,7 @@ def test_state_dir_keeps_runtime_state_writable_when_db_parent_is_read_only(
     assert (state_dir / "chat_settings.json.lock").exists()
     assert (state_dir / "channel_replies.json").exists()
     assert not (data_dir / "chat_settings.json").exists()
+    assert f"chat settings path={settings.path} allowed=0 public=0" in caplog.text
     assert not (data_dir / "chat_settings.json.lock").exists()
     assert not (data_dir / "channel_replies.json").exists()
 
