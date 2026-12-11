@@ -170,7 +170,7 @@ def _candidates(text: str) -> set[str]:
             seen.add(" ".join(words[i:i + size]).casefold())
     return seen
 async def _official_hits(backend, text: str, cache: dict) -> set[tuple[str, str]]:
-    # lookup_exact (not lookup_terms): exact official form per candidate.
+    # lookup_exact (not the raw term list): exact official form per candidate.
     # Distinct hits key on the (zh, en) pair reconstructed from the candidate.
     hits: set[tuple[str, str]] = set()
     for candidate in _candidates(text):
