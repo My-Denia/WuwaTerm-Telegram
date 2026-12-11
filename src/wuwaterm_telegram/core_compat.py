@@ -15,9 +15,10 @@ import sqlite3
 # The floor stays 0.16.0 on purpose: it is the oldest release whose probed
 # capabilities this adapter still requires, and the probe -- not the floor --
 # decides whether a given install is usable. Only the lock and the "reviewed"
-# version move when the pinned release is refreshed.
+# version move when the pinned release is refreshed. The accepted range itself
+# lives only in pyproject.toml; `core_version_spec` reads it back from the
+# installed metadata.
 CORE_VERSION = "0.20.0"
-CORE_VERSION_SPEC = ">=0.16.0,<1.0"
 DATABASE_SCHEMA_VERSION = "2"
 
 _PEP440_FINAL_RE = re.compile(
@@ -39,6 +40,19 @@ class CoreCompatibilityError(RuntimeError):
     """The installed Core does not support this adapter."""
 
 
+def core_version_spec() -> str:
+    """The `wuwaterm` requirement this distribution declares, lower bound first."""
+    for requirement in metadata.requires("wuwaterm-telegram") or ():
+        match = re.match(r"wuwaterm(?![-\w])\s*([<>=!~][^;]*)", requirement)
+        if match is None:
+            continue
+        clauses = [c.strip() for c in match.group(1).split(",") if c.strip()]
+        # The build backend normalizes the requirement; render the lower bound
+        # first so the range reads as it does in pyproject.toml.
+        return ",".join(sorted(clauses, key=lambda clause: clause.startswith("<")))
+    raise CoreCompatibilityError("wuwaterm-telegram metadata lacks a Core requirement")
+
+
 def _stdlib_final_version_key(version: str) -> tuple[int, tuple[int, ...], int]:
     match = _PEP440_FINAL_RE.fullmatch(version.strip())
     if match is None:
@@ -54,9 +68,10 @@ def _stdlib_final_version_key(version: str) -> tuple[int, tuple[int, ...], int]:
 def is_compatible_core_version(
     version: str,
     *,
-    spec: str = CORE_VERSION_SPEC,
+    spec: str | None = None,
 ) -> bool:
     """True when ``version`` satisfies the PEP 440 Core version specifier."""
+    spec = core_version_spec() if spec is None else spec
     if _SpecifierSet is not None and _Version is not None:
         try:
             parsed = _Version(version)
@@ -182,9 +197,10 @@ def verify_core_compatibility() -> None:
         version = metadata.version("wuwaterm")
     except metadata.PackageNotFoundError as exc:
         raise CoreCompatibilityError("WuwaTerm Core is not installed") from exc
-    if not is_compatible_core_version(version):
+    spec = core_version_spec()
+    if not is_compatible_core_version(version, spec=spec):
         raise CoreCompatibilityError(
-            f"WuwaTerm Core {CORE_VERSION_SPEC} is required; found {version}"
+            f"WuwaTerm Core {spec} is required; found {version}"
         )
     try:
         app = import_module("wuwaterm.application")
