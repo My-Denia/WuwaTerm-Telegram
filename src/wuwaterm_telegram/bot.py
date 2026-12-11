@@ -1186,6 +1186,12 @@ def create_application(
         _validate_llm_config_env()
     if chat_settings is None:
         chat_settings = ChatSettings(_chat_settings_path_from_env(db_path))
+    LOGGER.info(
+        "chat settings path=%s allowed=%d public=%d",
+        chat_settings.path,
+        chat_settings.allowed_count(),
+        chat_settings.public_count(),
+    )
     if health_enabled:
         health_bot = PollHealthBot(token=token)
         updater = PollHealthUpdater(bot=health_bot, update_queue=asyncio.Queue())
