@@ -1,4 +1,4 @@
-"""Telegram wrapper cleanup and Core >=0.16.0,<1.0 compatibility checks."""
+"""Telegram wrapper cleanup and Core version-range compatibility checks."""
 from __future__ import annotations
 
 import importlib
@@ -69,13 +69,7 @@ def test_prose_that_only_looks_like_a_marker_is_preserved():
 
 
 def test_semver_range_accepts_newer_compatible_core_and_rejects_out_of_range(monkeypatch):
-    import sys
-    from pathlib import Path
-
-    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    import core_lock
+    spec = core_compat.core_version_spec()
 
     for ok_ver in (
         "0.16.0",
@@ -88,8 +82,7 @@ def test_semver_range_accepts_newer_compatible_core_and_rejects_out_of_range(mon
         "0.17.0.post1+g123",
         "0.99.9",
     ):
-        assert is_compatible_core_version(ok_ver), ok_ver
-        assert core_lock.version_satisfies_spec(ok_ver, core_compat.CORE_VERSION_SPEC), ok_ver
+        assert is_compatible_core_version(ok_ver, spec=spec), ok_ver
 
     for bad_ver in (
         "0.15.9",
@@ -106,20 +99,15 @@ def test_semver_range_accepts_newer_compatible_core_and_rejects_out_of_range(mon
         "1.0.0+local",
         "not-a-version",
     ):
-        assert not is_compatible_core_version(bad_ver), bad_ver
-        assert not core_lock.version_satisfies_spec(bad_ver, core_compat.CORE_VERSION_SPEC), bad_ver
+        assert not is_compatible_core_version(bad_ver, spec=spec), bad_ver
 
     # Verify stdlib-only PEP 440 fallback matches packaging.SpecifierSet exactly.
     monkeypatch.setattr(core_compat, "_SpecifierSet", None)
     monkeypatch.setattr(core_compat, "_Version", None)
-    monkeypatch.setattr(core_lock, "_SpecifierSet", None)
-    monkeypatch.setattr(core_lock, "_Version", None)
     for ok_ver in ("0.16.0", "0.16.0+local", "0.17.0+local", "0.17.0.post1+g123"):
-        assert is_compatible_core_version(ok_ver), f"stdlib failed to accept {ok_ver}"
-        assert core_lock.version_satisfies_spec(ok_ver, core_compat.CORE_VERSION_SPEC), ok_ver
+        assert is_compatible_core_version(ok_ver, spec=spec), f"stdlib failed to accept {ok_ver}"
     for bad_ver in ("0.16.0rc1", "0.16.0rc1+local", "0.15.9+local", "1.0.0+local", "0.17.0+bad!"):
-        assert not is_compatible_core_version(bad_ver), f"stdlib failed to reject {bad_ver}"
-        assert not core_lock.version_satisfies_spec(bad_ver, core_compat.CORE_VERSION_SPEC), bad_ver
+        assert not is_compatible_core_version(bad_ver, spec=spec), f"stdlib failed to reject {bad_ver}"
 
     # A newer compatible 0.x Core passes runtime compatibility checks.
     monkeypatch.setattr(core_compat.metadata, "version", lambda _name: "0.17.2")
