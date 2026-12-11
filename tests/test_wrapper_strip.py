@@ -38,7 +38,7 @@ def test_wrapper_strip_is_idempotent():
     assert strip_telegram_wrapper_noise(once) == once
 
 
-def test_keep_paragraphs_preserves_blank_line_separators():
+def test_wrapper_strip_preserves_blank_line_separators():
     wrapped = "(WW 3.4)\n[spoiler]\n> 第一段\n\n> 第二段"
     assert (
         strip_telegram_wrapper_noise(wrapped, keep_paragraphs=True)

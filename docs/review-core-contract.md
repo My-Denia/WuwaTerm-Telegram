@@ -2,7 +2,7 @@
 
 This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (verified against Core `0.21.0`, commit `aef81b41`, ADR 0018, 0019, and 0022, `docs/segmentation-v1.md`, `contracts/semantic-review-v1/`). Runtime startup checks the semantic version range plus runtime capability probing (`core_compat.py`) instead of rejecting newer compatible `0.x` Core releases. Service-consumption mode (`core_backend.py`, `HttpCoreBackend`) negotiates optional capabilities via `GET /v1/capabilities` without modifying `GET /v1/meta`'s exact-key contract.
 
-## What the adapter uses (checked against Core v0.21.0, commit aef81b41)
+## What the adapter uses
 
 - `semantic_review_async(service, translator, SemanticReviewJob, *, request_id,
   before_llm_call, offload, execution_budget)` returns a
