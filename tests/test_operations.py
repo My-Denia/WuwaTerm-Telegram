@@ -227,14 +227,15 @@ def test_identity_refuses_changed_wheel_or_lock_version(tmp_path):
     import hashlib
     wheels = tmp_path / "wheels"
     wheels.mkdir()
-    core = wheels / "wuwaterm-0.20.0-py3-none-any.whl"
-    telegram = wheels / "wuwaterm_telegram-0.10.0-py3-none-any.whl"
+    core_version = metadata.version("wuwaterm")
+    core = wheels / f"wuwaterm-{core_version}-py3-none-any.whl"
+    telegram = wheels / "wuwaterm_telegram-0-py3-none-any.whl"
     core.write_bytes(b"synthetic core artifact")
     telegram.write_bytes(b"synthetic telegram artifact")
     core_hash = hashlib.sha256(core.read_bytes()).hexdigest()
     tg_hash = hashlib.sha256(telegram.read_bytes()).hexdigest()
     lock = {"schema": 2, "repository": "My-Denia/WuwaTerm", "kind": "github-actions-artifact",
-            "filename": core.name, "version": "0.20.0", "sha256": core_hash, "checkout_sha": "b" * 40}
+            "filename": core.name, "version": core_version, "sha256": core_hash, "checkout_sha": "b" * 40}
     (tmp_path / "core-lock.json").write_text(json.dumps(lock), encoding="utf-8")
     (wheels / "core.filename").write_text(core.name, encoding="ascii")
     (wheels / "telegram.filename").write_text(telegram.name, encoding="ascii")
@@ -260,7 +261,7 @@ def test_identity_refuses_changed_wheel_or_lock_version(tmp_path):
     telegram.write_bytes(b"modified artifact")
     assert run_ops("identity", "--artifact-root", tmp_path).returncode == 1
     telegram.write_bytes(b"synthetic telegram artifact")
-    lock["version"] = "0.10.0"
+    lock["version"] = "0.0.0"
     (tmp_path / "core-lock.json").write_text(json.dumps(lock), encoding="utf-8")
     assert run_ops("identity", "--artifact-root", tmp_path).returncode == 1
 
