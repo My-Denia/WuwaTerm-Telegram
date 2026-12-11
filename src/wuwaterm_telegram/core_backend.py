@@ -296,8 +296,6 @@ class CoreBackend(Protocol):
 
     async def probe_capabilities(self, *, force: bool = False) -> CoreMeta: ...
 
-    async def lookup_terms(self, query: str) -> list[CoreTermMatch]: ...
-
     async def lookup_exact(
         self, query: str, *, to_chinese: bool = False
     ) -> str | None: ...
@@ -375,19 +373,6 @@ class LocalCoreBackend:
             llm_configured=llm_configured(),
             capabilities=probe_local_core_capabilities(),
         )
-
-    async def lookup_terms(self, query: str) -> list[CoreTermMatch]:
-        result = await asyncio.to_thread(self._service.lookup, query, limit=5)
-        return [
-            CoreTermMatch(
-                zh=item.entry.zh,
-                en=item.entry.en,
-                category=getattr(item.entry, "category", ""),
-                score=float(item.score),
-                reason=str(item.reason),
-            )
-            for item in result.candidates
-        ]
 
     async def lookup_exact(
         self, query: str, *, to_chinese: bool = False
@@ -1092,7 +1077,7 @@ class HttpCoreBackend:
         meta = await self.probe_capabilities()
         return capability in meta.capabilities
 
-    async def lookup_terms(
+    async def _lookup_terms(
         self,
         query: str,
         *,
@@ -1143,7 +1128,7 @@ class HttpCoreBackend:
         ):
             return None
         try:
-            matches = await self.lookup_terms(
+            matches = await self._lookup_terms(
                 query, execution_budget=execution_budget
             )
         except CoreBackendError as exc:
