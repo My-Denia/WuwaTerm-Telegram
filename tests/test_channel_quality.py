@@ -34,8 +34,12 @@ def test_reference_gating_and_h3_name_score():
 
 def test_chunk_source_preserves_paragraphs_within_limit():
     paragraphs = ["a" * 2000, "b" * 2000, "c" * 100, "d" * 5000, "e" * 10]
-    chunks = chunk_source("\n\n".join(paragraphs))
-    assert all(len(chunk) <= 1800 for chunk in chunks)
+    chunks = chunk_source("\n\n".join(paragraphs), limit=400)
+    assert all(len(chunk) <= 400 for chunk in chunks)
     for char, count in zip("abcde", [2000, 2000, 100, 5000, 10]):
         assert sum(chunk.count(char) for chunk in chunks) == count
+    sentences = "甲" * 40 + "。" + "乙" * 40 + "。" + "丙" * 40 + "。"
+    sentence_chunks = chunk_source(sentences, limit=100)
+    assert "".join(sentence_chunks) == sentences
+    assert all(chunk.endswith("。") for chunk in sentence_chunks)
     assert chunk_source("") == []
