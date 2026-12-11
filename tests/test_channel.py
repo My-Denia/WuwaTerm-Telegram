@@ -5352,6 +5352,10 @@ def test_channel_samples_record_delivered_post_only_when_enabled(
     asyncio.run(channel_post_handler(update, make_context(sample_db)))
     assert not samples.exists()
 
+    def response(locked_text, _locks):
+        return html_with_segments(locked_text, "", "translated", " ", " x")
+
+    enable_mock_llm(monkeypatch, calls, response)
     context = make_context(
         sample_db,
         config=BotConfig(
@@ -5360,10 +5364,15 @@ def test_channel_samples_record_delivered_post_only_when_enabled(
             channel_samples_path=str(samples),
         ),
     )
-    update, message = channel_update(text=CN_TEXT, message_id=4092, date=post_date)
+    update, message = channel_update(
+        text=CN_TEXT,
+        text_html=f"<b>{CN_TEXT}</b> &amp; x",
+        message_id=4092,
+        date=post_date,
+    )
     asyncio.run(channel_post_handler(update, context))
 
-    assert message.replies == [("translated", "HTML", 4092)]
+    assert message.replies == [("<b>translated</b> &amp; x", "HTML", 4092)]
     [line] = samples.read_text(encoding="utf-8").splitlines()
     record = json.loads(line)
     assert record["schema"] == "channel-sample-v1"
@@ -5375,6 +5384,6 @@ def test_channel_samples_record_delivered_post_only_when_enabled(
     assert record["direction"] == "to_en"
     assert record["mode"] == "HTML"
     assert record["source"] == CN_TEXT
-    assert record["translation"] == "translated"
+    assert record["translation"] == "translated & x"
     assert record["core_version"] and record["bot_version"]
     assert samples.stat().st_mode & 0o777 == 0o600

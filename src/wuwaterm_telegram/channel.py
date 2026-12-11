@@ -1112,23 +1112,36 @@ def _record_channel_sample(
         return
     try:
         delivered_at = datetime.now(timezone.utc)
-        post_date = getattr(state.message, "edit_date", None) if state.is_edit else None
-        post_date = post_date or state.message.date
+        post_date = None
+        if not (state.from_queue and state.is_edit):
+            post_date = getattr(state.message, "edit_date", None) or state.message.date
+        post_date_text = _iso_utc(post_date) if post_date is not None else None
+        latency_ms = (
+            int((delivered_at - post_date).total_seconds() * 1000)
+            if post_date is not None
+            else None
+        )
+        backend = state.http_backend
+        if backend is None:
+            core_version = metadata.version("wuwaterm")
+        else:
+            meta = backend.cached_meta
+            core_version = meta.service_version if meta is not None else "unknown"
         record = {
             "schema": "channel-sample-v1",
             "origin": "production",
             "id": f"{redact_id(state.chat_id)}:{state.message_id}",
             "edit": state.is_edit,
-            "post_date": _iso_utc(post_date),
+            "post_date": post_date_text,
             "delivered_at": _iso_utc(delivered_at),
-            "latency_ms": int((delivered_at - post_date).total_seconds() * 1000),
+            "latency_ms": latency_ms,
             "direction": state.direction,
             "mode": mode,
             "source": state.pipeline_plain,
             "translation": (
                 strip_telegram_html(text) if parse_mode == "HTML" else text
             ),
-            "core_version": metadata.version("wuwaterm"),
+            "core_version": core_version,
             "bot_version": metadata.version("wuwaterm-telegram"),
         }
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
