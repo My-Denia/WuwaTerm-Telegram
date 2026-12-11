@@ -66,11 +66,10 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (verif
   and normalizes PTB 22.8's `<pre><code class="{language}">` to Telegram Bot
   API's `<pre><code class="language-{language}">` on input and delivery.
 - Telegram wrapper cleanup: the adapter owns screenshot marker removal via Core's
-  native `wuwaterm.normalize.strip_telegram_wrapper_noise(..., keep_paragraphs=True)`.
-  From Core 0.21.0 (#461) paragraph blank lines are always kept, so
-  `keep_paragraphs` no longer changes the result; the adapter still passes it
-  because the declared range includes older Core releases where the default
-  folds paragraphs onto one line.
+  native `wuwaterm.normalize.strip_telegram_wrapper_noise(value)`.
+  From Core 0.21.0 (My-Denia/WuwaTerm#461) paragraph blank lines are always kept,
+  and the declared range starts at 0.21.0, so the adapter passes no
+  `keep_paragraphs` argument.
   The pre-0.13.0 `normalize_user_text` fallback has been removed (`MY-360`
   documentation aligned). `/tr` and linked-channel plain routes strip markers;
   HTML payloads stay untouched so placeholders remain aligned. Line-leading

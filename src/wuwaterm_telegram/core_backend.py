@@ -51,7 +51,7 @@ from wuwaterm.segmentation import (
 from wuwaterm.structural_checks import check_segment_structure
 
 from .channel_operations import add_budget_cancel_callback
-from .core_compat import CORE_VERSION, probe_local_core_capabilities
+from .core_compat import installed_core_version, probe_local_core_capabilities
 from .review_backend import (
     CODE_INTERNAL,
     CODE_UNAVAILABLE,
@@ -361,7 +361,7 @@ class LocalCoreBackend:
         meta = self._service.metadata()
         return CoreMeta(
             backend_kind="local",
-            service_version=CORE_VERSION,
+            service_version=installed_core_version(),
             api_version="local",
             schema_version=meta.get("schema_version"),
             source_profile=meta.get("source_profile"),

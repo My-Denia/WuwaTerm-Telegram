@@ -40,10 +40,7 @@ def test_wrapper_strip_is_idempotent():
 
 def test_wrapper_strip_preserves_blank_line_separators():
     wrapped = "(WW 3.4)\n[spoiler]\n> 第一段\n\n> 第二段"
-    assert (
-        strip_telegram_wrapper_noise(wrapped, keep_paragraphs=True)
-        == "第一段\n\n第二段"
-    )
+    assert strip_telegram_wrapper_noise(wrapped) == "第一段\n\n第二段"
 
 
 def test_missing_wrapper_strip_symbol_raises_instead_of_legacy_fallback(monkeypatch):
@@ -71,28 +68,28 @@ def test_semver_range_accepts_newer_compatible_core_and_rejects_out_of_range(mon
     spec = core_compat.core_version_spec()
 
     for ok_ver in (
-        "0.16.0",
-        "0.16.0+local",
-        "0.16.0.post1",
-        "0.16.1",
-        "0.17.0",
-        "0.17.0+local",
-        "0.17.0+abc.1",
-        "0.17.0.post1+g123",
+        "0.21.0",
+        "0.21.0+local",
+        "0.21.0.post1",
+        "0.21.1",
+        "0.22.0",
+        "0.22.0+local",
+        "0.22.0+abc.1",
+        "0.22.0.post1+g123",
         "0.99.9",
     ):
         assert is_compatible_core_version(ok_ver, spec=spec), ok_ver
 
     for bad_ver in (
-        "0.15.9",
-        "0.15.9+local",
-        "0.13.0",
-        "0.16.0rc1",
-        "0.16.0rc1+local",
-        "0.16.0.dev0",
-        "0.16.0a1",
-        "0.16.1a1",
-        "0.17.0+bad!",
+        "0.20.9",
+        "0.20.9+local",
+        "0.16.0",
+        "0.21.0rc1",
+        "0.21.0rc1+local",
+        "0.21.0.dev0",
+        "0.21.0a1",
+        "0.21.1a1",
+        "0.22.0+bad!",
         "1.0.0rc1",
         "1.0.0",
         "1.0.0+local",
@@ -103,26 +100,26 @@ def test_semver_range_accepts_newer_compatible_core_and_rejects_out_of_range(mon
     # Verify stdlib-only PEP 440 fallback matches packaging.SpecifierSet exactly.
     monkeypatch.setattr(core_compat, "_SpecifierSet", None)
     monkeypatch.setattr(core_compat, "_Version", None)
-    for ok_ver in ("0.16.0", "0.16.0+local", "0.17.0+local", "0.17.0.post1+g123"):
+    for ok_ver in ("0.21.0", "0.21.0+local", "0.22.0+local", "0.22.0.post1+g123"):
         assert is_compatible_core_version(ok_ver, spec=spec), f"stdlib failed to accept {ok_ver}"
-    for bad_ver in ("0.16.0rc1", "0.16.0rc1+local", "0.15.9+local", "1.0.0+local", "0.17.0+bad!"):
+    for bad_ver in ("0.21.0rc1", "0.21.0rc1+local", "0.20.9+local", "1.0.0+local", "0.22.0+bad!"):
         assert not is_compatible_core_version(bad_ver, spec=spec), f"stdlib failed to reject {bad_ver}"
 
     # A newer compatible 0.x Core passes runtime compatibility checks.
-    monkeypatch.setattr(core_compat.metadata, "version", lambda _name: "0.17.2")
+    monkeypatch.setattr(core_compat.metadata, "version", lambda _name: "0.22.2")
     verify_core_compatibility()
 
     # An older Core, pre-release, or breaking 1.0.0 Core is rejected.
-    monkeypatch.setattr(core_compat.metadata, "version", lambda _name: "0.15.0")
-    with pytest.raises(CoreCompatibilityError, match=">=0.16.0,<1.0"):
+    monkeypatch.setattr(core_compat.metadata, "version", lambda _name: "0.20.0")
+    with pytest.raises(CoreCompatibilityError, match=">=0.21.0,<1.0"):
         verify_core_compatibility()
 
-    monkeypatch.setattr(core_compat.metadata, "version", lambda _name: "0.16.0rc1")
-    with pytest.raises(CoreCompatibilityError, match=">=0.16.0,<1.0"):
+    monkeypatch.setattr(core_compat.metadata, "version", lambda _name: "0.21.0rc1")
+    with pytest.raises(CoreCompatibilityError, match=">=0.21.0,<1.0"):
         verify_core_compatibility()
 
     monkeypatch.setattr(core_compat.metadata, "version", lambda _name: "1.0.0")
-    with pytest.raises(CoreCompatibilityError, match=">=0.16.0,<1.0"):
+    with pytest.raises(CoreCompatibilityError, match=">=0.21.0,<1.0"):
         verify_core_compatibility()
 
 

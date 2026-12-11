@@ -10,14 +10,11 @@ import re
 import sqlite3
 
 
-# Locked Core release used by deterministic CI/container builds.
-# The floor stays 0.16.0 on purpose: it is the oldest release whose probed
-# capabilities this adapter still requires, and the probe -- not the floor --
-# decides whether a given install is usable. Only the lock and the "reviewed"
-# version move when the pinned release is refreshed. The accepted range itself
-# lives only in pyproject.toml; `core_version_spec` reads it back from the
-# installed metadata.
-CORE_VERSION = "0.21.0"
+# The accepted Core range lives only in pyproject.toml; `core_version_spec`
+# reads it back from the installed metadata. The locked/reviewed release
+# lives only in core-lock.json (read by scripts/core_lock.py from a checkout,
+# before any install); at runtime the installed Core version comes from
+# package metadata (`installed_core_version`), never a second constant.
 DATABASE_SCHEMA_VERSION = "2"
 
 _PEP440_FINAL_RE = re.compile(
@@ -37,6 +34,14 @@ except ImportError:  # pragma: no cover - stdlib fallback
 
 class CoreCompatibilityError(RuntimeError):
     """The installed Core does not support this adapter."""
+
+
+def installed_core_version() -> str:
+    """Version of the installed `wuwaterm` distribution."""
+    try:
+        return metadata.version("wuwaterm")
+    except metadata.PackageNotFoundError as exc:
+        raise CoreCompatibilityError("WuwaTerm Core is not installed") from exc
 
 
 def core_version_spec() -> str:
@@ -113,12 +118,13 @@ def wrapper_strip_is_native() -> bool:
     return hasattr(normalize, "strip_telegram_wrapper_noise")
 
 
-def strip_telegram_wrapper_noise(value: str, *, keep_paragraphs: bool = False) -> str:
+def strip_telegram_wrapper_noise(value: str) -> str:
     """Strip Telegram screenshot/wrapper markers using Core's native helper.
 
     Telegram-facing text only: version tags (`[Wuthering Waves 3.7]`), spoiler
     labels (`[spoiler]`), and quote bars are screenshot furniture, not content.
-    Core >= 0.16.0 always provides `wuwaterm.normalize.strip_telegram_wrapper_noise`.
+    Core >= 0.21.0 always provides `wuwaterm.normalize.strip_telegram_wrapper_noise`
+    and always keeps paragraph blank lines.
     """
     try:
         normalize = import_module("wuwaterm.normalize")
@@ -131,7 +137,7 @@ def strip_telegram_wrapper_noise(value: str, *, keep_paragraphs: bool = False) -
         raise CoreCompatibilityError(
             "installed WuwaTerm Core lacks wuwaterm.normalize.strip_telegram_wrapper_noise"
         )
-    return strip(value, keep_paragraphs=keep_paragraphs)
+    return strip(value)
 
 
 # What `/review` needs from the Core runtime (semantic-review-v1, segmentation-v1).
@@ -195,10 +201,7 @@ def probe_local_core_capabilities() -> frozenset[str]:
 
 def verify_core_compatibility() -> None:
     """Validate installed Core semver range and runtime capabilities."""
-    try:
-        version = metadata.version("wuwaterm")
-    except metadata.PackageNotFoundError as exc:
-        raise CoreCompatibilityError("WuwaTerm Core is not installed") from exc
+    version = installed_core_version()
     spec = core_version_spec()
     if not is_compatible_core_version(version, spec=spec):
         raise CoreCompatibilityError(

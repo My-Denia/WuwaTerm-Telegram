@@ -1,7 +1,6 @@
 """Read the reviewed Core artifact lock; never infer an artifact from 'latest'."""
 from __future__ import annotations
 
-import ast
 from datetime import datetime, timezone
 import json
 import re
@@ -52,22 +51,21 @@ def product_core_spec(root: Path = ROOT) -> str:
 
 
 def product_core_version(root: Path = ROOT) -> str:
-    """Return the locked Core release version and verify it fits pyproject.toml."""
+    """Return the locked Core release version from core-lock.json.
+
+    core-lock.json is the single home of the locked version; scripts run
+    from a checkout before anything is installed, so they read the file
+    rather than installed package metadata. The version must also fit the
+    `wuwaterm` range declared in pyproject.toml.
+    """
     spec = product_core_spec(root)
-    source = ast.parse((root / "src/wuwaterm_telegram/core_compat.py").read_text(encoding="utf-8"))
-    constants = [
-        n.value.value
-        for n in source.body
-        if isinstance(n, ast.Assign)
-        and any(isinstance(t, ast.Name) and t.id == "CORE_VERSION" for t in n.targets)
-        and isinstance(n.value, ast.Constant)
-        and isinstance(n.value.value, str)
-    ]
-    if len(constants) != 1:
-        raise LockError("runtime Core version constant is missing")
-    core_version = constants[0]
-    if not version_satisfies_spec(core_version, spec):
-        raise LockError("runtime and package Core versions disagree")
+    try:
+        lock = json.loads((root / "core-lock.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise LockError("missing or invalid Core artifact lock") from exc
+    core_version = lock.get("version") if isinstance(lock, dict) else None
+    if not isinstance(core_version, str) or not version_satisfies_spec(core_version, spec):
+        raise LockError("locked Core version does not fit the declared Core range")
     return core_version
 
 

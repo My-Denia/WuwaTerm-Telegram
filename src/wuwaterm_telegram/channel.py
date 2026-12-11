@@ -990,7 +990,7 @@ def _try_abort_superseded_operations(state: "_PostState") -> list[ChannelOperati
     # always eligible because a takeover edit proceeds as a new post (no yield).
     allowed_kinds: frozenset[ChannelOperationKind] = frozenset({"original", "edit"})
     if any(op.kind == "edit" for op in active_ops):
-        pipeline_plain = strip_telegram_wrapper_noise(state.raw_plain, keep_paragraphs=True)
+        pipeline_plain = strip_telegram_wrapper_noise(state.raw_plain)
         required_calls = _plan_channel_calls(
             state.runtime, pipeline_plain, state.raw_html
         ).required_calls
@@ -1477,7 +1477,7 @@ def _classify_post(state: _PostState) -> ChannelPostOutcome | None:
         return ChannelPostOutcome("permanent_skip", "no_text")
     if not state.had_raw_html:
         state.event("received", "no_html_plain_fallback")
-    pipeline_plain = strip_telegram_wrapper_noise(state.plain, keep_paragraphs=True)
+    pipeline_plain = strip_telegram_wrapper_noise(state.plain)
     state.pipeline_plain = pipeline_plain
     cjk = count_cjk(pipeline_plain)
     if pipeline_plain and cjk >= state.config.channel_min_cjk:
@@ -2335,7 +2335,7 @@ async def _long_html_stage(
                 exc.failure_stage = "html-input-split"
                 raise
             plain_seg = await call_plain(
-                strip_telegram_wrapper_noise(seg_plain, keep_paragraphs=True)
+                strip_telegram_wrapper_noise(seg_plain)
                 or seg_plain,
                 stage="plain-fallback",
                 context=seg_context,
