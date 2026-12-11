@@ -116,23 +116,10 @@ def _fetch_page(url: str) -> str:
     request = urllib.request.Request(url, headers={"User-Agent": _UA})
     with urllib.request.urlopen(request, timeout=30) as response:
         return response.read().decode("utf-8", "replace")
-def _page_progress(page_ids, known, counts):
-    """Fold one fetched page into known ids; return (fresh ids, next cursor).
-    Pages repeat pinned posts, so ids seen on more than one page are excluded
-    from the cursor candidates."""
-    for pid in page_ids:
-        counts[pid] += 1
-    fresh = [pid for pid in page_ids if pid not in known]
-    repeated = {pid for pid, c in counts.items() if c >= 2}
-    candidates = [pid for pid in fresh if pid not in repeated]
-    known.update(fresh)
-    return fresh, (min(candidates) if candidates else None)
 def cmd_fetch(args) -> int:
-    out_path = args.data_dir / "posts.jsonl"
-    known = {int(r["post_id"]) for r in _read_jsonl(out_path)}
-    known_min = min(known) if known else None
-    counts: Counter[int] = Counter()
-    fresh: list[dict] = []
+    # Full walk every run: pages ascend by id and carry no pinned markers, so
+    # the next cursor is simply this page's smallest id below the current one.
+    fetched: dict[int, dict] = {}
     before: int | None = None
     first = True
     while True:
@@ -141,24 +128,21 @@ def cmd_fetch(args) -> int:
         first = False
         url = f"https://t.me/s/{args.channel}" + (f"?before={before}" if before else "")
         page = parse_posts_html(_fetch_page(url))
-        page_ids = [int(p["post_id"]) for p in page]
-        if not page_ids:
+        if not page:
             break
-        fresh_ids, cursor = _page_progress(page_ids, known, counts)
-        fresh.extend(p for p in page if int(p["post_id"]) in set(fresh_ids))
-        if known_min is not None and min(page_ids) <= known_min:
+        for post in page:
+            fetched[int(post["post_id"])] = post
+        smaller = [int(p["post_id"]) for p in page if before is None or int(p["post_id"]) < before]
+        if not smaller:
             break
-        if cursor is None:
-            if before is None and known_min is not None and min(page_ids) > known_min:
-                before = min(page_ids)
-                continue
-            break
-        if cursor <= 1:
-            break
-        before = cursor
-    for post in fresh:
-        _append_jsonl(out_path, post)
-    print(f"fetched {len(fresh)} new posts; total: {len(known)}")
+        before = min(smaller)
+    out_path = args.data_dir / "posts.jsonl"
+    merged = {int(r["post_id"]): r for r in _read_jsonl(out_path)}
+    merged.update(fetched)  # latest fetched text wins (posts may be edited)
+    rows = [merged[pid] for pid in sorted(merged)]
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    print(f"fetched {len(fetched)} posts this run; total: {len(rows)}")
     return 0
 def make_backend(data_dir: Path):  # same construction as bot.py local mode
     src = Path(__file__).resolve().parent.parent / "src"
