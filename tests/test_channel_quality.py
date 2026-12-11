@@ -1,4 +1,5 @@
 """Pure-function tests for corpus gating, H3 name scoring, and chunking."""
+
 from __future__ import annotations
 
 import sys
@@ -24,15 +25,18 @@ def test_reference_gating_and_h3_name_score():
         {"zh": "甲", "en": ["Alpha", "Alfa"]},
         {"zh": "乙", "en": ["Beta"]},
     ]
-    assert h3_name_score([(source, translation, names)]) == (3, 3)
+    assert h3_name_score([(source, translation, names, "en")]) == (3, 3)
+    # Spellings of one name merge by summing (not max): Alpha + Alfa = 2 hits for two source mentions.
+    assert h3_name_score([("甲甲", "Alpha Alfa", names[:1], "en")]) == (2, 2)
+    # Direction "zh" (en->zh) counts English forms in the source and the zh form in the translation.
+    assert h3_name_score([("Alpha Alfa Beta", "甲乙", names, "zh")]) == (2, 3)
 
 
 def test_chunk_source_preserves_paragraphs_within_limit():
     paragraphs = ["a" * 2000, "b" * 2000, "c" * 100, "d" * 5000, "e" * 10]
     chunks = chunk_source("\n\n".join(paragraphs))
     assert chunks
-    assert all(len(chunk) <= 4096 for chunk in chunks)
-    for paragraph in paragraphs[:3] + paragraphs[4:]:
-        assert any(paragraph in chunk for chunk in chunks)
-    assert sum(chunk.count("d") for chunk in chunks) == 5000
+    assert all(len(chunk) <= 1800 for chunk in chunks)
+    for char, count in zip("abcde", [2000, 2000, 100, 5000, 10]):
+        assert sum(chunk.count(char) for chunk in chunks) == count
     assert chunk_source("") == []
