@@ -144,7 +144,7 @@ An optional `WUWATERM_SOURCE_REVISION` build argument may be supplied as a full 
 
 ## Channel quality sampling
 
-`scripts/channel_quality.py` is an offline operations tool for evaluating production channel translation accuracy and latency. It fetches the channel's public web-preview history, keeps posts hitting at least 2 distinct official terms (deterministic, no LLM), translates them through the same `CoreBackend.translate_text` path as production, and judges `channel-sample-v1` samples from either history or production with `term_review`, `check_structure`, then `semantic_review`. This is not the retired offline research harness removed from Core in #415: there is no separate benchmark corpus or judge prompt — sampling targets live production traffic through the existing Core abstraction, using `LocalCoreBackend` over a copied `terms.db`/`knowledge.db`.
+`scripts/channel_quality.py` is an offline operations tool for evaluating production channel translation accuracy and latency. It fetches the channel's public web-preview history, keeps posts hitting at least 2 distinct official terms (deterministic, no LLM), translates them through the same `CoreBackend.translate_text` path as production, and `judge` applies the same deterministic filter before judging `channel-sample-v1` samples from either history or production with `term_review`, `check_structure`, then `semantic_review`. This is not the retired offline research harness removed from Core in #415: there is no separate benchmark corpus or judge prompt — sampling targets live production traffic through the existing Core abstraction, using `LocalCoreBackend` over a copied `terms.db`/`knowledge.db`.
 
 ```sh
 python scripts/channel_quality.py --data-dir data/channel-quality fetch --channel <username>
@@ -154,7 +154,7 @@ python scripts/channel_quality.py --data-dir data/channel-quality judge --limit 
 python scripts/channel_quality.py --data-dir data/channel-quality report
 ```
 
-Copy the production databases into the data directory first; the channel username is only a CLI argument. All posts, samples, judgments and reports stay under `--data-dir` (`data/` is gitignored) and are never committed. `translate`/`judge` refuse to start during DeepSeek peak hours (Mon–Fri 01:00–04:00 and 06:00–10:00 UTC) unless `--allow-peak` is passed, and `judge` needs `WUWATERM_SEMANTIC_REVIEW_ENABLED=1` with the usual `WUWATERM_OPENAI_*` settings.
+Copy the production databases into the data directory first; the channel username is only a CLI argument. All posts, samples, judgments and reports stay under `--data-dir` (`data/` is gitignored) and are never committed. `translate`/`judge` refuse to start during DeepSeek peak hours (Mon–Fri 01:00–04:00 and 06:00–10:00 UTC) unless `--allow-peak` is passed, and `judge` needs `WUWATERM_SEMANTIC_REVIEW_ENABLED=1` with the usual `WUWATERM_OPENAI_*` settings. 网关要求额外请求头时，把 `WUWATERM_OPENAI_BASE_URL` 指向本地转发 adapter。
 
 ## Dependency audit
 

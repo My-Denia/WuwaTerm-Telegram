@@ -279,14 +279,28 @@ async def _judge_async(args) -> int:
     samples = _latest_by_id(_read_jsonl(args.samples or (args.data_dir / "samples.jsonl")))
     judged_path = args.data_dir / "judgments.jsonl"
     judged = {str(r["id"]) for r in _read_jsonl(judged_path) if r.get("id")}
-    todo = [r for r in samples if str(r["id"]) not in judged][:args.limit]
-    backend, done, stopped_at = make_backend(args.data_dir), 0, None
+    filtered_path = args.data_dir / "judge-filtered.jsonl"
+    filtered_ids = {str(r["id"]) for r in _read_jsonl(filtered_path) if r.get("id")}
+    already = len(judged | filtered_ids)
+    backend, done, filtered_count, stopped_at = make_backend(args.data_dir), 0, 0, None
+    cache: dict = {}
     try:
         if getattr(backend, "backend_kind", None) == "local" and \
                 os.getenv("WUWATERM_SEMANTIC_REVIEW_ENABLED", "").strip().casefold() not in {"1", "true", "yes", "on"}:
             raise SystemExit("set WUWATERM_SEMANTIC_REVIEW_ENABLED=1 for the local judge backend")
-        for sample in todo:
+        for sample in samples:
             sample_id, source, target = str(sample["id"]), str(sample.get("source", "")), str(sample.get("translation", ""))
+            if sample_id in judged or sample_id in filtered_ids:
+                continue
+            if done >= args.limit:
+                break
+            hits = await _official_hits(backend, source, cache)
+            if len(hits) < args.min_terms:
+                _append_jsonl(filtered_path, {"id": sample_id, "origin": sample.get("origin"),
+                    "hits": len(hits), "min_terms": args.min_terms, "at": _now_iso()})
+                filtered_ids.add(sample_id)
+                filtered_count += 1
+                continue
             direction, started = _target_lang(sample), time.monotonic()
             try:
                 review = await backend.term_review(source, target, _target_lang(sample))
@@ -322,7 +336,8 @@ async def _judge_async(args) -> int:
             done += 1
     finally:
         await backend.aclose()
-    print(f"judged={done} skipped_already={len(judged)}" + (f" stopped_at={stopped_at}" if stopped_at else ""))
+    print(f"judged={done} filtered_out={filtered_count} skipped_already={already}"
+          + (f" stopped_at={stopped_at}" if stopped_at else ""))
     return 0
 def _percentile(values: list[int], pct: float) -> int | None:
     ordered = sorted(values)
@@ -346,16 +361,21 @@ def cmd_report(args) -> int:
             verdicts[str(f.get("verdict"))] += 1
         for rule in row.get("structure_rules", []):
             rules[str(rule)] += 1
-        if isinstance(sample.get("latency_ms"), int):
+        if type(sample.get("latency_ms")) is int:
             latencies.setdefault(str(sample.get("origin")), []).append(sample["latency_ms"])
+    unknown_latency = sum(1 for sample, _ in joined if type(sample.get("latency_ms")) is not int)
+    filtered_ids = {str(r["id"]) for r in _read_jsonl(args.data_dir / "judge-filtered.jsonl") if r.get("id")} & set(samples)
+    retained = len(set(judgments) & set(samples))
     ratios = {}
     for confidence in ("high", "medium", "low"):
         flagged = sum(1 for _, r in completed if any(i.get("confidence") == confidence for i in r.get("semantic_issues", [])))
         ratios[confidence] = f"{flagged}/{len(completed)} ({flagged / len(completed) * 100:.1f}%)" if completed else "-"
     lines = [
         "# Channel translation quality report", "",
+        f"- Samples total: {len(samples)}",
+        f"- Passed deterministic filter (retained): {retained}; filtered out: {len(filtered_ids)}",
         f"- Samples judged: {len(joined)} ({dict(by_origin) or 'none'})",
-        f"- Semantic review completed: {len(completed)}",
+        f"- Actually reviewed (semantic completed): {len(completed)}",
         f"- Posts with semantic issue by confidence: high {ratios['high']}, medium {ratios['medium']}, low {ratios['low']}",
         f"- Semantic issue categories: {dict(categories.most_common()) or 'none'}",
         f"- Term-review verdicts: {dict(verdicts.most_common()) or 'none'}; verified total: {sum(int(r.get('term_verified') or 0) for _, r in joined)}",
@@ -365,6 +385,7 @@ def cmd_report(args) -> int:
     for origin in sorted(latencies):
         v = latencies[origin]
         lines.append(f"- {origin}: n={len(v)} p50={_percentile(v, 50)} p90={_percentile(v, 90)}")
+    lines.append(f"- 时间未知 {unknown_latency} 条 (latency_ms null; excluded from percentiles)")
     lines += ["", "Worst examples:", ""]
     for sample, row in sorted(joined, key=lambda p: _worst_score(p[1]), reverse=True)[:8]:
         if not _worst_score(row):
@@ -398,6 +419,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("judge")
     p.add_argument("--samples", type=Path, default=None)
     p.add_argument("--limit", type=int, default=50)
+    p.add_argument("--min-terms", type=int, default=DEFAULT_MIN_TERMS)
     p.add_argument("--allow-peak", action="store_true")
     p.set_defaults(func=lambda a: asyncio.run(_judge_async(a)))
     p = sub.add_parser("report")
