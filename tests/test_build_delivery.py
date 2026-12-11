@@ -418,7 +418,7 @@ class Delivery:
         shutil.copytree(ROOT / "scripts", self.repo / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copytree(ROOT / "src", self.repo / "src", ignore=shutil.ignore_patterns("__pycache__"))
         import core_lock
-        self.core_version = core_lock.product_core_version()
+        self.core_version = core_lock.load_lock(ROOT / "core-lock.json")["version"]
         self.core = wheel(tmp_path / f"wuwaterm-{self.core_version}-py3-none-any.whl", "wuwaterm", self.core_version,
                           {"wuwaterm/__init__.py": b'"""Core fixture."""\n',
                            "wuwaterm/cli.py": b"def main():\n    return 0\n",

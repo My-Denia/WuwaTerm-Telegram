@@ -2601,7 +2601,7 @@ async def _http_translation_reply(
     input_limit: int = LLM_INPUT_CHAR_LIMIT,
 ) -> TranslationReply:
     """Serve `/tr` and `/sentence` via an independent Core HTTP service."""
-    prepared = strip_telegram_wrapper_noise(request.text, keep_paragraphs=True)
+    prepared = strip_telegram_wrapper_noise(request.text)
     if not prepared:
         return TranslationReply(EMPTY_INPUT_MESSAGE)
     if len(prepared) > input_limit:
@@ -2662,7 +2662,7 @@ async def telegram_translation_reply(
         service,
         translator,
         TranslationJob(
-            text=strip_telegram_wrapper_noise(request.text, keep_paragraphs=True),
+            text=strip_telegram_wrapper_noise(request.text),
             markup=request.html,
             forced_to_chinese=request.forced_to_chinese,
         ),

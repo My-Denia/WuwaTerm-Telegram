@@ -14,6 +14,7 @@ import re
 import stat
 import sys
 
+from .core_compat import CoreCompatibilityError, installed_core_version
 from .state_paths import state_paths
 
 
@@ -88,7 +89,7 @@ def identity(root: Path = Path("/app")) -> dict[str, object]:
     the wheel was built from that commit or that a running bot is ready.
     """
     telegram_version = metadata.version("wuwaterm-telegram")
-    core_version = metadata.version("wuwaterm")
+    core_version = installed_core_version()
     source_file = root / ".build-revision"
     revision = source_file.read_text(encoding="ascii").strip() if source_file.exists() else ""
     if revision and not _REVISION.fullmatch(revision):
@@ -429,7 +430,7 @@ def main(argv: list[str] | None = None) -> int:
     except OperationsError as exc:
         print(f"could not determine {args.command}: {exc}", file=sys.stderr)
         return 1
-    except (OSError, UnicodeError, ValueError, metadata.PackageNotFoundError) as exc:
+    except (CoreCompatibilityError, OSError, UnicodeError, ValueError, metadata.PackageNotFoundError) as exc:
         print(f"could not determine {args.command}: {type(exc).__name__}", file=sys.stderr)
         return 1
     print(json.dumps(result, sort_keys=True))

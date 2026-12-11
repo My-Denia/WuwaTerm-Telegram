@@ -26,7 +26,7 @@ def make_wheel(path: Path, name: str, version: str) -> str:
 
 @pytest.fixture()
 def wheels(tmp_path):
-    core_version = core_lock.product_core_version()
+    core_version = core_lock.load_lock(ROOT / "core-lock.json")["version"]
     telegram_version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
     core = tmp_path / "in" / f"wuwaterm-{core_version}-py3-none-any.whl"
     telegram = tmp_path / "in" / f"wuwaterm_telegram-{telegram_version}-py3-none-any.whl"
@@ -80,7 +80,7 @@ def test_unverified_local_core_creates_no_context(tmp_path, monkeypatch, wheels,
         core_sha = "0" * 64
     else:
         core_sha = make_wheel(core, "wuwaterm" if change == "version" else "other",
-                              "9.9" if change == "version" else core_lock.product_core_version())
+                              "9.9" if change == "version" else core_lock.load_lock(ROOT / "core-lock.json")["version"])
     with pytest.raises(SystemExit, match="SHA-256 mismatch|wrong version|wrong package name"):
         prepare(monkeypatch, tmp_path, "--local-core-wheel", str(core), "--local-core-sha256", core_sha,
                 "--telegram", str(telegram), "--telegram-sha256", telegram_sha)

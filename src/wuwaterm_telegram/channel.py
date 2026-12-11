@@ -49,7 +49,6 @@ from .channel_operations import (
     ChannelOperationBudget,
     ChannelOperationKind,
     ChannelOperationRegistry,
-    add_budget_cancel_callback,
     compute_content_key,
     new_operation_id,
 )
@@ -67,7 +66,7 @@ from .core_backend import (
     CoreBackendError,
     HttpCoreBackend,
 )
-from .core_compat import strip_telegram_wrapper_noise
+from .core_compat import installed_core_version, strip_telegram_wrapper_noise
 from .runtime_keys import (
     CHANNEL_CAPACITY_NOTIFIER_KEY,
     CHANNEL_QUEUE_KEY,
@@ -88,7 +87,6 @@ from .telegram_html import (
     strip_telegram_html,
     telegram_html_has_tags,
     translate_html_async,
-    translator_supports_protected_context,
     validate_telegram_html,
 )
 from .telegram_text import (
@@ -870,7 +868,7 @@ async def _run_coro_with_budget_cancel(
         if not task.done():
             task.cancel()
 
-    remove_cb = add_budget_cancel_callback(budget, _on_budget_cancel)
+    remove_cb = budget.add_cancel_callback(_on_budget_cancel)
     timer: asyncio.TimerHandle | None = None
     if remaining is not None:
         loop = asyncio.get_running_loop()
@@ -990,7 +988,7 @@ def _try_abort_superseded_operations(state: "_PostState") -> list[ChannelOperati
     # always eligible because a takeover edit proceeds as a new post (no yield).
     allowed_kinds: frozenset[ChannelOperationKind] = frozenset({"original", "edit"})
     if any(op.kind == "edit" for op in active_ops):
-        pipeline_plain = strip_telegram_wrapper_noise(state.raw_plain, keep_paragraphs=True)
+        pipeline_plain = strip_telegram_wrapper_noise(state.raw_plain)
         required_calls = _plan_channel_calls(
             state.runtime, pipeline_plain, state.raw_html
         ).required_calls
@@ -1123,7 +1121,7 @@ def _record_channel_sample(
         )
         backend = state.http_backend
         if backend is None:
-            core_version = metadata.version("wuwaterm")
+            core_version = installed_core_version()
         else:
             meta = backend.cached_meta
             core_version = meta.service_version if meta is not None else "unknown"
@@ -1477,7 +1475,7 @@ def _classify_post(state: _PostState) -> ChannelPostOutcome | None:
         return ChannelPostOutcome("permanent_skip", "no_text")
     if not state.had_raw_html:
         state.event("received", "no_html_plain_fallback")
-    pipeline_plain = strip_telegram_wrapper_noise(state.plain, keep_paragraphs=True)
+    pipeline_plain = strip_telegram_wrapper_noise(state.plain)
     state.pipeline_plain = pipeline_plain
     cjk = count_cjk(pipeline_plain)
     if pipeline_plain and cjk >= state.config.channel_min_cjk:
@@ -2253,11 +2251,7 @@ async def _translate_channel_input(
             to_chinese=to_chinese,
             before_llm_call=before_llm_call,
             execution_budget=budget,
-            context=(
-                context
-                if context is not None and translator_supports_protected_context(translator)
-                else None
-            ),
+            context=context,
         )
         return translated_seg, True
 
@@ -2335,7 +2329,7 @@ async def _long_html_stage(
                 exc.failure_stage = "html-input-split"
                 raise
             plain_seg = await call_plain(
-                strip_telegram_wrapper_noise(seg_plain, keep_paragraphs=True)
+                strip_telegram_wrapper_noise(seg_plain)
                 or seg_plain,
                 stage="plain-fallback",
                 context=seg_context,

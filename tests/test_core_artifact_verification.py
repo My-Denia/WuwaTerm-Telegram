@@ -24,7 +24,7 @@ import install_verified  # noqa: E402
 
 def artifact_lock() -> dict:
     """A synthetic Actions-artifact lock; the committed lock pins a release."""
-    version = core_lock.product_core_version()
+    version = core_lock.load_lock(ROOT / "core-lock.json")["version"]
     return {
         "schema": 2,
         "kind": "github-actions-artifact",
@@ -258,7 +258,6 @@ def test_artifact_lock_expiry_rejected_before_installation(tmp_path):
 def test_committed_lock_pins_the_stable_core_release():
     lock = core_lock.load_lock(ROOT / "core-lock.json")
     assert lock["kind"] == "github-release"
-    assert lock["version"] == core_lock.product_core_version()
     assert lock["filename"] == f"wuwaterm-{lock['version']}-py3-none-any.whl"
     assert lock["tag"] == f"v{lock['version']}"
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))

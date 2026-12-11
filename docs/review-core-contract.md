@@ -47,11 +47,10 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (verif
   (>2,000 chars) use paragraph-aware balanced HTML segmentation (preserving
   inter-segment blank lines verbatim) when markup is present, or Core's
   `segmentation-v1` + `TranslationContext(before=ContextBefore(...))` for plain
-  text. From Core `0.18.0` on, local Core `translate_protected_async` accepts
+  text. From Core `0.17.0` on, local Core `translate_protected_async` accepts
   `context`, so cross-segment context runs on protected HTML as well as on
   plain segmentation; an HTTP Core supplies the same input only when it
-  advertises both `protected-translation-v1` and `translation-context-v1`, and
-  a local Core that predates the parameter keeps running plain fallback. Long
+  advertises both `protected-translation-v1` and `translation-context-v1`. Long
   HTML replies (>4,096 UTF-16 units) split into balanced HTML chunks rather
   than stripping all markup, falling back to plain text only when tag
   validation or Telegram delivery fails. Before delivery, zero-cost
@@ -66,11 +65,10 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (verif
   and normalizes PTB 22.8's `<pre><code class="{language}">` to Telegram Bot
   API's `<pre><code class="language-{language}">` on input and delivery.
 - Telegram wrapper cleanup: the adapter owns screenshot marker removal via Core's
-  native `wuwaterm.normalize.strip_telegram_wrapper_noise(..., keep_paragraphs=True)`.
-  From Core 0.21.0 (#461) paragraph blank lines are always kept, so
-  `keep_paragraphs` no longer changes the result; the adapter still passes it
-  because the declared range includes older Core releases where the default
-  folds paragraphs onto one line.
+  native `wuwaterm.normalize.strip_telegram_wrapper_noise(value)`.
+  From Core 0.21.0 (My-Denia/WuwaTerm#461) paragraph blank lines are always kept,
+  and the range declared in `pyproject.toml` starts at or above that release, so the adapter passes no
+  `keep_paragraphs` argument.
   The pre-0.13.0 `normalize_user_text` fallback has been removed (`MY-360`
   documentation aligned). `/tr` and linked-channel plain routes strip markers;
   HTML payloads stay untouched so placeholders remain aligned. Line-leading
