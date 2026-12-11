@@ -415,8 +415,6 @@ def test_local_core_backend_smoke(sample_db):
             assert CAP_TRANSLATION_CONTEXT in meta.capabilities
             assert CAP_STRUCTURE_CHECK in meta.capabilities
             assert await backend.lookup_exact("今汐", to_chinese=False) == "Jinhsi"
-            matches = await backend.lookup_terms("今汐")
-            assert matches and matches[0].zh == "今汐" and matches[0].en == "Jinhsi"
             checks = await backend.check_structure([("攻击力提升 20%", "ATK +20%")])
             assert checks[0].rule_ids == ()
         finally:

@@ -17,8 +17,6 @@ import sqlite3
 # decides whether a given install is usable. Only the lock and the "reviewed"
 # version move when the pinned release is refreshed.
 CORE_VERSION = "0.20.0"
-MIN_CORE_VERSION = "0.16.0"
-MAX_CORE_VERSION_EXCLUSIVE = "1.0.0"
 CORE_VERSION_SPEC = ">=0.16.0,<1.0"
 DATABASE_SCHEMA_VERSION = "2"
 
@@ -51,24 +49,6 @@ def _stdlib_final_version_key(version: str) -> tuple[int, tuple[int, ...], int]:
         parts.append(0)
     post = int(match.group("post")) if match.group("post") is not None else -1
     return (epoch, tuple(parts), post)
-
-
-def parse_version_tuple(version: str) -> tuple[int, int, int]:
-    """Extract the (major, minor, patch) numeric tuple of a final PEP 440 version."""
-    _epoch, parts, _post = _stdlib_final_version_key(version)
-    return (parts[0], parts[1], parts[2])
-
-
-def _version_at_least(version: str, minimum: str) -> bool:
-    if _Version is not None:
-        try:
-            return _Version(version) >= _Version(minimum)
-        except _InvalidVersion:
-            return False
-    try:
-        return _stdlib_final_version_key(version) >= _stdlib_final_version_key(minimum)
-    except ValueError:
-        return False
 
 
 def is_compatible_core_version(
