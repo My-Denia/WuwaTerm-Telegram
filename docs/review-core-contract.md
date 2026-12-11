@@ -68,7 +68,7 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (verif
 - Telegram wrapper cleanup: the adapter owns screenshot marker removal via Core's
   native `wuwaterm.normalize.strip_telegram_wrapper_noise(value)`.
   From Core 0.21.0 (My-Denia/WuwaTerm#461) paragraph blank lines are always kept,
-  and the declared range starts at 0.21.0, so the adapter passes no
+  and the range declared in `pyproject.toml` starts at or above that release, so the adapter passes no
   `keep_paragraphs` argument.
   The pre-0.13.0 `normalize_user_text` fallback has been removed (`MY-360`
   documentation aligned). `/tr` and linked-channel plain routes strip markers;

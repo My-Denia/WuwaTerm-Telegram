@@ -97,14 +97,6 @@ def test_semver_range_accepts_newer_compatible_core_and_rejects_out_of_range(mon
     ):
         assert not is_compatible_core_version(bad_ver, spec=spec), bad_ver
 
-    # Verify stdlib-only PEP 440 fallback matches packaging.SpecifierSet exactly.
-    monkeypatch.setattr(core_compat, "_SpecifierSet", None)
-    monkeypatch.setattr(core_compat, "_Version", None)
-    for ok_ver in ("0.21.0", "0.21.0+local", "0.22.0+local", "0.22.0.post1+g123"):
-        assert is_compatible_core_version(ok_ver, spec=spec), f"stdlib failed to accept {ok_ver}"
-    for bad_ver in ("0.21.0rc1", "0.21.0rc1+local", "0.20.9+local", "1.0.0+local", "0.22.0+bad!"):
-        assert not is_compatible_core_version(bad_ver, spec=spec), f"stdlib failed to reject {bad_ver}"
-
     # A newer compatible 0.x Core passes runtime compatibility checks.
     monkeypatch.setattr(core_compat.metadata, "version", lambda _name: "0.22.2")
     verify_core_compatibility()

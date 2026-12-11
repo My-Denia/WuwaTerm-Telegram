@@ -42,8 +42,8 @@ def compute_content_key(plain: str, html_text: str | None) -> str:
 class ChannelOperationBudget(OperationExecutionBudget):
     """``OperationExecutionBudget`` that fires cancel callbacks strictly once.
 
-    Core's native ``add_cancel_callback`` (present since before the 0.21.0
-    floor) owns registration and dispatch; this subclass only guards
+    Core's native ``add_cancel_callback`` (present since Core 0.17.0)
+    owns registration and dispatch; this subclass only guards
     ``cancel`` so a second cancel does not re-invoke the callbacks.
     """
 
@@ -57,12 +57,6 @@ class ChannelOperationBudget(OperationExecutionBudget):
         super().cancel(reason)
 
 
-def add_budget_cancel_callback(
-    budget: OperationExecutionBudget,
-    callback: Callable[[], None],
-) -> Callable[[], None]:
-    """Subscribe to cooperative cancellation on a Core execution budget."""
-    return budget.add_cancel_callback(callback)
 
 
 @dataclass

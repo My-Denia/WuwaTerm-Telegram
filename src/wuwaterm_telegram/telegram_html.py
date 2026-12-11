@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from html import unescape
 from html.parser import HTMLParser
-from inspect import signature
 import re
 from typing import Callable
 
@@ -118,16 +117,6 @@ def normalize_telegram_html(html_text: str) -> str:
     return "".join(parts)
 
 
-def translator_supports_protected_context(translator) -> bool:
-    """True iff ``translator.translate_protected_async`` accepts a ``context`` arg."""
-    fn = getattr(translator, "translate_protected_async", None)
-    if fn is None:
-        return False
-    try:
-        return "context" in signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-
 # Retry without formatting only for unusable model content, never for quota,
 # network, authorization or freshness failures.
 HTML_CONTENT_FAILURE_REASONS = frozenset({"invalid_response", "html_integrity"})
@@ -234,7 +223,7 @@ async def translate_html_async(
         kwargs = {"to_chinese": to_chinese, "before_llm_call": before_llm_call}
         if execution_budget is not None:
             kwargs["execution_budget"] = execution_budget
-        if context is not None and translator_supports_protected_context(translator):
+        if context is not None:
             kwargs["context"] = context
         translated = await translator.translate_protected_async(
             protected, **kwargs

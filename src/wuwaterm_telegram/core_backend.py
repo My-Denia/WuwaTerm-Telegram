@@ -50,7 +50,6 @@ from wuwaterm.segmentation import (
 )
 from wuwaterm.structural_checks import check_segment_structure
 
-from .channel_operations import add_budget_cancel_callback
 from .core_compat import installed_core_version, probe_local_core_capabilities
 from .review_backend import (
     CODE_INTERNAL,
@@ -683,7 +682,7 @@ class HttpCoreBackend:
                 if not task.done():
                     task.cancel()
 
-            remove_cb = add_budget_cancel_callback(budget, _on_budget_cancel)
+            remove_cb = budget.add_cancel_callback(_on_budget_cancel)
 
         if remaining is not None:
             loop = asyncio.get_running_loop()
@@ -814,7 +813,7 @@ class HttpCoreBackend:
                     if not waiter.done():
                         waiter.cancel()
 
-                remove_cb = add_budget_cancel_callback(budget, _on_budget_cancel)
+                remove_cb = budget.add_cancel_callback(_on_budget_cancel)
 
             if remaining is not None:
                 def _on_deadline() -> None:

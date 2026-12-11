@@ -23,15 +23,6 @@ _PEP440_FINAL_RE = re.compile(
     r"(?:\+(?P<local>[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*))?\Z"
 )
 
-try:
-    from packaging.specifiers import SpecifierSet as _SpecifierSet
-    from packaging.version import InvalidVersion as _InvalidVersion, Version as _Version
-except ImportError:  # pragma: no cover - stdlib fallback
-    _SpecifierSet = None
-    _InvalidVersion = ValueError
-    _Version = None
-
-
 class CoreCompatibilityError(RuntimeError):
     """The installed Core does not support this adapter."""
 
@@ -78,13 +69,12 @@ def is_compatible_core_version(
     *,
     spec: str,
 ) -> bool:
-    """True when ``version`` satisfies the PEP 440 Core version specifier."""
-    if _SpecifierSet is not None and _Version is not None:
-        try:
-            parsed = _Version(version)
-            return _SpecifierSet(spec).contains(parsed, prereleases=False)
-        except (_InvalidVersion, ValueError):
-            return False
+    """True when ``version`` satisfies the PEP 440 Core version specifier.
+
+    Standard-library evaluation only: this is the production path (the
+    `packaging` library is not in requirements.lock) and the one scripts
+    import from a bare checkout.
+    """
     try:
         parsed_key = _stdlib_final_version_key(version)
     except ValueError:
@@ -123,8 +113,9 @@ def strip_telegram_wrapper_noise(value: str) -> str:
 
     Telegram-facing text only: version tags (`[Wuthering Waves 3.7]`), spoiler
     labels (`[spoiler]`), and quote bars are screenshot furniture, not content.
-    Core >= 0.21.0 always provides `wuwaterm.normalize.strip_telegram_wrapper_noise`
-    and always keeps paragraph blank lines.
+    The declared Core range always provides
+    `wuwaterm.normalize.strip_telegram_wrapper_noise`, which always keeps
+    paragraph blank lines.
     """
     try:
         normalize = import_module("wuwaterm.normalize")

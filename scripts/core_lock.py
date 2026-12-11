@@ -50,25 +50,6 @@ def product_core_spec(root: Path = ROOT) -> str:
     return specs[0]
 
 
-def product_core_version(root: Path = ROOT) -> str:
-    """Return the locked Core release version from core-lock.json.
-
-    core-lock.json is the single home of the locked version; scripts run
-    from a checkout before anything is installed, so they read the file
-    rather than installed package metadata. The version must also fit the
-    `wuwaterm` range declared in pyproject.toml.
-    """
-    spec = product_core_spec(root)
-    try:
-        lock = json.loads((root / "core-lock.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise LockError("missing or invalid Core artifact lock") from exc
-    core_version = lock.get("version") if isinstance(lock, dict) else None
-    if not isinstance(core_version, str) or not version_satisfies_spec(core_version, spec):
-        raise LockError("locked Core version does not fit the declared Core range")
-    return core_version
-
-
 def timestamp(value: object) -> datetime:
     if not isinstance(value, str):
         raise LockError("invalid producer timestamp")
@@ -88,15 +69,9 @@ def load_lock(path: Path) -> dict:
             raise LockError("unsupported Core lock schema")
         if lock.get("repository") != REPOSITORY:
             raise LockError("unexpected Core repository")
-        version = product_core_version()
-        spec = product_core_spec()
-        lock_version = lock.get("version")
-        if (
-            not isinstance(lock_version, str)
-            or lock_version != version
-            or not version_satisfies_spec(lock_version, spec)
-        ):
-            raise LockError("Core lock version differs from package dependency")
+        version = lock.get("version")
+        if not isinstance(version, str) or not version_satisfies_spec(version, product_core_spec()):
+            raise LockError("locked Core version does not fit the declared Core range")
         if lock.get("filename") != f"wuwaterm-{version}-py3-none-any.whl":
             raise LockError("unexpected Core wheel filename")
         if not isinstance(lock.get("sha256"), str) or not HEX64.fullmatch(lock["sha256"]):
