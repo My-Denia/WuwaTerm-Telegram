@@ -45,9 +45,10 @@ jobs:
         run: |
           if [ "$EVENT" = pull_request ] && [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
             # Three dots: the commits the pull request adds, not the base
-            # branch's since it forked. An empty or unusable range leaves the
-            # file empty and the run widens.
-            git diff --name-only --no-renames "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed-paths"
+            # branch's since it forked. A range git cannot resolve (rewritten
+            # base, no common ancestor) leaves the file empty and the run
+            # widens instead of failing here.
+            git diff --name-only --no-renames "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed-paths" || : > "$RUNNER_TEMP/changed-paths"
           else
             : > "$RUNNER_TEMP/changed-paths"
           fi
@@ -79,8 +80,16 @@ jobs:
       - name: Install the verified wheels and the locked dependencies
         run: |
           python -m venv "$RUNNER_TEMP/unit-env"
-          "$RUNNER_TEMP/unit-env/bin/python" -m pip install --disable-pip-version-check --no-deps "$RUNNER_TEMP"/core-wheel/*.whl
+          core=("$RUNNER_TEMP"/core-wheel/wuwaterm-*.whl)
+          native=("$RUNNER_TEMP"/core-wheel/wuwaterm_text_kernel-*.whl)
+          test "${#core[@]}" -eq 1 && test "${#native[@]}" -eq 1
+          test -f "${core[0]}" && test -f "${native[0]}"
+          "$RUNNER_TEMP/unit-env/bin/python" -m pip install --disable-pip-version-check --no-deps "${core[0]}" "${native[0]}"
           "$RUNNER_TEMP/unit-env/bin/python" -m pip install --disable-pip-version-check --no-deps --require-hashes -r requirements.lock
+          # The suite reads the installed distribution's version and startup
+          # probe, so the product itself has to be installed, not just imported
+          # from src. Editable is not enough: the metadata comes from the build.
+          "$RUNNER_TEMP/unit-env/bin/python" -m pip install --disable-pip-version-check --no-deps .
           "$RUNNER_TEMP/unit-env/bin/python" -m pip check
       - name: Run Telegram tests from the source tree
         run: |

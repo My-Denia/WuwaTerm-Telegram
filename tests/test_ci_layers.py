@@ -23,6 +23,7 @@ import ci_gate  # noqa: E402
 import ci_route  # noqa: E402
 
 LOCK = json.loads((ROOT / "core-lock.json").read_text(encoding="utf-8"))
+CI = ROOT / ".github" / "workflows" / "ci.yml"
 
 
 def test_documentation_skips_the_suite_and_the_build() -> None:
@@ -105,6 +106,13 @@ def test_the_gate_rejects_anything_else(route: str, matrix: tuple[str, str, str]
     assert ci_gate.problems(route, ci_gate.results(needs(*matrix))) != []
 
 
+def test_the_gate_rejects_a_job_its_matrix_does_not_name() -> None:
+    """A job added to the gate's needs must get a row here, or it is judged by nothing."""
+    found = ci_gate.results(needs("success", "skipped", "skipped"))
+    found["integration"] = "success"
+    assert ci_gate.problems("unit", found) == ["integration is not part of route 'unit'"]
+
+
 def test_the_gate_fails_its_run_on_a_wrong_matrix() -> None:
     with pytest.raises(SystemExit) as error:
         ci_gate.main(["--route", "unit", "--needs", json.dumps(needs("skipped", "success", "success"))])
@@ -113,6 +121,20 @@ def test_the_gate_fails_its_run_on_a_wrong_matrix() -> None:
 
 def test_the_gate_runs_clean_on_the_matching_matrix() -> None:
     assert ci_gate.main(["--route", "unit", "--needs", json.dumps(needs("success", "skipped", "skipped"))]) == 0
+
+
+def test_the_light_layer_installs_the_project_before_pip_check() -> None:
+    """`importlib.metadata.version("wuwaterm-telegram")` and the startup probe
+    read the installed distribution, so the source tree alone is not enough."""
+    text = CI.read_text(encoding="utf-8")
+    unit = text[text.index("  unit:\n"):text.index("  package:\n")]
+    assert unit.index("-m pip install --disable-pip-version-check --no-deps .") < unit.index("-m pip check")
+    # The wheels are named exactly, not globbed into pip.
+    assert 'core=("$RUNNER_TEMP"/core-wheel/wuwaterm-*.whl)' in unit
+    assert 'native=("$RUNNER_TEMP"/core-wheel/wuwaterm_text_kernel-*.whl)' in unit
+    assert 'test "${#core[@]}" -eq 1 && test "${#native[@]}" -eq 1' in unit
+    assert '"${core[0]}" "${native[0]}"' in unit
+
 
 
 def test_the_record_names_the_locked_core_and_the_checked_out_telegram() -> None:

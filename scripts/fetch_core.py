@@ -152,22 +152,34 @@ def release_native_wheel(lock: dict) -> bytes:
 def reuse_verified(lock: dict, output_dir: Path) -> bool:
     """Verify an already-present wheel set instead of downloading it again.
 
-    Returns False when nothing is there. Every present file is checked against
-    the lock's digest and metadata, so a partly restored cache is an error
-    rather than a silent download.
+    Returns False when the directory is absent or empty. Anything else in it has
+    to be exactly the locked files: a stray wheel, a half restored cache or a
+    directory where a wheel belongs is an error, not a download, because the
+    caller installs from what is here.
     """
     pinned = []
     native = lock.get("native_kernel")
     if native:
         pinned.append((native["filename"], native["sha256"], "wuwaterm-text-kernel", native["version"]))
     pinned.append((lock["filename"], lock["sha256"], "wuwaterm", lock["version"]))
-    present = [item for item in pinned if (output_dir / item[0]).is_file()]
+    if not output_dir.exists():
+        return False
+    if not output_dir.is_dir():
+        raise LockError("reused Core wheel path is not a directory")
+    present = {entry.name for entry in output_dir.iterdir()}
     if not present:
         return False
-    if len(present) != len(pinned):
+    expected = {item[0] for item in pinned}
+    extra = sorted(present - expected)
+    if extra:
+        raise LockError("reused Core wheel directory holds unexpected entries: " + ", ".join(extra[:5]))
+    if present != expected:
         raise LockError("reused Core wheels are incomplete")
     for filename, digest, package, version in pinned:
-        check_wheel(output_dir / filename, digest, package, version)
+        path = output_dir / filename
+        if not path.is_file():
+            raise LockError("reused Core wheel is not a regular file: " + filename)
+        check_wheel(path, digest, package, version)
     return True
 
 

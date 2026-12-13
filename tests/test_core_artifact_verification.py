@@ -442,3 +442,20 @@ def test_a_half_restored_wheel_set_is_an_error_not_a_download(tmp_path):
     write_wheels(tmp_path, {lock["filename"]: files[lock["filename"]]})
     with pytest.raises(core_lock.LockError, match="incomplete"):
         fetch_core.reuse_verified(lock, tmp_path)
+
+
+def test_an_unlocked_wheel_in_the_reuse_directory_is_refused(tmp_path):
+    """The caller installs what is here, so nothing here may be unvouched for."""
+    lock, files = locked_wheels()
+    write_wheels(tmp_path, files)
+    (tmp_path / "wuwaterm-9.9.9-py3-none-any.whl").write_bytes(b"unlocked Core")
+    with pytest.raises(core_lock.LockError, match="unexpected entries: wuwaterm-9.9.9"):
+        fetch_core.reuse_verified(lock, tmp_path)
+
+
+def test_a_wheel_name_taken_by_a_directory_is_refused(tmp_path):
+    lock, files = locked_wheels()
+    (tmp_path / lock["filename"]).mkdir(parents=True)
+    write_wheels(tmp_path, {lock["native_kernel"]["filename"]: files[lock["native_kernel"]["filename"]]})
+    with pytest.raises(core_lock.LockError, match="is not a regular file"):
+        fetch_core.reuse_verified(lock, tmp_path)

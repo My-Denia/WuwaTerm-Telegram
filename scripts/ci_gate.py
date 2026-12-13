@@ -38,6 +38,10 @@ def problems(route: str, results: dict[str, str]) -> list[str]:
         f"{name} was {results.get(name, 'missing')}, expected {wanted}"
         for name, wanted in expected.items()
         if results.get(name) != wanted
+    ] + [
+        # A job added to the gate's needs without a row here would otherwise be
+        # judged by nothing at all.
+        f"{name} is not part of route {route!r}" for name in sorted(set(results) - set(expected))
     ]
 
 
