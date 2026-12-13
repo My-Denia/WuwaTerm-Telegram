@@ -73,13 +73,31 @@ def _artifacts(root: Path, core_version: str) -> dict[str, str] | None:
     )
     if not isinstance(source, str) or not _REVISION.fullmatch(source):
         raise OperationsError("invalid Core source identity in lock")
-    return {
+    artifacts = {
         "core_lock_sha256": hashlib.sha256(lock_bytes).hexdigest(),
         "core_wheel_sha256": core_sha,
         "telegram_wheel_sha256": telegram_sha,
         "core_producer_kind": producer,
         "core_source_revision_claim": source,
     }
+    # The native kernel wheel is bound only when the image carries its listing;
+    # a listing the lock does not pin is an artifact mismatch, not a detail.
+    native_listing = wheels / "native.filename"
+    if native_listing.exists() or "native_kernel" in lock:
+        if not native_listing.exists():
+            raise OperationsError("missing native kernel listing for pinned native kernel")
+        native = lock.get("native_kernel")
+        if not isinstance(native, dict):
+            raise OperationsError("native kernel listing without a pinned native kernel")
+        native_name = _filename(native.get("filename"))
+        native_sha = native.get("sha256")
+        if not isinstance(native_sha, str) or not _SHA256.fullmatch(native_sha):
+            raise OperationsError("invalid native kernel wheel digest")
+        listed_native = _filename(native_listing.read_text(encoding="ascii").strip())
+        if listed_native != native_name or _digest(wheels / native_name) != native_sha:
+            raise OperationsError("native kernel artifact mismatch")
+        artifacts["native_kernel_wheel_sha256"] = native_sha
+    return artifacts
 
 
 def identity(root: Path = Path("/app")) -> dict[str, object]:

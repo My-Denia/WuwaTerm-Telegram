@@ -1122,10 +1122,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--tag", help="annotated or lightweight tag that must peel to the commit")
     official = p.add_argument_group("official Core", "the committed core-lock.json decides the Core wheel")
     official.add_argument("--core-wheel", type=Path)
+    official.add_argument("--native-wheel", type=Path, help="native kernel wheel pinned by the committed lock")
     local = p.add_argument_group("local Core", "an explicit Core wheel; the committed lock is untouched")
     local.add_argument("--local-core-wheel", type=Path)
     local.add_argument("--local-core-sha256")
     local.add_argument("--local-core-source-commit")
+    local.add_argument("--local-native-wheel", type=Path)
+    local.add_argument("--local-native-sha256")
     p.add_argument("--telegram-wheel", type=Path, required=True)
     p.add_argument("--wheelhouse", type=Path, help="dependency wheels; builds offline with --network none")
     p.add_argument("--authority", choices=("local-source", "official-ci"), default="local-source")
@@ -1141,6 +1144,12 @@ def main(argv: list[str] | None = None) -> int:
             p.error("use --core-wheel, or --local-core-wheel with --local-core-sha256 and --local-core-source-commit")
         if is_local and (not HEX64.fullmatch(args.local_core_sha256) or not GIT.fullmatch(args.local_core_source_commit)):
             p.error("invalid --local-core-sha256 or --local-core-source-commit")
+        if (is_local and args.native_wheel is not None) or (not is_local and args.local_native_wheel is not None) \
+                or (args.local_native_wheel is not None and not args.local_native_sha256) \
+                or (args.local_native_sha256 and args.local_native_wheel is None):
+            p.error("use --native-wheel with --core-wheel, or --local-native-wheel with --local-native-sha256")
+        if args.local_native_sha256 and not HEX64.fullmatch(args.local_native_sha256):
+            p.error("invalid --local-native-sha256")
         return build(args)
     except (BuildError, OSError) as exc:
         print("build_delivery: " + str(exc), file=sys.stderr)
@@ -1189,6 +1198,7 @@ def build(args: argparse.Namespace) -> int:
     wheels_dir = attempt / "inputs" / "wheels"
     wheels_dir.mkdir()
     core_path = args.local_core_wheel or args.core_wheel
+    native_path = args.local_native_wheel or args.native_wheel
     telegram_path = args.telegram_wheel
     context = attempt / "context" / "build"
     telegram_sha = hash_file(telegram_path)[0]
@@ -1197,18 +1207,29 @@ def build(args: argparse.Namespace) -> int:
     if args.local_core_wheel:
         core_sha, source_commit = args.local_core_sha256, args.local_core_source_commit
         prepare += ["--local-core-wheel", str(core_path), "--local-core-sha256", core_sha]
+        if native_path is not None:
+            prepare += ["--local-native-wheel", str(native_path), "--local-native-sha256", args.local_native_sha256]
     else:
         lock = source_dir / "core-lock.json"
         record = json.loads(lock.read_text(encoding="utf-8"))
         core_sha, source_commit = record["sha256"], core_source_commit(record)
+        if record.get("native_kernel") and native_path is None:
+            fail("the lock pins a native kernel wheel; pass --native-wheel")
+        if not record.get("native_kernel") and native_path is not None:
+            fail("the lock pins no native kernel wheel")
         prepare += ["--lock", str(lock), "--core", str(core_path)]
+        if native_path is not None:
+            prepare += ["--native", str(native_path)]
     # The archive's own context builder checks both wheels' hashes, names and versions.
     run(prepare)
     core_version = wheel_identity(core_path)[1]
     check_wheel_matches_source(telegram_path, source_dir)
 
     wheels = []
-    for role, package, path in (("core", "wuwaterm", core_path), ("telegram", "wuwaterm-telegram", telegram_path)):
+    specs = [("core", "wuwaterm", core_path), ("telegram", "wuwaterm-telegram", telegram_path)]
+    if native_path is not None:
+        specs.append(("dependency", "wuwaterm-text-kernel", native_path))
+    for role, package, path in specs:
         shutil.copyfile(path, wheels_dir / path.name)
         wheels.append({"filename": path.name, "package": package, "version": wheel_identity(path)[1],
                        "sha256": hash_file(path)[0], "role": role})
@@ -1218,7 +1239,7 @@ def build(args: argparse.Namespace) -> int:
         deps = context / WHEELHOUSE_DIR
         deps.mkdir()
         for path in sorted(args.wheelhouse.glob("*.whl")):
-            if path.name in (core_path.name, telegram_path.name):
+            if path.name in {spec_path.name for _, _, spec_path in specs}:
                 if hash_file(path)[0] != hash_file(wheels_dir / path.name)[0]:
                     fail("wheelhouse holds a different " + path.name)
                 continue

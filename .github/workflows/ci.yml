@@ -52,17 +52,19 @@ jobs:
           python -m build
           python -m twine check --strict dist/*
           (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS)
-      - name: Verify and install both wheels with locked dependencies
+      - name: Verify and install the wheels with locked dependencies
         run: |
           python -m venv "$RUNNER_TEMP/wheel-env"
-          core=(artifacts/*.whl)
+          core=(artifacts/wuwaterm-*.whl)
+          native=(artifacts/wuwaterm_text_kernel-*.whl)
           telegram=(dist/*.whl)
-          test "${#core[@]}" -eq 1 && test "${#telegram[@]}" -eq 1
+          test "${#core[@]}" -eq 1 && test "${#native[@]}" -eq 1 && test "${#telegram[@]}" -eq 1
           sha=$(sha256sum "${telegram[0]}" | cut -d' ' -f1)
-          "$RUNNER_TEMP/wheel-env/bin/python" scripts/install_verified.py --lock core-lock.json --core "${core[0]}" --telegram "${telegram[0]}" --telegram-sha256 "$sha"
+          "$RUNNER_TEMP/wheel-env/bin/python" scripts/install_verified.py --lock core-lock.json --core "${core[0]}" --native "${native[0]}" --telegram "${telegram[0]}" --telegram-sha256 "$sha"
           "$RUNNER_TEMP/wheel-env/bin/python" -m pip check
           "$RUNNER_TEMP/wheel-env/bin/wuwaterm-telegram" --help
           "$RUNNER_TEMP/wheel-env/bin/python" -m wuwaterm_telegram --help
+          "$RUNNER_TEMP/wheel-env/bin/python" -c "from wuwaterm import native_kernel; assert native_kernel.native_kernel_available()"
           "$RUNNER_TEMP/wheel-env/bin/python" -c "import importlib.util; assert importlib.util.find_spec('fastapi') is None; assert importlib.util.find_spec('pypinyin') is None"
       - name: Install source distribution with verified Core
         run: |
@@ -71,6 +73,7 @@ jobs:
           "$RUNNER_TEMP/sdist-env/bin/python" -m pip install --no-deps artifacts/*.whl dist/*.tar.gz
           "$RUNNER_TEMP/sdist-env/bin/python" -m pip install --no-deps --require-hashes -r requirements.lock
           "$RUNNER_TEMP/sdist-env/bin/python" -m pip check
+          "$RUNNER_TEMP/sdist-env/bin/python" -c "from wuwaterm import native_kernel; assert native_kernel.native_kernel_available()"
           "$RUNNER_TEMP/sdist-env/bin/wuwaterm-telegram" --help
       - name: Run Telegram tests
         run: |
@@ -136,13 +139,14 @@ jobs:
         run: python scripts/fetch_core.py --lock core-lock.json --output-dir "$RUNNER_TEMP/core-wheel"
       - name: Build, seal and self-check the delivery bundle
         run: |
-          core=("$RUNNER_TEMP"/core-wheel/*.whl)
+          core=("$RUNNER_TEMP"/core-wheel/wuwaterm-*.whl)
+          native=("$RUNNER_TEMP"/core-wheel/wuwaterm_text_kernel-*.whl)
           telegram=(dist/*.whl)
-          test "${#core[@]}" -eq 1 && test "${#telegram[@]}" -eq 1
+          test "${#core[@]}" -eq 1 && test "${#native[@]}" -eq 1 && test "${#telegram[@]}" -eq 1
           # The builder never pulls; the base image digest is recorded in the bundle.
           docker pull python:3.11-slim
           python scripts/build_delivery.py --out "$RUNNER_TEMP/delivery" --commit "$GITHUB_SHA" \
-            --core-wheel "${core[0]}" --telegram-wheel "${telegram[0]}" --authority local-source \
+            --core-wheel "${core[0]}" --native-wheel "${native[0]}" --telegram-wheel "${telegram[0]}" --authority local-source \
             --core-tool "$RUNNER_TEMP/core-source/scripts/component_artifact.py" 9>&-
       - name: Acquire and verify the sealed bundle with the pinned Core
         env:

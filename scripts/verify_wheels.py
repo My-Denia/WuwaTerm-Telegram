@@ -71,21 +71,37 @@ def check_wheel_bytes(
 
 def verify(args: argparse.Namespace) -> None:
     spec = product_core_spec()
+    native = getattr(args, "native", None)
     if args.lock:
+        if getattr(args, "local_native_wheel", None) is not None:
+            raise LockError("locked mode takes --native, not --local-native-wheel")
         lock = load_lock(args.lock)
         if args.core.name != lock["filename"]:
             raise LockError("Core wheel filename does not match lock")
         check_wheel(args.core, lock["sha256"], "wuwaterm", lock["version"], version_spec=spec)
+        pinned_native = lock.get("native_kernel")
+        if pinned_native:
+            if native is None:
+                raise LockError("locked native kernel wheel is required")
+            if native.name != pinned_native["filename"]:
+                raise LockError("native kernel wheel filename does not match lock")
+            check_wheel(native, pinned_native["sha256"], "wuwaterm-text-kernel", pinned_native["version"])
+        elif native is not None:
+            raise LockError("native kernel wheel supplied but the lock pins none")
     else:
         # For an explicitly supplied local development fixture only. CI and
         # published builds use the reviewed lock, not this argument.
         check_wheel(args.core, args.local_core_sha256, "wuwaterm", version_spec=spec)
+        if native is not None:
+            if getattr(args, "local_native_wheel", None) is None:
+                raise LockError("local mode takes --local-native-wheel with --local-native-sha256")
+            check_wheel(native, args.local_native_sha256, "wuwaterm-text-kernel")
     product = tomllib.loads((ROOT / "pyproject.toml").read_text())
     check_wheel(args.telegram, args.telegram_sha256, "wuwaterm-telegram", product["project"]["version"])
 
 
 def parser(description: str | None = __doc__) -> argparse.ArgumentParser:
-    """Official mode: --lock + --core. Explicit local mode: --local-core-wheel + --local-core-sha256.
+    """Official mode: --lock + --core (+ --native when the lock pins the kernel). Explicit local mode: --local-core-wheel + --local-core-sha256 (+ optional --local-native-wheel + --local-native-sha256).
 
     The older ``--core`` + ``--local-core-sha256`` spelling stays accepted for
     the same explicit local mode. A local Core never changes the committed lock.
@@ -99,6 +115,10 @@ def parser(description: str | None = __doc__) -> argparse.ArgumentParser:
     wheel.add_argument("--local-core-wheel", type=Path)
     p.add_argument("--telegram", type=Path, required=True)
     p.add_argument("--telegram-sha256", required=True)
+    native = p.add_mutually_exclusive_group(required=False)
+    native.add_argument("--native", type=Path)
+    native.add_argument("--local-native-wheel", type=Path)
+    p.add_argument("--local-native-sha256")
     return p
 
 
@@ -108,6 +128,12 @@ def finish(p: argparse.ArgumentParser, args: argparse.Namespace) -> argparse.Nam
         if args.local_core_sha256 is None:
             p.error("--local-core-wheel requires --local-core-sha256")
         args.core = args.local_core_wheel
+    if getattr(args, "local_native_wheel", None) is not None:
+        if args.local_native_sha256 is None:
+            p.error("--local-native-wheel requires --local-native-sha256")
+        args.native = args.local_native_wheel
+    elif getattr(args, "local_native_sha256", None) is not None:
+        p.error("--local-native-sha256 requires --local-native-wheel")
     return args
 
 

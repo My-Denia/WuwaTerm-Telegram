@@ -262,6 +262,20 @@ def test_committed_lock_pins_the_stable_core_release():
     assert lock["tag"] == f"v{lock['version']}"
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["tool"]["uv"]["sources"]["wuwaterm"]["url"] == lock["url"]
+    native = lock["native_kernel"]
+    assert native["filename"] == (
+        f"wuwaterm_text_kernel-{native['version']}-cp311-abi3-manylinux_2_34_x86_64.whl")
+    assert native["url"] == (
+        f"https://github.com/My-Denia/WuwaTerm/releases/download/{lock['tag']}/{native['filename']}")
+
+
+def test_lock_rejects_a_moved_native_kernel_asset(tmp_path):
+    lock = json.loads((ROOT / "core-lock.json").read_text(encoding="utf-8"))
+    lock["native_kernel"]["url"] = lock["url"]
+    path = tmp_path / "lock.json"
+    path.write_text(json.dumps(lock))
+    with pytest.raises(core_lock.LockError, match="native kernel"):
+        core_lock.load_lock(path)
 
 
 def release_fetch(lock: dict, wheel: bytes, source: str, calls: list[str]):
@@ -286,6 +300,25 @@ def test_release_wheel_verifies_tag_asset_and_download(monkeypatch):
     assert fetch_core.release_wheel(lock) == wheel
     assert calls == [f"{fetch_core.API}/releases/tags/{lock['tag']}",
                      f"{fetch_core.API}/git/ref/tags/{lock['tag']}", lock["url"]]
+
+
+def test_release_native_wheel_verifies_tag_asset_and_download(monkeypatch):
+    lock = core_lock.load_lock(ROOT / "core-lock.json")
+    native = lock["native_kernel"]
+    wheel = b"synthetic native release wheel"
+
+    def fake_fetch(url, **kwargs):
+        if "/releases/tags/" in url:
+            return {"tag_name": lock["tag"], "draft": False,
+                    "assets": [{"name": native["filename"], "browser_download_url": native["url"]}]}
+        if "/git/ref/tags/" in url:
+            return {"object": {"type": "commit", "sha": lock["source_commit"]}}
+        if url == native["url"]:
+            return wheel
+        raise AssertionError("unexpected release request")
+
+    monkeypatch.setattr(fetch_core, "fetch", fake_fetch)
+    assert fetch_core.release_native_wheel(lock) == wheel
 
 
 def test_release_tag_moved_away_from_the_pinned_source_is_refused(monkeypatch):

@@ -409,8 +409,9 @@ class Delivery:
 
     def __init__(self, tmp_path: Path, *, archive: bytes | None = None, tamper: str | None = None,
                  replace: dict[str, bytes] | None = None, extra: dict[str, dict[str, bytes]] | None = None,
-                 iid: str | None = None) -> None:
+                 iid: str | None = None, native: bool = False) -> None:
         self.tmp = tmp_path
+        self.native = native
         self.repo = tmp_path / "repo"
         for name in ("pyproject.toml", "requirements.lock", "deploy/Dockerfile", ".github/workflows/release.yml"):
             (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
@@ -426,8 +427,15 @@ class Delivery:
                            "wuwaterm_api/cli.py": b"def main():\n    return 0\n"},
                           scripts={"wuwaterm": "wuwaterm.cli:main", "wuwaterm-api": "wuwaterm_api.cli:main"})
         self.core_sha = sha(self.core.read_bytes())
-        lock = json.loads((ROOT / "core-lock.json").read_text())
+        committed = json.loads((ROOT / "core-lock.json").read_text())
+        native_version = committed["native_kernel"]["version"]
+        self.native_wheel = wheel(
+            tmp_path / committed["native_kernel"]["filename"], "wuwaterm-text-kernel", native_version,
+            {"_wuwaterm_text_kernel.cpython-311-x86_64-linux-gnu.so": b"native fixture bytes\n"})
+        self.native_sha = sha(self.native_wheel.read_bytes())
+        lock = committed
         lock.update(sha256=self.core_sha, expires_at="2999-01-01T00:00:00Z")
+        lock["native_kernel"] = {**lock["native_kernel"], "sha256": self.native_sha}
         (self.repo / "core-lock.json").write_text(json.dumps(lock, indent=2) + "\n")
         self.lock = lock
         git = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
@@ -464,6 +472,9 @@ class Delivery:
             cwd: Path | None = None) -> subprocess.CompletedProcess:
         core = (["--local-core-wheel", str(self.core), "--local-core-sha256", self.core_sha,
                  "--local-core-source-commit", CORE_COMMIT] if local else ["--core-wheel", str(self.core)])
+        if self.native:
+            core += (["--local-native-wheel", str(self.native_wheel), "--local-native-sha256", self.native_sha]
+                     if local else ["--native-wheel", str(self.native_wheel)])
         command = [sys.executable, str(SCRIPT), "--source", str(self.repo), "--out", out or str(self.out),
                    "--telegram-wheel", str(self.telegram), *core, *extra]
         return subprocess.run(["sh", "-c", f'exec "$@" {shell_prefix}', "sh", *command], env=self.env,
@@ -618,7 +629,8 @@ def test_buildkit_attestations_are_disabled(delivery):
     assert "--sbom=false" in build["args"]
 
 
-def test_official_core_uses_the_committed_lock_and_passes_no_local_argument(delivery):
+def test_official_core_uses_the_committed_lock_and_passes_no_local_argument(tmp_path):
+    delivery = Delivery(tmp_path, native=True)
     result = delivery.run(local=False)
     assert result.returncode == 0, result.stderr
     (build,) = delivery.builds()
@@ -626,6 +638,9 @@ def test_official_core_uses_the_committed_lock_and_passes_no_local_argument(deli
     bundle = json.loads((delivery.attempt() / "bundle" / "bundle.json").read_text())
     assert bundle["core_binding"]["core_source_commit"] == delivery.lock["source_commit"]
     assert bundle["recipe"]["lock_sha256"] == sha((delivery.repo / "core-lock.json").read_bytes())
+    assert [(w["role"], w["package"]) for w in bundle["wheels"]] == [
+        ("core", "wuwaterm"), ("telegram", "wuwaterm-telegram"), ("dependency", "wuwaterm-text-kernel")]
+    assert [p["name"] for p in bundle["install_probe"]["packages"]] == ["wuwaterm", "wuwaterm-telegram"]
 
 
 def test_a_wheelhouse_builds_offline_and_records_dependency_wheels(delivery):

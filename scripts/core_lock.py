@@ -106,6 +106,21 @@ def load_lock(path: Path) -> dict:
             expected = f"https://github.com/{REPOSITORY}/releases/download/{tag}/{lock['filename']}"
             if lock.get("url") != expected:
                 raise LockError("unexpected Core release URL")
+            # The release also pins the Linux cp311-abi3 native kernel wheel
+            # (Debian Bookworm python:3.11-slim compatible). Its absence or a
+            # moved asset stops the build before pip.
+            native = lock.get("native_kernel")
+            if not isinstance(native, dict) or set(native) != {"version", "filename", "sha256", "url"}:
+                raise LockError("invalid native kernel lock")
+            native_version = native.get("version")
+            if not isinstance(native_version, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", native_version):
+                raise LockError("invalid native kernel version")
+            if native.get("filename") != f"wuwaterm_text_kernel-{native_version}-cp311-abi3-manylinux_2_34_x86_64.whl":
+                raise LockError("unexpected native kernel wheel filename")
+            if not isinstance(native.get("sha256"), str) or not HEX64.fullmatch(native["sha256"]):
+                raise LockError("invalid native kernel wheel digest")
+            if native.get("url") != f"https://github.com/{REPOSITORY}/releases/download/{tag}/{native['filename']}":
+                raise LockError("unexpected native kernel release URL")
         else:
             raise LockError("unsupported Core producer kind")
         return lock
