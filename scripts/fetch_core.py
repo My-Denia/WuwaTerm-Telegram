@@ -14,7 +14,7 @@ from io import BytesIO
 from datetime import datetime, timezone
 
 from core_lock import LockError, REPOSITORY, load_lock, timestamp
-from verify_wheels import check_wheel_bytes
+from verify_wheels import check_wheel, check_wheel_bytes
 
 API = f"https://api.github.com/repos/{REPOSITORY}"
 
@@ -149,13 +149,52 @@ def release_native_wheel(lock: dict) -> bytes:
     return release_asset(lock, native["filename"], native["url"])
 
 
+def reuse_verified(lock: dict, output_dir: Path) -> bool:
+    """Verify an already-present wheel set instead of downloading it again.
+
+    Returns False when the directory is absent or empty. Anything else in it has
+    to be exactly the locked files: a stray wheel, a half restored cache or a
+    directory where a wheel belongs is an error, not a download, because the
+    caller installs from what is here.
+    """
+    pinned = []
+    native = lock.get("native_kernel")
+    if native:
+        pinned.append((native["filename"], native["sha256"], "wuwaterm-text-kernel", native["version"]))
+    pinned.append((lock["filename"], lock["sha256"], "wuwaterm", lock["version"]))
+    if not output_dir.exists():
+        return False
+    if not output_dir.is_dir():
+        raise LockError("reused Core wheel path is not a directory")
+    present = {entry.name for entry in output_dir.iterdir()}
+    if not present:
+        return False
+    expected = {item[0] for item in pinned}
+    extra = sorted(present - expected)
+    if extra:
+        raise LockError("reused Core wheel directory holds unexpected entries: " + ", ".join(extra[:5]))
+    if present != expected:
+        raise LockError("reused Core wheels are incomplete")
+    for filename, digest, package, version in pinned:
+        path = output_dir / filename
+        if not path.is_file():
+            raise LockError("reused Core wheel is not a regular file: " + filename)
+        check_wheel(path, digest, package, version)
+    return True
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--lock", type=Path, required=True)
     p.add_argument("--output-dir", type=Path, required=True)
+    p.add_argument("--reuse-verified", action="store_true",
+                   help="verify wheels already in the output directory instead of downloading them again")
     args = p.parse_args()
     try:
         lock = load_lock(args.lock)
+        if args.reuse_verified and reuse_verified(lock, args.output_dir):
+            print(f"Verified {lock['filename']} (reused)")
+            return
         wheel = actions_wheel(lock) if lock["kind"] == "github-actions-artifact" else release_wheel(lock)
         # Do not leave a failed download at the output path.
         require(hashlib.sha256(wheel).hexdigest() == lock["sha256"], "Core wheel SHA-256 differs")

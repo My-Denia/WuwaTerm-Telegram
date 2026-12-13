@@ -83,18 +83,54 @@ def test_the_verifier_is_the_release_the_lock_names() -> None:
 
 def test_ci_builds_a_bundle_and_hands_it_to_the_pinned_core() -> None:
     handoff = jobs(CI.read_text(encoding="utf-8"))["delivery-handoff"]
-    assert "needs: package" in handoff
+    assert "needs: [changes, package]" in handoff
     assert "contents: read" in handoff
     assert "actions: read" in handoff
     assert "write" not in handoff
     text = " ".join(commands(handoff))
-    assert 'fetch_core.py --lock core-lock.json --output-dir "$RUNNER_TEMP/core-wheel"' in text
     assert '--core-tool "$RUNNER_TEMP/core-source/scripts/component_artifact.py" 9>&-' in text
     assert "docker pull python:3.11-slim" in text
     acquire = only(handoff, '"$CORE_TOOL" acquire')
     assert '--bundle "${attempts[0]}/bundle/bundle.json" --root "$RUNNER_TEMP/deploy-store" 9>&-' in acquire
     verify = only(handoff, '"$CORE_TOOL" verify')
     assert '--receipt "$RUNNER_TEMP/deploy-store/.deployments/artifacts/acquisitions/$acquisition.json"' in verify
+
+
+def test_the_handoff_seals_the_wheels_package_verified() -> None:
+    """The pin is fetched and verified once per run, not once per job."""
+    found = jobs(CI.read_text(encoding="utf-8"))
+    package, handoff = found["package"], found["delivery-handoff"]
+    assert 'fetch_core.py --lock core-lock.json --output-dir artifacts' in " ".join(commands(package))
+    assert "fetch_core.py" not in handoff
+    for body in (package, handoff):
+        assert "name: core-wheels" in body
+    assert 'core=("$RUNNER_TEMP"/core-wheel/wuwaterm-*.whl)' in handoff
+    assert 'native=("$RUNNER_TEMP"/core-wheel/wuwaterm_text_kernel-*.whl)' in handoff
+
+
+def test_a_pull_request_is_routed_before_any_layer_runs() -> None:
+    found = jobs(CI.read_text(encoding="utf-8"))
+    route = found["changes"]
+    assert "route: ${{ steps.route.outputs.route }}" in route
+    assert "fetch-depth: 0" in route
+    assert '"$BASE_SHA...$HEAD_SHA"' in route
+    assert "scripts/ci_route.py" in " ".join(commands(route))
+    assert "if: needs.changes.outputs.route == 'unit'" in found["unit"]
+    for name in ("package", "delivery-handoff"):
+        assert "if: needs.changes.outputs.route == 'full'" in found[name]
+
+
+def test_the_gate_requires_the_layers_the_route_asked_for() -> None:
+    gate = jobs(CI.read_text(encoding="utf-8"))["ci-gate"]
+    assert "if: always()" in gate
+    assert "needs: [changes, unit, package, delivery-handoff]" in gate
+    assert "scripts/ci_gate.py" in " ".join(commands(gate))
+
+
+def test_both_jobs_record_the_version_pair_they_verified() -> None:
+    found = jobs(CI.read_text(encoding="utf-8"))
+    for name in ("package", "delivery-handoff"):
+        assert 'ci_binding.py "$GITHUB_SHA" --summary "$GITHUB_STEP_SUMMARY"' in " ".join(commands(found[name])), name
 
 
 def test_release_seals_with_the_pinned_core_and_proves_the_public_files_acquire() -> None:

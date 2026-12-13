@@ -165,6 +165,16 @@ Copy the production databases into the data directory first. `ingest` never read
 
 CI audits the dependency set the container installs for critical and high advisories, on changes to the resolver inputs and weekly. See [dependency advisory audit](docs/dependency-audit.md) for what is audited, what fails the run, what it does not cover and how to run it locally.
 
+## Continuous integration
+
+`.github/workflows/ci.yml` is the only workflow that builds and checks the product. A push to `main` runs every layer, and a release tag reaches the same file through `release.yml`, which calls it, so a tag never starts a second copy of these jobs. A pull request is routed by the paths it touches:
+
+- documentation (`README.md`, `docs/`, `PROVENANCE.md`, `LICENSE`, `assets/`): no test or build job;
+- the adapter's own logic and its tests (`src/wuwaterm_telegram/` apart from the Core files in the next line, `tests/`): the suite and `ruff` against the source tree, with the locked Core wheels restored from a cache keyed by `core-lock.json`;
+- packaging, dependencies, the Core pin, the Core client, compatibility, identity and review-boundary files, `scripts/`, `deploy/` and `.github/`: the locked wheel and sdist with the install probe, then a sealed bundle handed to the pinned Core.
+
+A path the route does not recognise widens the run to the full layer. `ci-gate` then requires exactly the layers the route asked for and fails the run when one is missing, so it is the check to make required. Both build jobs print the Core tag and source commit together with the Telegram commit they verified.
+
 ## Source and license
 
 The extraction sources are recorded in [PROVENANCE.md](PROVENANCE.md). The code is available under the [MIT License](LICENSE). Wuthering Waves and its game terminology belong to their respective owners; this independent fan project is not affiliated with or endorsed by Kuro Games.
