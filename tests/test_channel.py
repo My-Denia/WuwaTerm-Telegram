@@ -4,7 +4,6 @@ import asyncio
 import inspect
 import json
 import logging
-import re
 import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -13,6 +12,7 @@ import httpx
 import pytest
 from telegram.error import BadRequest, RetryAfter, TelegramError
 
+from bot_fakes import html_with_segments, placeholder_for
 from wuwaterm.logging_utils import REDACTION_SECRET_ENV, redact_id
 from wuwaterm_telegram.bot import (
     ADMIN_CACHE_KEY,
@@ -298,31 +298,6 @@ def forbid_llm_call(monkeypatch):
 
     monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
     return calls
-
-
-def placeholder_for(locks, official, references=(), *, to_chinese=True):
-    """What the model would emit for one official term.
-
-    A hard lock stays a placeholder the server restores; a contextual
-    reference is written as the official term in the target language.
-    """
-    for placeholder, _source, en in locks:
-        if en == official:
-            return placeholder
-    for ref in references:
-        if ref.en == official:
-            return ref.zh if to_chinese else ref.en
-    raise AssertionError(f"missing official term {official}")
-
-
-def html_with_segments(locked_text: str, *segments: str) -> str:
-    placeholders = re.findall(r"__WUWA_HTML_[0-9a-f]{16}_[0-9]{4}__", locked_text)
-    assert len(segments) == len(placeholders) + 1
-    parts: list[str] = []
-    for segment, placeholder in zip(segments, placeholders, strict=False):
-        parts.extend((segment, placeholder))
-    parts.append(segments[-1])
-    return "".join(parts)
 
 
 def test_cn_formatted_post_gets_html_reply_with_tags_and_locks(monkeypatch, sample_db):
@@ -1081,16 +1056,12 @@ def test_channel_autotranslate_bypasses_public_command_throttle(
         args=["声骸"],
     )
 
-    messages = []
-    for idx in range(3):
-        update, message = channel_update(text=CN_TEXT, message_id=4040 + idx)
+    for idx, text in enumerate([CN_TEXT, f"{CN_TEXT}。", CN_TEXT]):
+        update, message = channel_update(text=text, message_id=4040 + idx)
         asyncio.run(channel_post_handler(update, context))
-        messages.append(message)
-
-    assert len(messages[0].replies) == 1
-    assert len(messages[1].replies) == 1
-    assert len(messages[2].replies) == 1
-    assert len(calls) == 3
+        # Every post translates: no throttle, full HTML reply, cumulative calls.
+        assert message.replies == [("translated", "HTML", 4040 + idx)]
+        assert len(calls) == idx + 1
 
     tr_update, tr_message = command_update(message_id=4050, user_id=42)
     context.application.bot_data[CHAT_SETTINGS_KEY].set_public(-2001, True)
@@ -1833,25 +1804,6 @@ def test_non_exact_channel_post_skips_without_llm_config(monkeypatch, sample_db)
     asyncio.run(term_command(tr_update, context))
 
     assert tr_message.replies == [("Echo", None, 4096)]
-
-
-def test_channel_posts_ignore_public_command_throttle(monkeypatch, sample_db):
-    calls = []
-    enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: "translated")
-    context = make_context(
-        sample_db, config=BotConfig(rate_limit_per_minute=1, owner_user_id=11)
-    )
-
-    first_update, first_message = channel_update(text=CN_TEXT, message_id=4097)
-    asyncio.run(channel_post_handler(first_update, context))
-    assert first_message.replies == [("translated", "HTML", 4097)]
-    assert len(calls) == 1
-
-    second_update, second_message = channel_update(text=f"{CN_TEXT}。", message_id=4098)
-    asyncio.run(channel_post_handler(second_update, context))
-
-    assert second_message.replies == [("translated", "HTML", 4098)]
-    assert len(calls) == 2
 
 
 def test_stale_post_is_silent_with_zero_llm_and_zero_throttle(monkeypatch, sample_db):

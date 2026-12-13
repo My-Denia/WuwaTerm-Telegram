@@ -494,8 +494,19 @@ def delivery(tmp_path) -> Delivery:
     return Delivery(tmp_path)
 
 
-def test_local_core_build_seals_a_bundle_in_the_core_layout(delivery):
-    result = delivery.run()
+@pytest.fixture(scope="module")
+def shared_delivery(tmp_path_factory) -> tuple[Delivery, subprocess.CompletedProcess]:
+    """One default local-core build for the read-only layout assertions.
+
+    Only tests that read the sealed bundle use this; tests that tamper with
+    the archive, env or inputs keep their own function-scoped ``Delivery``.
+    """
+    delivery = Delivery(tmp_path_factory.mktemp("shared-delivery"))
+    return delivery, delivery.run()
+
+
+def test_local_core_build_seals_a_bundle_in_the_core_layout(shared_delivery):
+    delivery, result = shared_delivery
     assert result.returncode == 0, result.stderr
     attempt = delivery.attempt()
     assert sorted(p.name for p in (attempt / "bundle").iterdir()) == ["bundle.json", "image.oci.tar", "install-probe.json"]
@@ -556,8 +567,9 @@ def test_the_build_seals_away_what_the_daemon_exported_beside_the_image(delivery
     assert bd.check_sealed(delivery.attempt())["version"]
 
 
-def test_the_self_check_rebuilds_the_installed_filesystem(delivery):
-    delivery.run()
+def test_the_self_check_rebuilds_the_installed_filesystem(shared_delivery):
+    delivery, result = shared_delivery
+    assert result.returncode == 0, result.stderr
     rootfs = bd.read_oci(delivery.attempt() / "bundle" / "image.oci.tar").rootfs
     assert rootfs.nodes[PROGRAM_PATH.lstrip("/")].sha256 == sha((delivery.repo / "scripts/install_probe.py").read_bytes())
     installed = sorted(n for n in rootfs.nodes if n.startswith(SITE.lstrip("/") + "/wuwaterm_telegram/"))
@@ -589,8 +601,8 @@ def test_the_self_check_refuses_a_tampered_installed_state(tmp_path, options, re
     assert not (delivery.attempt() / "state" / "sealed.json").exists()
 
 
-def test_declared_console_scripts_and_relocated_data_are_installed_content(delivery):
-    result = delivery.run()
+def test_declared_console_scripts_and_relocated_data_are_installed_content(shared_delivery):
+    delivery, result = shared_delivery
     assert result.returncode == 0, result.stderr
     report = json.loads((delivery.attempt() / "bundle" / "install-probe.json").read_text())
     paths = {item["path"] for package in report["packages"] for item in package["files"]}
@@ -605,8 +617,9 @@ def test_a_relative_output_directory_is_resolved_before_archiving_another_source
     assert (attempt / "inputs" / "source.tar").is_file() and (attempt / "bundle" / "bundle.json").is_file()
 
 
-def test_the_build_is_a_plain_untagged_build_without_inherited_descriptors(delivery):
-    delivery.run()
+def test_the_build_is_a_plain_untagged_build_without_inherited_descriptors(shared_delivery):
+    delivery, result = shared_delivery
+    assert result.returncode == 0, result.stderr
     (build,) = delivery.builds()
     args = build["args"]
     assert "-t" not in args and "--tag" not in args and "--target" not in args

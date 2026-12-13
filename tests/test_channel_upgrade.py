@@ -308,6 +308,36 @@ def _make_context(sample_db, *, config=None, bot=None, queue=None):
     )
 
 
+PARTIAL_DELIVERY_OUTPUT = ("A" * 3000) + "\n\n" + ("B" * 3000)
+
+
+def _install_partial_delivery_translator(monkeypatch):
+    """Two-chunk output shared by the partial-delivery scenarios.
+
+    Each test keeps its own queue, bot and restart setup; only the identical
+    translator (which still runs ``before_llm_call()``) is shared here.
+    """
+    monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
+    monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
+
+    async def fake_translate_async(
+        self,
+        text,
+        *,
+        to_chinese=False,
+        before_llm_call=None,
+        propagate_errors=False,
+        context=None,
+        execution_budget=None,
+    ):
+        if before_llm_call is not None:
+            before_llm_call()
+        return PARTIAL_DELIVERY_OUTPUT
+
+    monkeypatch.setattr(SentenceTranslator, "translate_async", fake_translate_async)
+
+
 def test_long_plain_channel_post_passes_context_before_and_keeps_paragraphs(
     monkeypatch, sample_db
 ):
@@ -1110,27 +1140,7 @@ def test_subsequent_html_chunk_badrequest_rechecks_delivery_gate_before_plain_fa
 def test_partial_multichunk_delivery_never_marks_completed_and_recovers_remaining_chunk(
     monkeypatch, sample_db
 ):
-    monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
-    monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
-
-    long_out = ("A" * 3000) + "\n\n" + ("B" * 3000)
-
-    async def fake_translate_async(
-        self,
-        text,
-        *,
-        to_chinese=False,
-        before_llm_call=None,
-        propagate_errors=False,
-        context=None,
-        execution_budget=None,
-    ):
-        if before_llm_call is not None:
-            before_llm_call()
-        return long_out
-
-    monkeypatch.setattr(SentenceTranslator, "translate_async", fake_translate_async)
+    _install_partial_delivery_translator(monkeypatch)
 
     # Part A: Chunk 0 sends (9001), Chunk 1 persistently hits RetryAfter across all attempts.
     # Replay must NEVER falsely mark completed=1 when chunk 1 was not delivered.
@@ -1418,27 +1428,7 @@ def test_partial_delivery_persists_across_restart_and_completes_only_after_remai
 ):
     import json
 
-    monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
-    monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
-
-    long_out = ("A" * 3000) + "\n\n" + ("B" * 3000)
-
-    async def fake_translate_async(
-        self,
-        text,
-        *,
-        to_chinese=False,
-        before_llm_call=None,
-        propagate_errors=False,
-        context=None,
-        execution_budget=None,
-    ):
-        if before_llm_call is not None:
-            before_llm_call()
-        return long_out
-
-    monkeypatch.setattr(SentenceTranslator, "translate_async", fake_translate_async)
+    _install_partial_delivery_translator(monkeypatch)
 
     now = [time.time()]
     reply_path = tmp_path / "channel_replies.json"

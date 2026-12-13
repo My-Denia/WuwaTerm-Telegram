@@ -20,6 +20,7 @@ from telegram.ext import (
     MessageHandler,
 )
 
+from bot_fakes import html_with_segments, placeholder_for
 from wuwaterm.logging_utils import REDACTION_SECRET_ENV, redact_id
 from wuwaterm_telegram.bot import (
     ADMIN_CACHE_KEY,
@@ -334,29 +335,29 @@ def enable_mock_llm(monkeypatch, calls, response_factory):
     monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
 
 
-def placeholder_for(locks, official, references=(), *, to_chinese=True):
-    """What the model would emit for one official term.
+def slow_says_call(started, release):
+    """Slow LLM call: signals `started`, waits for `release`, says Jinhsi/Echo.
 
-    A hard lock stays a placeholder the server restores; a contextual
-    reference is written as the official term in the target language.
+    The events stay per-test; this only removes the three verbatim copies.
     """
-    for placeholder, _source, en in locks:
-        if en == official:
-            return placeholder
-    for ref in references:
-        if ref.en == official:
-            return ref.zh if to_chinese else ref.en
-    raise AssertionError(f"missing official term {official}")
+    async def fake_call(
+        _locked_text,
+        locks,
+        html_mode=False,
+        to_chinese=False,
+        timeout_seconds=30.0,
+        transport=None,
+        references=(),
+        **_kwargs,
+    ):
+        started.set()
+        await release.wait()
+        return (
+            f"{placeholder_for(locks, 'Jinhsi', references, to_chinese=to_chinese)} says "
+            f"{placeholder_for(locks, 'Echo', references, to_chinese=to_chinese)}"
+        )
 
-
-def html_with_segments(locked_text: str, *segments: str) -> str:
-    placeholders = re.findall(r"__WUWA_HTML_[0-9a-f]{16}_[0-9]{4}__", locked_text)
-    assert len(segments) == len(placeholders) + 1
-    parts: list[str] = []
-    for segment, placeholder in zip(segments, placeholders, strict=False):
-        parts.extend((segment, placeholder))
-    parts.append(segments[-1])
-    return "".join(parts)
+    return fake_call
 
 
 def test_term_command_uses_db_first(sample_db):
@@ -865,58 +866,20 @@ def test_tr_english_term_returns_official_chinese(sample_db):
     assert message.replies == [("声骸", None)]
 
 
-def test_tr_english_sentence_translates_to_chinese(monkeypatch, sample_db):
-    calls = []
-
-    def response(_locked_text, locks, references):
-        return (
-            f"{placeholder_for(locks, 'Jinhsi', references)}装备了"
-            f"{placeholder_for(locks, 'Echo', references)}"
-        )
-
-    enable_mock_llm(monkeypatch, calls, response)
-    update, message = fake_update()
-    context = fake_context(sample_db, ["Jinhsi equips Echo"])
-
-    asyncio.run(term_command(update, context))
-
-    assert message.replies == [("今汐装备了声骸", None)]
-    assert len(calls) == 1
-
-
-def test_tr_auto_chinese_sentence_defaults_to_english(monkeypatch, sample_db):
-    calls = []
-
-    async def fake_call(
-        locked_text,
-        locks,
-        html_mode=False,
-        to_chinese=False,
-        timeout_seconds=45.0,
-        transport=None,
-        references=(),
-        **_kwargs,
-    ):
-        calls.append(to_chinese)
-        return (
-            f"{placeholder_for(locks, 'Jinhsi', references, to_chinese=to_chinese)} equips "
-            f"{placeholder_for(locks, 'Echo', references, to_chinese=to_chinese)}"
-        )
-
-    monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
-    monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
-    monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
-    update, message = fake_update()
-    context = fake_context(sample_db, ["今汐装备了声骸"])
-
-    asyncio.run(term_command(update, context))
-
-    assert calls == [False]
-    assert message.replies == [("Jinhsi equips Echo", None)]
-
-
-def test_tr_auto_english_sentence_defaults_to_chinese(monkeypatch, sample_db):
+@pytest.mark.parametrize(
+    ("handler", "args", "reply_text", "expected_to_chinese", "expected_reply"),
+    [
+        pytest.param(term_command, ["今汐装备了声骸"], None, False, "Jinhsi equips Echo", id="auto-chinese-defaults-to-english"),
+        pytest.param(term_command, ["Jinhsi equips Echo"], None, True, "今汐装备了声骸", id="auto-english-defaults-to-chinese"),
+        pytest.param(term_command, ["--to", "en", "Jinhsi equips Echo"], None, False, "Jinhsi equips Echo", id="forced-en-term"),
+        pytest.param(term_command, ["-to", "zh", "今汐装备了声骸"], None, True, "今汐装备了声骸", id="forced-short-zh-term"),
+        pytest.param(sentence_command, ["--to", "en", "Jinhsi equips Echo"], None, False, "Jinhsi equips Echo", id="forced-en-sentence"),
+        pytest.param(term_command, ["--to", "en"], "Jinhsi equips Echo", False, "Jinhsi equips Echo", id="forced-en-reply-to-message"),
+    ],
+)
+def test_direction_resolution(
+    monkeypatch, sample_db, handler, args, reply_text, expected_to_chinese, expected_reply
+):
     calls = []
 
     async def fake_call(
@@ -930,118 +893,24 @@ def test_tr_auto_english_sentence_defaults_to_chinese(monkeypatch, sample_db):
         **_kwargs,
     ):
         calls.append(to_chinese)
-        return (
-            f"{placeholder_for(locks, 'Jinhsi', references, to_chinese=to_chinese)}装备了"
-            f"{placeholder_for(locks, 'Echo', references, to_chinese=to_chinese)}"
-        )
+        jinhsi = placeholder_for(locks, "Jinhsi", references, to_chinese=to_chinese)
+        echo = placeholder_for(locks, "Echo", references, to_chinese=to_chinese)
+        return f"{jinhsi}装备了{echo}" if to_chinese else f"{jinhsi} equips {echo}"
 
     monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
     monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
     monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
-    update, message = fake_update()
-    context = fake_context(sample_db, ["Jinhsi equips Echo"])
+    reply_to = (
+        SimpleNamespace(text=reply_text, caption=None) if reply_text is not None else None
+    )
+    update, message = fake_update(reply_to=reply_to)
+    context = fake_context(sample_db, args)
 
-    asyncio.run(term_command(update, context))
+    asyncio.run(handler(update, context))
 
-    assert calls == [True]
-    assert message.replies == [("今汐装备了声骸", None)]
-
-
-def test_tr_to_en_flag_forces_english(monkeypatch, sample_db):
-    calls = []
-
-    async def fake_call(
-        _locked_text,
-        locks,
-        html_mode=False,
-        to_chinese=False,
-        timeout_seconds=45.0,
-        transport=None,
-        references=(),
-        **_kwargs,
-    ):
-        calls.append(to_chinese)
-        return (
-            f"{placeholder_for(locks, 'Jinhsi', references, to_chinese=to_chinese)} equips "
-            f"{placeholder_for(locks, 'Echo', references, to_chinese=to_chinese)}"
-        )
-
-    monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
-    monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
-    monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
-    update, message = fake_update()
-    context = fake_context(sample_db, ["--to", "en", "Jinhsi equips Echo"])
-
-    asyncio.run(term_command(update, context))
-
-    assert calls == [False]
-    assert message.replies == [("Jinhsi equips Echo", None)]
-
-
-def test_tr_short_to_zh_flag_forces_chinese(monkeypatch, sample_db):
-    calls = []
-
-    async def fake_call(
-        _locked_text,
-        locks,
-        html_mode=False,
-        to_chinese=False,
-        timeout_seconds=45.0,
-        transport=None,
-        references=(),
-        **_kwargs,
-    ):
-        calls.append(to_chinese)
-        return (
-            f"{placeholder_for(locks, 'Jinhsi', references, to_chinese=to_chinese)}装备了"
-            f"{placeholder_for(locks, 'Echo', references, to_chinese=to_chinese)}"
-        )
-
-    monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
-    monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
-    monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
-    update, message = fake_update()
-    context = fake_context(sample_db, ["-to", "zh", "今汐装备了声骸"])
-
-    asyncio.run(term_command(update, context))
-
-    assert calls == [True]
-    assert message.replies == [("今汐装备了声骸", None)]
-
-
-def test_sentence_direction_flag_uses_same_parser(monkeypatch, sample_db):
-    calls = []
-
-    async def fake_call(
-        _locked_text,
-        locks,
-        html_mode=False,
-        to_chinese=False,
-        timeout_seconds=45.0,
-        transport=None,
-        references=(),
-        **_kwargs,
-    ):
-        calls.append(to_chinese)
-        return (
-            f"{placeholder_for(locks, 'Jinhsi', references, to_chinese=to_chinese)} equips "
-            f"{placeholder_for(locks, 'Echo', references, to_chinese=to_chinese)}"
-        )
-
-    monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
-    monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
-    monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
-    update, message = fake_update()
-    context = fake_context(sample_db, ["--to", "en", "Jinhsi equips Echo"])
-
-    asyncio.run(sentence_command(update, context))
-
-    assert calls == [False]
-    assert message.replies == [("Jinhsi equips Echo", None)]
+    assert calls == [expected_to_chinese]
+    assert message.replies == [(expected_reply, None)]
 
 
 def test_invalid_direction_returns_usage_without_llm_or_rate_hit(
@@ -1049,22 +918,7 @@ def test_invalid_direction_returns_usage_without_llm_or_rate_hit(
 ):
     calls = []
 
-    async def fake_call(
-        _locked_text,
-        _locks,
-        html_mode=False,
-        to_chinese=False,
-        timeout_seconds=45.0,
-        transport=None,
-        **_kwargs,
-    ):
-        calls.append(to_chinese)
-        return "should not be used"
-
-    monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
-    monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
-    monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
+    enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: "should not be used")
     update, message = fake_update()
     context = fake_context(sample_db, ["--to", "jp", "今汐说声骸很强"], limit=1)
 
@@ -1085,22 +939,7 @@ def test_invalid_direction_returns_usage_without_llm_or_rate_hit(
 def test_duplicate_direction_returns_usage_without_llm(monkeypatch, sample_db):
     calls = []
 
-    async def fake_call(
-        _locked_text,
-        _locks,
-        html_mode=False,
-        to_chinese=False,
-        timeout_seconds=45.0,
-        transport=None,
-        **_kwargs,
-    ):
-        calls.append(to_chinese)
-        return "should not be used"
-
-    monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
-    monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
-    monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
+    enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: "should not be used")
     update, message = fake_update()
     context = fake_context(sample_db, ["--to", "en", "--to", "zh", "声骸"])
 
@@ -1143,59 +982,10 @@ def test_public_invalid_direction_uses_reject_limiter_not_translation_budget(
     assert valid_message.replies == [("Echo", 674)]
 
 
-def test_forced_direction_reply_to_message(monkeypatch, sample_db):
-    calls = []
-
-    async def fake_call(
-        _locked_text,
-        locks,
-        html_mode=False,
-        to_chinese=False,
-        timeout_seconds=45.0,
-        transport=None,
-        references=(),
-        **_kwargs,
-    ):
-        calls.append(to_chinese)
-        return (
-            f"{placeholder_for(locks, 'Jinhsi', references, to_chinese=to_chinese)} equips "
-            f"{placeholder_for(locks, 'Echo', references, to_chinese=to_chinese)}"
-        )
-
-    monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
-    monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
-    monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
-    update, message = fake_update(
-        reply_to=SimpleNamespace(text="Jinhsi equips Echo", caption=None)
-    )
-    context = fake_context(sample_db, ["--to", "en"])
-
-    asyncio.run(term_command(update, context))
-
-    assert calls == [False]
-    assert message.replies == [("Jinhsi equips Echo", None)]
-
-
 def test_forced_direction_exact_hit_does_not_call_llm(monkeypatch, sample_db):
     calls = []
 
-    async def fake_call(
-        _locked_text,
-        _locks,
-        html_mode=False,
-        to_chinese=False,
-        timeout_seconds=45.0,
-        transport=None,
-        **_kwargs,
-    ):
-        calls.append(to_chinese)
-        return "should not be used"
-
-    monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
-    monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
-    monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
+    enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: "should not be used")
     update, message = fake_update()
     context = fake_context(sample_db, ["--to", "en", "声骸"])
 
@@ -1216,22 +1006,7 @@ def test_slow_llm_does_not_block_control_commands_or_other_chat(
         started = asyncio.Event()
         release = asyncio.Event()
 
-        async def fake_call(
-            _locked_text,
-            locks,
-            html_mode=False,
-            to_chinese=False,
-            timeout_seconds=30.0,
-            transport=None,
-            references=(),
-            **_kwargs,
-        ):
-            started.set()
-            await release.wait()
-            return (
-                f"{placeholder_for(locks, 'Jinhsi', references, to_chinese=to_chinese)} says "
-                f"{placeholder_for(locks, 'Echo', references, to_chinese=to_chinese)}"
-            )
+        fake_call = slow_says_call(started, release)
 
         monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
         context = fake_context(sample_db, ["今汐说声骸很强"], limit=10)
@@ -1295,22 +1070,7 @@ def test_public_mode_reply_is_skipped_if_public_closes_during_llm(
         started = asyncio.Event()
         release = asyncio.Event()
 
-        async def fake_call(
-            _locked_text,
-            locks,
-            html_mode=False,
-            to_chinese=False,
-            timeout_seconds=30.0,
-            transport=None,
-            references=(),
-            **_kwargs,
-        ):
-            started.set()
-            await release.wait()
-            return (
-                f"{placeholder_for(locks, 'Jinhsi', references, to_chinese=to_chinese)} says "
-                f"{placeholder_for(locks, 'Echo', references, to_chinese=to_chinese)}"
-            )
+        fake_call = slow_says_call(started, release)
 
         monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
         context = fake_context(
@@ -1351,22 +1111,7 @@ def test_group_reply_is_skipped_if_chat_revoked_during_llm(monkeypatch, sample_d
         started = asyncio.Event()
         release = asyncio.Event()
 
-        async def fake_call(
-            _locked_text,
-            locks,
-            html_mode=False,
-            to_chinese=False,
-            timeout_seconds=30.0,
-            transport=None,
-            references=(),
-            **_kwargs,
-        ):
-            started.set()
-            await release.wait()
-            return (
-                f"{placeholder_for(locks, 'Jinhsi', references, to_chinese=to_chinese)} says "
-                f"{placeholder_for(locks, 'Echo', references, to_chinese=to_chinese)}"
-            )
+        fake_call = slow_says_call(started, release)
 
         monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
         context = fake_context(sample_db, ["今汐说声骸很强"])
@@ -1842,7 +1587,6 @@ def test_delivery_gate_skip_logs_redacted_ids(monkeypatch, caplog, sample_db):
 def test_command_menu_lists_every_canonical_command():
     names = [command.command for command in BOT_COMMANDS]
     assert names == ["tr", "sentence", "review", "help", "start", "about", "status", "public", "grant", "revoke"]
-    assert len(names) == len(set(names))
     assert all(command.description.strip() and len(command.description) <= 256 for command in BOT_COMMANDS)
 
 
@@ -3672,11 +3416,7 @@ def test_help_has_no_auth_gate_and_stays_plain_text(sample_db):
     assert message.replies[0][0] == HELP_TEXT
     assert "parse_mode" not in message.reply_kwargs[0]
     assert context.bot.member_calls == []
-
-
-def test_help_fits_one_message():
-    # FakeMessage raises on an over-long reply, but assert the margin directly
-    # so a future addition fails here instead of at delivery.
+    # Assert the margin directly so a future addition fails here instead of at delivery.
     assert telegram_text_units(HELP_TEXT) <= TELEGRAM_TEXT_MESSAGE_LIMIT
 
 
