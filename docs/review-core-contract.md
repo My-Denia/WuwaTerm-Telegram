@@ -1,6 +1,6 @@
 # Core contract: channel auto-translation, `/tr`, and `/review`
 
-This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (verified against Core `0.23.1`, commit `8f320d5a`, ADR 0018, 0019, and 0022, `docs/segmentation-v1.md`, `contracts/semantic-review-v1/`). Runtime startup checks the semantic version range plus runtime capability probing (`core_compat.py`) instead of rejecting newer compatible `0.x` Core releases. Service-consumption mode (`core_backend.py`, `HttpCoreBackend`) negotiates optional capabilities via `GET /v1/capabilities` without modifying `GET /v1/meta`'s exact-key contract.
+This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (verified against Core `0.24.0`, commit `f48597a0`, ADR 0018, 0019, and 0022, `docs/segmentation-v1.md`, `contracts/semantic-review-v1/`). Runtime startup checks the semantic version range plus runtime capability probing (`core_compat.py`) instead of rejecting newer compatible `0.x` Core releases. Service-consumption mode (`core_backend.py`, `HttpCoreBackend`) negotiates optional capabilities via `GET /v1/capabilities` without modifying `GET /v1/meta`'s exact-key contract.
 
 ## What the adapter uses
 
@@ -38,7 +38,12 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (verif
   `OperationExecutionBudget` (at most 2 upstream calls and 1 shared corrective
   slot across HTML-to-plain fallback, timeout fallback, and paragraph repair),
   so opt-in `WUWATERM_TRANSLATION_THINKING_EN_ZH=auto` cannot trigger a 3-call
-  blowup; defaults stay `omit` (`en->zh`) and `disabled` (`zh->en`).
+  blowup; from Core `0.24.0` both directions default to thinking `disabled`
+  (`G4`), so `auto` is opt-in only. In production `build_translator` also
+  enables all-soft `en->zh` term guidance and the deterministic post-verify
+  repair; `WUWATERM_TRANSLATION_EN_ZH_SOFT_ALL=off` and
+  `WUWATERM_TRANSLATION_POST_VERIFY_REPAIR=off` remain one-step rollback
+  switches.
 - Linked-channel posts (`channel.py`): `channel_post_handler` aligns an outer
   `OperationExecutionBudget` with `ChannelRuntime.reserve(...)` (`allow_plain_fallback`
   gated on `len(plain) <= LLM_INPUT_CHAR_LIMIT` for short posts, and at most one
