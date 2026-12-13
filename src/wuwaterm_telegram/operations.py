@@ -83,7 +83,9 @@ def _artifacts(root: Path, core_version: str) -> dict[str, str] | None:
     # The native kernel wheel is bound only when the image carries its listing;
     # a listing the lock does not pin is an artifact mismatch, not a detail.
     native_listing = wheels / "native.filename"
-    if native_listing.exists():
+    if native_listing.exists() or "native_kernel" in lock:
+        if not native_listing.exists():
+            raise OperationsError("missing native kernel listing for pinned native kernel")
         native = lock.get("native_kernel")
         if not isinstance(native, dict):
             raise OperationsError("native kernel listing without a pinned native kernel")

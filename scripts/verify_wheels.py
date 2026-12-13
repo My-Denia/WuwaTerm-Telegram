@@ -83,6 +83,8 @@ def verify(args: argparse.Namespace) -> None:
         if pinned_native:
             if native is None:
                 raise LockError("locked native kernel wheel is required")
+            if native.name != pinned_native["filename"]:
+                raise LockError("native kernel wheel filename does not match lock")
             check_wheel(native, pinned_native["sha256"], "wuwaterm-text-kernel", pinned_native["version"])
         elif native is not None:
             raise LockError("native kernel wheel supplied but the lock pins none")

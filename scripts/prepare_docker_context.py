@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import shutil
 from pathlib import Path
 
@@ -50,8 +49,8 @@ def main() -> None:
         (args.output_dir / "wheels/telegram.filename").write_text(args.telegram.name + "\n")
         if native is not None:
             (args.output_dir / "wheels/native.filename").write_text(native.name + "\n")
-            (args.output_dir / "wheels/native.sha256").write_text(
-                hashlib.sha256(native.read_bytes()).hexdigest() + "\n")
+            if args.local_native_sha256:
+                (args.output_dir / "wheels/native.sha256").write_text(args.local_native_sha256 + "\n")
     except (LockError, OSError) as exc:
         raise SystemExit(f"Docker context preparation failed: {exc}") from exc
     print("Verified Docker build context prepared")

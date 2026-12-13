@@ -64,7 +64,7 @@ def test_default_context_uses_the_given_lock_and_stages_the_probe(tmp_path, monk
     assert (context / "requirements.lock").read_bytes() == (ROOT / "requirements.lock").read_bytes()
     assert (context / "scripts/install_probe.py").read_bytes() == (ROOT / "scripts/install_probe.py").read_bytes()
     assert (context / "wheels/native.filename").read_text() == native.name + "\n"
-    assert (context / "wheels/native.sha256").read_text() == native_sha + "\n"
+    assert not (context / "wheels/native.sha256").exists()
     assert (ROOT / "core-lock.json").read_bytes() == committed
     assert "CORE_WHEEL_SHA256" not in capsys.readouterr().out
 
@@ -79,6 +79,7 @@ def test_local_core_context_has_no_lock_and_names_the_build_arg(tmp_path, monkey
     assert {"requirements.lock", "scripts/install_probe.py", "scripts/install_verified.py", f"wheels/{core.name}", f"wheels/{native.name}"} <= files(context)
     assert (context / "wheels/core.filename").read_text() == core.name + "\n"
     assert (context / "wheels/native.filename").read_text() == native.name + "\n"
+    assert (context / "wheels/native.sha256").read_text() == native_sha + "\n"
     assert f"--build-arg CORE_WHEEL_SHA256={core_sha}" in capsys.readouterr().out
     assert (ROOT / "core-lock.json").read_bytes() == committed
 
@@ -152,7 +153,7 @@ def test_probe_is_the_last_filesystem_change_and_runs_in_its_own_layer():
     runs = [i for i in INSTRUCTIONS if i.startswith("RUN ")]
     assert "install_probe.py" in runs[-1] and "install_verified.py" not in runs[-1]
     assert "--out /usr/local/share/wuwaterm/install-probe.json" in runs[-1]
-    assert "--dist wuwaterm --dist wuwaterm-telegram --dist wuwaterm-text-kernel" in runs[-1]
+    assert "--dist wuwaterm --dist wuwaterm-telegram" in runs[-1]
     after = INSTRUCTIONS[INSTRUCTIONS.index(runs[-1]) + 1:]
     assert [i.split()[0] for i in after] == ["ENTRYPOINT", "CMD"]
     assert [i for i in INSTRUCTIONS if i.startswith("COPY scripts ")] and \

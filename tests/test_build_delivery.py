@@ -456,8 +456,6 @@ class Delivery:
             "wuwaterm-api": f"#!{INTERPRETER}\nfrom wuwaterm_api.cli import main\n".encode()})
         self.layout.add("wuwaterm-telegram", version, self.telegram, bin_scripts={
             "wuwaterm-telegram": f"#!{INTERPRETER}\nfrom wuwaterm_telegram.cli import main\n".encode()})
-        if native:
-            self.layout.add("wuwaterm-text-kernel", native_version, self.native_wheel)
         self.home = tmp_path / "daemon"
         self.home.mkdir()
         raw = archive if archive is not None else oci_archive(self.layout.layers(tamper))
@@ -642,8 +640,7 @@ def test_official_core_uses_the_committed_lock_and_passes_no_local_argument(tmp_
     assert bundle["recipe"]["lock_sha256"] == sha((delivery.repo / "core-lock.json").read_bytes())
     assert [(w["role"], w["package"]) for w in bundle["wheels"]] == [
         ("core", "wuwaterm"), ("telegram", "wuwaterm-telegram"), ("dependency", "wuwaterm-text-kernel")]
-    assert [p["name"] for p in bundle["install_probe"]["packages"]] == [
-        "wuwaterm", "wuwaterm-telegram", "wuwaterm-text-kernel"]
+    assert [p["name"] for p in bundle["install_probe"]["packages"]] == ["wuwaterm", "wuwaterm-telegram"]
 
 
 def test_a_wheelhouse_builds_offline_and_records_dependency_wheels(delivery):

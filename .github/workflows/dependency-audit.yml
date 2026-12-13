@@ -92,7 +92,7 @@ jobs:
             --telegram "${telegram[0]}" --telegram-sha256 "$sha"
           "$RUNNER_TEMP/runtime-env/bin/python" -m pip check
           "$RUNNER_TEMP/runtime-env/bin/python" -m pip freeze > installed.txt
-          # The two wuwaterm distributions are local wheels, not PyPI releases,
+          # The wuwaterm distributions are local wheels, not PyPI releases,
           # so the resolver must not be asked to fetch them again. pip freeze
           # writes them as `<name> @ file://...`, which would also put a local
           # path into the uploaded artifact. Everything else is exactly what the

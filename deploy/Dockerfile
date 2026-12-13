@@ -28,30 +28,29 @@ LABEL org.opencontainers.image.revision="$WUWATERM_SOURCE_REVISION"
 # dependency hashes. The native kernel wheel is present whenever the context
 # carries wheels/native.filename: the reviewed lock requires it, an explicit
 # local build may supply it with --local-native-wheel.
-RUN core="$(cat wheels/core.filename)" && telegram="$(cat wheels/telegram.filename)" && \
-    telegram_sha="$(cat wheels/telegram.sha256)" && \
+RUN set -eu; \
+    core="$(cat wheels/core.filename)"; telegram="$(cat wheels/telegram.filename)"; \
+    telegram_sha="$(cat wheels/telegram.sha256)"; \
     native=""; test ! -f wheels/native.filename || native="$(cat wheels/native.filename)"; \
-    local_native_args=""; test -z "$native" || local_native_args="--local-native-wheel wheels/$native --local-native-sha256 $(cat wheels/native.sha256)"; \
-    locked_native_args=""; test -z "$native" || locked_native_args="--native wheels/$native"; \
     if [ -n "$CORE_WHEEL_SHA256" ]; then \
-      { test ! -e core-lock.json || { echo "a local Core build must not carry core-lock.json" >&2; exit 1; }; } && \
-      python scripts/install_verified.py --local-core-wheel "wheels/$core" \
-        --local-core-sha256 "$CORE_WHEEL_SHA256" \
-        --telegram "wheels/$telegram" --telegram-sha256 "$telegram_sha" $local_native_args; \
+      { test ! -e core-lock.json || { echo "a local Core build must not carry core-lock.json" >&2; exit 1; }; }; \
+      set -- --local-core-wheel "wheels/$core" --local-core-sha256 "$CORE_WHEEL_SHA256" \
+        --telegram "wheels/$telegram" --telegram-sha256 "$telegram_sha"; \
+      test -z "$native" || set -- "$@" --local-native-wheel "wheels/$native" --local-native-sha256 "$(cat wheels/native.sha256)"; \
     else \
-      python scripts/install_verified.py --lock core-lock.json --core "wheels/$core" \
-        --telegram "wheels/$telegram" --telegram-sha256 "$telegram_sha" $locked_native_args; \
-    fi && \
-    python -m pip check && \
-    test -z "$native" || python -c 'from wuwaterm.native_kernel import native_kernel_available; assert native_kernel_available()'
+      set -- --lock core-lock.json --core "wheels/$core" \
+        --telegram "wheels/$telegram" --telegram-sha256 "$telegram_sha"; \
+      test -z "$native" || set -- "$@" --native "wheels/$native"; \
+    fi; \
+    python scripts/install_verified.py "$@"; \
+    python -m pip check; \
+    { [ -z "$native" ] || python -c 'from wuwaterm.native_kernel import native_kernel_available; assert native_kernel_available()'; }
 
 # Keep this the last RUN: it may only add the report, so a consumer can prove from
 # the image layers that nothing it describes changed afterwards. The probe itself
 # was copied above (/app/scripts/install_probe.py), in an earlier layer.
-RUN native=""; test ! -f wheels/native.filename || native="$(cat wheels/native.filename)"; \
-    dist_args="--dist wuwaterm --dist wuwaterm-telegram"; \
-    test -z "$native" || dist_args="--dist wuwaterm --dist wuwaterm-telegram --dist wuwaterm-text-kernel"; \
-    python -I -B scripts/install_probe.py --product telegram $dist_args \
+RUN python -I -B scripts/install_probe.py --product telegram \
+    --dist wuwaterm --dist wuwaterm-telegram \
     --out /usr/local/share/wuwaterm/install-probe.json
 
 ENTRYPOINT ["wuwaterm-telegram"]

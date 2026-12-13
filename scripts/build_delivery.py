@@ -653,10 +653,9 @@ def check_report(raw: bytes) -> dict[str, Any]:
     if type(report["interpreter"]) is not str or type(report["site_packages"]) is not str:
         fail("probe report has an invalid interpreter or site-packages path")
     packages = report["packages"]
-    names = [p.get("name") if type(p) is dict else None for p in packages] if type(packages) is list else None
-    if names not in (["wuwaterm", "wuwaterm-telegram"],
-                     ["wuwaterm", "wuwaterm-telegram", "wuwaterm-text-kernel"]):
-        fail("probe report must describe wuwaterm and wuwaterm-telegram, plus wuwaterm-text-kernel when installed")
+    if type(packages) is not list \
+            or [p.get("name") if type(p) is dict else None for p in packages] != ["wuwaterm", "wuwaterm-telegram"]:
+        fail("probe report must describe exactly wuwaterm and wuwaterm-telegram")
     for package in packages:
         if set(package) != PACKAGE_KEYS or type(package["version"]) is not str \
                 or type(package["record_entries"]) is not int or package["record_entries"] < 1:
@@ -990,7 +989,7 @@ def check_sealed(attempt: Path) -> dict[str, Any]:
         path = attempt / "inputs" / "wheels" / wheel["filename"]
         if hash_file(path)[0] != wheel["sha256"]:
             fail("wheel bytes differ from the bundle: " + wheel["filename"])
-        if wheel["role"] in ("core", "telegram") or wheel["package"] == "wuwaterm-text-kernel":
+        if wheel["role"] in ("core", "telegram"):
             wheels[wheel["package"]] = wheel_members(path, wheel["package"], wheel["version"])
             wheel_scripts[wheel["package"]] = wheel_script_names(path)
             wheel_hashes[wheel["package"]] = wheel["sha256"]
@@ -1018,11 +1017,6 @@ def check_image(image: OciArchive, bundle: dict[str, Any], report_raw: bytes,
         fail("installed Core version differs from the Core binding")
     if versions.get("wuwaterm-telegram") != bundle["version"]:
         fail("installed Telegram version differs from the bundle")
-    native_wheels = [w for w in bundle["wheels"] if w["package"] == "wuwaterm-text-kernel"]
-    if len(native_wheels) > 1 or ("wuwaterm-text-kernel" in versions) != (len(native_wheels) == 1):
-        fail("native kernel wheel and probed native kernel distribution differ")
-    if native_wheels and versions.get("wuwaterm-text-kernel") != native_wheels[0]["version"]:
-        fail("installed native kernel version differs from the bundle")
     check_installed(image.rootfs, report, wheels, wheel_scripts, wheel_hashes, source_members)
 
 
