@@ -14,7 +14,7 @@ from io import BytesIO
 from datetime import datetime, timezone
 
 from core_lock import LockError, REPOSITORY, load_lock, timestamp
-from verify_wheels import check_wheel_bytes
+from verify_wheels import check_wheel, check_wheel_bytes
 
 API = f"https://api.github.com/repos/{REPOSITORY}"
 
@@ -149,13 +149,40 @@ def release_native_wheel(lock: dict) -> bytes:
     return release_asset(lock, native["filename"], native["url"])
 
 
+def reuse_verified(lock: dict, output_dir: Path) -> bool:
+    """Verify an already-present wheel set instead of downloading it again.
+
+    Returns False when nothing is there. Every present file is checked against
+    the lock's digest and metadata, so a partly restored cache is an error
+    rather than a silent download.
+    """
+    pinned = []
+    native = lock.get("native_kernel")
+    if native:
+        pinned.append((native["filename"], native["sha256"], "wuwaterm-text-kernel", native["version"]))
+    pinned.append((lock["filename"], lock["sha256"], "wuwaterm", lock["version"]))
+    present = [item for item in pinned if (output_dir / item[0]).is_file()]
+    if not present:
+        return False
+    if len(present) != len(pinned):
+        raise LockError("reused Core wheels are incomplete")
+    for filename, digest, package, version in pinned:
+        check_wheel(output_dir / filename, digest, package, version)
+    return True
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--lock", type=Path, required=True)
     p.add_argument("--output-dir", type=Path, required=True)
+    p.add_argument("--reuse-verified", action="store_true",
+                   help="verify wheels already in the output directory instead of downloading them again")
     args = p.parse_args()
     try:
         lock = load_lock(args.lock)
+        if args.reuse_verified and reuse_verified(lock, args.output_dir):
+            print(f"Verified {lock['filename']} (reused)")
+            return
         wheel = actions_wheel(lock) if lock["kind"] == "github-actions-artifact" else release_wheel(lock)
         # Do not leave a failed download at the output path.
         require(hashlib.sha256(wheel).hexdigest() == lock["sha256"], "Core wheel SHA-256 differs")

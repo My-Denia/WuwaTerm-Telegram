@@ -62,10 +62,9 @@ The job is deliberately not part of `ci.yml`, and it must not be a required
 status check. `pull_request.paths` is a workflow-level filter: a pull request
 that touches no dependency file never starts this workflow, so requiring the
 check would leave that pull request waiting for a status that will never
-arrive. Hanging the job off `ci.yml` instead would skip the package build and
-the test suite on every non-dependency pull request, rebuild the package once a
-week for the schedule, and gate the release flow — which reuses `ci.yml` — on
-OSV availability.
+arrive. Hanging the job off `ci.yml` instead would run the whole full layer
+once a week for the schedule, and gate the release flow — which reuses `ci.yml`
+— on OSV availability.
 
 ## What it does not cover
 

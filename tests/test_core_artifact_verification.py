@@ -363,3 +363,82 @@ def test_artifact_lock_is_not_mutated(producer):
     before = copy.deepcopy(lock), copy.deepcopy(records)
     fetch_core.actions_wheel(lock)
     assert (lock, records) == before
+
+
+def locked_wheels() -> tuple[dict, dict[str, bytes]]:
+    """A synthetic lock whose two wheels can be written to a directory."""
+    def wheel(package: str, version: str) -> bytes:
+        data = BytesIO()
+        with ZipFile(data, "w") as z:
+            z.writestr(f"{package.replace('-', '_')}-{version}.dist-info/METADATA",
+                       f"Name: {package}\nVersion: {version}\n")
+        return data.getvalue()
+
+    core, native = wheel("wuwaterm", "0.1.0"), wheel("wuwaterm-text-kernel", "0.1.0")
+    lock = {
+        "kind": "github-release",
+        "tag": "v0.1.0",
+        "filename": "wuwaterm-0.1.0-py3-none-any.whl",
+        "sha256": hashlib.sha256(core).hexdigest(),
+        "version": "0.1.0",
+        "native_kernel": {
+            "filename": "wuwaterm_text_kernel-0.1.0-cp311-abi3-manylinux_2_34_x86_64.whl",
+            "sha256": hashlib.sha256(native).hexdigest(),
+            "version": "0.1.0",
+        },
+    }
+    base = "https://github.com/My-Denia/WuwaTerm/releases/download/v0.1.0/"
+    lock["url"] = base + lock["filename"]
+    lock["native_kernel"]["url"] = base + lock["native_kernel"]["filename"]
+    return lock, {lock["filename"]: core, lock["native_kernel"]["filename"]: native}
+
+
+def write_wheels(directory: Path, files: dict[str, bytes]) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, data in files.items():
+        (directory / name).write_bytes(data)
+
+
+def test_an_absent_wheel_set_is_downloaded(tmp_path):
+    lock, _ = locked_wheels()
+    assert fetch_core.reuse_verified(lock, tmp_path) is False
+
+
+def test_a_reused_wheel_set_is_verified_before_it_is_trusted(tmp_path, monkeypatch):
+    lock, files = locked_wheels()
+    write_wheels(tmp_path, files)
+    def no_request(*args, **kwargs):
+        raise AssertionError("a reused wheel must not be downloaded again")
+    monkeypatch.setattr(fetch_core, "fetch", no_request)
+    monkeypatch.setattr(fetch_core, "load_lock", lambda _: lock)
+    monkeypatch.setattr(sys, "argv", ["fetch_core", "--lock", "ignored",
+                                      "--output-dir", str(tmp_path), "--reuse-verified"])
+    fetch_core.main()
+
+
+def test_a_reused_wheel_set_without_the_flag_still_refuses_to_overwrite(tmp_path, monkeypatch):
+    lock, files = locked_wheels()
+    write_wheels(tmp_path, files)
+    # Nothing is trusted just because it is already on disk: without the flag the
+    # download runs and then refuses to write over the file.
+    monkeypatch.setattr(fetch_core, "release_wheel", lambda _: files[lock["filename"]])
+    monkeypatch.setattr(fetch_core, "release_native_wheel", lambda _: files[lock["native_kernel"]["filename"]])
+    monkeypatch.setattr(fetch_core, "load_lock", lambda _: lock)
+    monkeypatch.setattr(sys, "argv", ["fetch_core", "--lock", "ignored", "--output-dir", str(tmp_path)])
+    with pytest.raises(SystemExit, match="already exists"):
+        fetch_core.main()
+
+
+def test_a_corrupt_reused_wheel_fails_the_run(tmp_path):
+    lock, files = locked_wheels()
+    write_wheels(tmp_path, files)
+    (tmp_path / lock["filename"]).write_bytes(b"not the locked wheel")
+    with pytest.raises(core_lock.LockError, match="SHA-256 mismatch"):
+        fetch_core.reuse_verified(lock, tmp_path)
+
+
+def test_a_half_restored_wheel_set_is_an_error_not_a_download(tmp_path):
+    lock, files = locked_wheels()
+    write_wheels(tmp_path, {lock["filename"]: files[lock["filename"]]})
+    with pytest.raises(core_lock.LockError, match="incomplete"):
+        fetch_core.reuse_verified(lock, tmp_path)
