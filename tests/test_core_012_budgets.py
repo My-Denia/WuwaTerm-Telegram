@@ -177,10 +177,18 @@ def test_tr_rich_html_auto_fallback_capped_at_two_calls(monkeypatch, sample_db) 
     seen: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(json.loads(request.content))
+        payload = json.loads(request.content)
+        seen.append(payload)
         if len(seen) == 1:
-            # Call 1 (HTML) breaks placeholders -> triggers plain fallback via try_consume_html_fallback().
-            return _mock_chat_completion("Broken markup output without placeholders.")
+            # Call 1 (HTML) keeps the TERM lock placeholders but drops the HTML
+            # markup placeholders, so locked.restore() passes and
+            # protected.restore() raises html_integrity -> plain fallback via
+            # try_consume_html_fallback(). Dropping the TERM placeholders too
+            # would instead spend the single corrective call on Core's
+            # missing_placeholder repair.
+            user_content = payload["messages"][-1]["content"]
+            term_tokens = re.findall(r"__WUWA_TERM_[0-9a-f]{16}_[0-9]{4}__", user_content)
+            return _mock_chat_completion(f"{term_tokens[0]}今天有很强的{term_tokens[1]}。")
         # Call 2 (plain fallback under auto/low thinking) times out; the corrective budget is
         # already spent on the HTML->plain fallback, so _retry_without_thinking must NOT make call 3.
         raise httpx.ReadTimeout("timeout", request=request)
@@ -215,7 +223,12 @@ def test_tr_rich_html_auto_fallback_capped_at_two_calls(monkeypatch, sample_db) 
         payload = json.loads(request.content)
         seen_recover.append(payload)
         if len(seen_recover) == 1:
-            return _mock_chat_completion("Missing placeholders first time.")
+            # Keep the TERM lock placeholders and drop only the HTML markup
+            # placeholders, so the failure is html_integrity (plain fallback),
+            # not missing_placeholder (Core's bounded corrective repair).
+            user_content = payload["messages"][-1]["content"]
+            term_tokens = re.findall(r"__WUWA_TERM_[0-9a-f]{16}_[0-9]{4}__", user_content)
+            return _mock_chat_completion(f"{term_tokens[0]}今天有很强的{term_tokens[1]}。")
         user_content = payload["messages"][-1]["content"]
         term_tokens = re.findall(r"__WUWA_TERM_[0-9a-f]{16}_[0-9]{4}__", user_content)
         return _mock_chat_completion(f"{term_tokens[0]}今天有很强的{term_tokens[1]}。")
