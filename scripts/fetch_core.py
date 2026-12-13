@@ -125,19 +125,28 @@ def actions_wheel(lock: dict) -> bytes:
     return wheel
 
 
-def release_wheel(lock: dict) -> bytes:
+def release_asset(lock: dict, filename: str, url: str) -> bytes:
     tag = quote(lock["tag"], safe="")
     release = fetch(f"{API}/releases/tags/{tag}", json_response=True)
     require(release.get("tag_name") == lock["tag"] and release.get("draft") is False, "Core release differs")
-    assets = [a for a in release.get("assets", []) if a.get("name") == lock["filename"]]
-    require(len(assets) == 1 and assets[0].get("browser_download_url") == lock["url"], "Core release asset differs")
+    assets = [a for a in release.get("assets", []) if a.get("name") == filename]
+    require(len(assets) == 1 and assets[0].get("browser_download_url") == url, "Core release asset differs")
     ref = fetch(f"{API}/git/ref/tags/{tag}", json_response=True).get("object", {})
     for _ in range(4):
         if ref.get("type") != "tag":
             break
         ref = fetch(f"{API}/git/tags/{ref.get('sha', '')}", json_response=True).get("object", {})
     require(ref.get("type") == "commit" and ref.get("sha") == lock["source_commit"], "Core release tag source differs")
-    return fetch(lock["url"])
+    return fetch(url)
+
+
+def release_wheel(lock: dict) -> bytes:
+    return release_asset(lock, lock["filename"], lock["url"])
+
+
+def release_native_wheel(lock: dict) -> bytes:
+    native = lock["native_kernel"]
+    return release_asset(lock, native["filename"], native["url"])
 
 
 def main() -> None:
@@ -151,11 +160,23 @@ def main() -> None:
         # Do not leave a failed download at the output path.
         require(hashlib.sha256(wheel).hexdigest() == lock["sha256"], "Core wheel SHA-256 differs")
         check_wheel_bytes(wheel, lock["sha256"], "wuwaterm", lock["version"])
+        native_bytes = None
+        native_filename = None
+        if lock.get("native_kernel"):
+            pinned = lock["native_kernel"]
+            native_bytes = release_native_wheel(lock)
+            require(hashlib.sha256(native_bytes).hexdigest() == pinned["sha256"], "native kernel wheel SHA-256 differs")
+            check_wheel_bytes(native_bytes, pinned["sha256"], "wuwaterm-text-kernel", pinned["version"])
+            native_filename = pinned["filename"]
         args.output_dir.mkdir(parents=True, exist_ok=True)
         path = args.output_dir / lock["filename"]
         if path.exists():
             raise LockError("Core output file already exists")
+        if native_filename is not None and (args.output_dir / native_filename).exists():
+            raise LockError("native kernel output file already exists")
         path.write_bytes(wheel)
+        if native_bytes is not None and native_filename is not None:
+            (args.output_dir / native_filename).write_bytes(native_bytes)
     except (LockError, KeyError, TypeError) as exc:
         raise SystemExit(f"Core verification failed: {exc}") from exc
     print(f"Verified {lock['filename']}")

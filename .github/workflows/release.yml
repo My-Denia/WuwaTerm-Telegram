@@ -63,13 +63,14 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           (cd dist && sha256sum -c SHA256SUMS)
-          core=(artifacts/*.whl)
+          core=(artifacts/wuwaterm-*.whl)
+          native=(artifacts/wuwaterm_text_kernel-*.whl)
           telegram=(dist/*.whl)
-          test "${#core[@]}" -eq 1 && test "${#telegram[@]}" -eq 1
+          test "${#core[@]}" -eq 1 && test "${#native[@]}" -eq 1 && test "${#telegram[@]}" -eq 1
           # The builder never pulls; the base image digest is recorded in the bundle.
           docker pull python:3.11-slim
           python scripts/build_delivery.py --out delivery --commit "$GITHUB_SHA" --tag "$RELEASE_TAG" \
-            --core-wheel "${core[0]}" --telegram-wheel "${telegram[0]}" --authority official-ci \
+            --core-wheel "${core[0]}" --native-wheel "${native[0]}" --telegram-wheel "${telegram[0]}" --authority official-ci \
             --core-tool "$RUNNER_TEMP/core-source/scripts/component_artifact.py" 9>&-
       # The attempt directory is named after a never-reused ID; publishing must not
       # depend on it. Stage the four release files under fixed names, plus the inputs

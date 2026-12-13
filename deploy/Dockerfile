@@ -23,20 +23,28 @@ ARG CORE_WHEEL_SHA256=""
 RUN python -c 'import pathlib,re,sys; r=sys.argv[1]; assert not r or re.fullmatch("[0-9a-f]{40}", r), "invalid source revision"; pathlib.Path("/app/.build-revision").write_text(r, encoding="ascii")' "$WUWATERM_SOURCE_REVISION"
 LABEL org.opencontainers.image.revision="$WUWATERM_SOURCE_REVISION"
 
-# The context builder verifies both wheels. Repeat the checks inside the image
-# before pip sees either artifact, then install both wheels and the locked runtime dependency hashes.
-RUN core="$(cat wheels/core.filename)" && telegram="$(cat wheels/telegram.filename)" && \
-    telegram_sha="$(cat wheels/telegram.sha256)" && \
+# The context builder verifies every wheel. Repeat the checks inside the image
+# before pip sees any artifact, then install the wheels and the locked runtime
+# dependency hashes. The native kernel wheel is present whenever the context
+# carries wheels/native.filename: the reviewed lock requires it, an explicit
+# local build may supply it with --local-native-wheel.
+RUN set -eu; \
+    core="$(cat wheels/core.filename)"; telegram="$(cat wheels/telegram.filename)"; \
+    telegram_sha="$(cat wheels/telegram.sha256)"; \
+    native=""; test ! -f wheels/native.filename || native="$(cat wheels/native.filename)"; \
     if [ -n "$CORE_WHEEL_SHA256" ]; then \
-      { test ! -e core-lock.json || { echo "a local Core build must not carry core-lock.json" >&2; exit 1; }; } && \
-      python scripts/install_verified.py --local-core-wheel "wheels/$core" \
-        --local-core-sha256 "$CORE_WHEEL_SHA256" \
+      { test ! -e core-lock.json || { echo "a local Core build must not carry core-lock.json" >&2; exit 1; }; }; \
+      set -- --local-core-wheel "wheels/$core" --local-core-sha256 "$CORE_WHEEL_SHA256" \
         --telegram "wheels/$telegram" --telegram-sha256 "$telegram_sha"; \
+      test -z "$native" || set -- "$@" --local-native-wheel "wheels/$native" --local-native-sha256 "$(cat wheels/native.sha256)"; \
     else \
-      python scripts/install_verified.py --lock core-lock.json --core "wheels/$core" \
+      set -- --lock core-lock.json --core "wheels/$core" \
         --telegram "wheels/$telegram" --telegram-sha256 "$telegram_sha"; \
-    fi && \
-    python -m pip check
+      test -z "$native" || set -- "$@" --native "wheels/$native"; \
+    fi; \
+    python scripts/install_verified.py "$@"; \
+    python -m pip check; \
+    { [ -z "$native" ] || python -c 'from wuwaterm.native_kernel import native_kernel_available; assert native_kernel_available()'; }
 
 # Keep this the last RUN: it may only add the report, so a consumer can prove from
 # the image layers that nothing it describes changed afterwards. The probe itself
