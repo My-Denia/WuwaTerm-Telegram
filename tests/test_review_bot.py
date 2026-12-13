@@ -785,36 +785,6 @@ def test_waiters_are_dropped_silently_when_the_chat_is_revoked_mid_review(tmp_pa
     assert source.state == "failed" and source.waiters == []
 
 
-def test_a_definitely_unsent_result_is_retried_once_and_arrives(tmp_path):
-    backend = FakeBackend()
-    context, store, _ = make_context(tmp_path, backend)
-    message = command(context, "/review 甲\n---\na", fail_times=1)
-    job = newest_done(store)
-    assert len(backend.calls) == 1 and message.attempts == 2  # the failure and the retry
-    assert job.delivered is True and job.result_message_ids
-    body = "\n".join(texts(message))
-    assert "语义疑点（实验性" in body and review_bot.DELIVERY_FAILED_NOTICE not in body
-
-
-def test_a_timeout_is_not_retried_because_it_may_already_have_arrived(tmp_path):
-    class TimeoutMessage(Msg):
-        def maybe_fail(self, attempt):
-            if attempt == 1:
-                raise TimedOut()
-
-    backend = FakeBackend()
-    context, store, _ = make_context(tmp_path, backend)
-    message = TimeoutMessage(10, "/review 甲\n---\na")
-    asyncio.run(review_bot.review_command(update_for(message), context))
-    job = newest_done(store)
-    assert message.attempts == 2  # the timed-out send and the notice, no retry
-    assert texts(message) == [review_bot.DELIVERY_FAILED_UNCERTAIN_NOTICE]
-    assert job.state == "done" and job.delivered is False and len(backend.calls) == 1
-    button = message.sent[0][1]["reply_markup"].inline_keyboard[0][0]
-    assert button.callback_data == f"rv:{job.id}:d"
-    assert len(button.callback_data.encode()) <= 64  # Telegram's callback_data limit
-
-
 def test_no_retry_once_a_part_of_the_result_is_already_in_the_chat(tmp_path, monkeypatch):
     monkeypatch.setattr(
         review_bot, "format_report", lambda report, footer="": ["part one", "part two"]
@@ -877,8 +847,7 @@ UNCERTAIN_FAILURES = {
 
 
 @pytest.mark.parametrize("failure", list(UNCERTAIN_FAILURES), ids=list(UNCERTAIN_FAILURES))
-def test_an_uncertain_network_failure_is_never_retried(tmp_path, monkeypatch, failure):
-    monkeypatch.setattr(review_bot, "TRANSIENT_RETRY_DELAY", 0)
+def test_an_uncertain_network_failure_is_never_retried(tmp_path, failure):
     raise_failure = UNCERTAIN_FAILURES[failure]
 
     class FailingMessage(Msg):
@@ -898,11 +867,13 @@ def test_an_uncertain_network_failure_is_never_retried(tmp_path, monkeypatch, fa
     assert len(backend.calls) == 1
     button = message.sent[0][1]["reply_markup"].inline_keyboard[0][0]
     assert button.callback_data == f"rv:{job.id}:d"
+    if failure == "timed_out":
+        assert job.state == "done"
+        assert len(button.callback_data.encode()) <= 64  # Telegram's callback_data limit
 
 
 @pytest.mark.parametrize("failure", list(PRE_SEND_FAILURES), ids=list(PRE_SEND_FAILURES))
-def test_a_connection_that_never_opened_is_retried_once_and_arrives(tmp_path, monkeypatch, failure):
-    monkeypatch.setattr(review_bot, "TRANSIENT_RETRY_DELAY", 0)
+def test_a_connection_that_never_opened_is_retried_once_and_arrives(tmp_path, failure):
     raise_failure = PRE_SEND_FAILURES[failure]
 
     class FlakyMessage(Msg):
@@ -920,6 +891,8 @@ def test_a_connection_that_never_opened_is_retried_once_and_arrives(tmp_path, mo
     assert review_bot.DELIVERY_FAILED_NOTICE not in texts(message)
     assert review_bot.DELIVERY_FAILED_UNCERTAIN_NOTICE not in texts(message)
     assert job.delivered is True and job.result_message_ids
+    if failure == "connect_error":
+        assert review_bot.DELIVERY_FAILED_NOTICE not in "\n".join(texts(message))
 
 
 PAIR_BODY = "/review 甲乙\n---\nthis is wrong"
@@ -948,9 +921,8 @@ def shared_pointer_setup(tmp_path):
     ],
 )
 def test_a_failed_shared_pointer_leaves_the_requester_a_resend_button(
-    tmp_path, monkeypatch, failure, attempts, notice
+    tmp_path, failure, attempts, notice
 ):
-    monkeypatch.setattr(review_bot, "TRANSIENT_RETRY_DELAY", 0)
     backend, context, store, first, group = shared_pointer_setup(tmp_path)
 
     def raise_failure():
@@ -975,6 +947,8 @@ def test_a_failed_shared_pointer_leaves_the_requester_a_resend_button(
     )
     job = store.find_owner_duplicate(CHAT, first.content_key, 88)
     assert job is not None and job is not first and job.user_id == 88
+    if failure == "read_error":
+        assert first.content_key == store.content_key("甲乙", "this is wrong", "en")
     # The pointer (plus its one retry when pre-send) and then the notice.
     assert message.attempts == attempts
     assert texts(message) == [notice]
@@ -990,8 +964,7 @@ def test_a_failed_shared_pointer_leaves_the_requester_a_resend_button(
     assert len(backend.calls) == 1
 
 
-def test_a_waiters_failed_shared_pointer_leaves_her_own_resend_button(tmp_path, monkeypatch):
-    monkeypatch.setattr(review_bot, "TRANSIENT_RETRY_DELAY", 0)
+def test_a_waiters_failed_shared_pointer_leaves_her_own_resend_button(tmp_path):
     backend, context, store = waiting_setup(tmp_path)
     group = dict(chat_type="supergroup")
 

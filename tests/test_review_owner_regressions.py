@@ -84,44 +84,7 @@ def test_shared_result_does_not_fallback_after_unsafe_failure(tmp_path, failure,
     assert button.callback_data == f"rv:{job.id}:d"
 
 
-def test_an_uncertain_network_failure_of_the_shared_pointer_is_not_retried(tmp_path):
-    backend = FakeBackend(
-        answer=lambda s, t: wire_response(s, t, find="wrong", replacement="right")
-    )
-    context, store, settings = make_context(tmp_path, backend)
-    settings.set_public(CHAT, True)
-    command(context, BODY, user_id=77, chat_type="supergroup")
-
-    class FlakyMessage(Msg):
-        def maybe_fail(self, attempt):
-            if attempt == 1:
-                raise network_error(httpx.ReadError("read failed"))
-
-    message = FlakyMessage(21, BODY)
-    asyncio.run(
-        review_bot.review_command(
-            update_for(message, user_id=88, chat_type="supergroup"), context
-        )
-    )
-    job = store.find_owner_duplicate(
-        CHAT, store.content_key(SOURCE, TARGET, "en"), 88
-    )
-    assert job is not None and not job.delivered
-    # One pointer send that may have arrived, then the uncertain notice: no
-    # second pointer, which could post the same report twice.
-    assert message.attempts == 2 and texts(message) == [
-        review_bot.DELIVERY_FAILED_UNCERTAIN_NOTICE
-    ]
-    assert len(backend.calls) == 1
-    button = message.sent[0][1]["reply_markup"].inline_keyboard[0][0]
-    assert button.callback_data == f"rv:{job.id}:d"
-    press(context, button.callback_data, message, user_id=88, chat_type="supergroup")
-    assert job.delivered is True and "语义疑点（实验性" in texts(message)[-1]
-    assert len(backend.calls) == 1
-
-
-def test_a_shared_pointer_whose_connection_never_opened_is_retried_once(tmp_path, monkeypatch):
-    monkeypatch.setattr(review_bot, "TRANSIENT_RETRY_DELAY", 0)
+def test_a_shared_pointer_whose_connection_never_opened_is_retried_once(tmp_path):
     backend = FakeBackend(
         answer=lambda s, t: wire_response(s, t, find="wrong", replacement="right")
     )
