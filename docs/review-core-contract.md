@@ -1,6 +1,6 @@
 # Core contract: channel auto-translation, `/tr`, and `/review`
 
-This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (verified against Core `0.22.0`, commit `ce6c97d2`, ADR 0018, 0019, and 0022, `docs/segmentation-v1.md`, `contracts/semantic-review-v1/`). Runtime startup checks the semantic version range plus runtime capability probing (`core_compat.py`) instead of rejecting newer compatible `0.x` Core releases. Service-consumption mode (`core_backend.py`, `HttpCoreBackend`) negotiates optional capabilities via `GET /v1/capabilities` without modifying `GET /v1/meta`'s exact-key contract.
+This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (verified against Core `0.23.1`, commit `8f320d5a`, ADR 0018, 0019, and 0022, `docs/segmentation-v1.md`, `contracts/semantic-review-v1/`). Runtime startup checks the semantic version range plus runtime capability probing (`core_compat.py`) instead of rejecting newer compatible `0.x` Core releases. Service-consumption mode (`core_backend.py`, `HttpCoreBackend`) negotiates optional capabilities via `GET /v1/capabilities` without modifying `GET /v1/meta`'s exact-key contract.
 
 ## What the adapter uses
 
@@ -80,8 +80,9 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (verif
   four to one (`0.12.0` translated to English whenever any CJK character was
   present). Wrapper markers left in the text count as Latin letters, so the
   adapter strips them from the text Core reads (including a formatted
-  message's plain text), and linked-channel posts pass their own direction to
-  Core.
+  message's plain text), and linked-channel posts take their direction from
+  Core's shared resolver through `core_compat.source_to_chinese` (which wraps
+  Core's `_resolve_to_chinese`) instead of forcing a direction here.
 
 Telegram `0.5.0` aligns `/tr`, `channel.py`, and `/review` with Core `0.12.0`'s
 `OperationExecutionBudget`, cancellation boundaries, and failure taxonomy while
