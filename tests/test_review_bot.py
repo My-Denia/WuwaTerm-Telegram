@@ -867,9 +867,8 @@ def test_an_uncertain_network_failure_is_never_retried(tmp_path, failure):
     assert len(backend.calls) == 1
     button = message.sent[0][1]["reply_markup"].inline_keyboard[0][0]
     assert button.callback_data == f"rv:{job.id}:d"
-    if failure == "timed_out":
-        assert job.state == "done"
-        assert len(button.callback_data.encode()) <= 64  # Telegram's callback_data limit
+    assert job.state == "done"
+    assert len(button.callback_data.encode()) <= 64  # Telegram's callback_data limit
 
 
 @pytest.mark.parametrize("failure", list(PRE_SEND_FAILURES), ids=list(PRE_SEND_FAILURES))
@@ -891,8 +890,7 @@ def test_a_connection_that_never_opened_is_retried_once_and_arrives(tmp_path, fa
     assert review_bot.DELIVERY_FAILED_NOTICE not in texts(message)
     assert review_bot.DELIVERY_FAILED_UNCERTAIN_NOTICE not in texts(message)
     assert job.delivered is True and job.result_message_ids
-    if failure == "connect_error":
-        assert review_bot.DELIVERY_FAILED_NOTICE not in "\n".join(texts(message))
+    assert review_bot.DELIVERY_FAILED_NOTICE not in "\n".join(texts(message))
 
 
 PAIR_BODY = "/review 甲乙\n---\nthis is wrong"
@@ -947,8 +945,7 @@ def test_a_failed_shared_pointer_leaves_the_requester_a_resend_button(
     )
     job = store.find_owner_duplicate(CHAT, first.content_key, 88)
     assert job is not None and job is not first and job.user_id == 88
-    if failure == "read_error":
-        assert first.content_key == store.content_key("甲乙", "this is wrong", "en")
+    assert first.content_key == store.content_key("甲乙", "this is wrong", "en")
     # The pointer (plus its one retry when pre-send) and then the notice.
     assert message.attempts == attempts
     assert texts(message) == [notice]
