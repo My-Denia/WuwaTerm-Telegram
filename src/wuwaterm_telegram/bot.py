@@ -45,8 +45,6 @@ from wuwaterm.application import (
     TranslationOutcome,
     build_term_service,
     build_translator,
-    count_cjk,
-    count_latin,
     error_code_for_llm_reason,
     input_too_long_message,
     llm_configured,
@@ -91,6 +89,7 @@ from .core_backend import (
     resolve_core_mode,
 )
 from .core_compat import (
+    source_to_chinese,
     strip_telegram_wrapper_noise,
     verify_core_compatibility,
     verify_dictionary,
@@ -2588,10 +2587,7 @@ def _resolve_direction_for_http(
 ) -> bool:
     if forced_to_chinese is not None:
         return forced_to_chinese
-    cjk = count_cjk(prepared)
-    if cjk == 0:
-        return True
-    return count_latin(prepared) > cjk * 4
+    return source_to_chinese(prepared)
 
 
 async def _http_translation_reply(

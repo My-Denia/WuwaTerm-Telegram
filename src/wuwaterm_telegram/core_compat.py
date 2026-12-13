@@ -131,6 +131,27 @@ def strip_telegram_wrapper_noise(value: str) -> str:
     return strip(value)
 
 
+def source_to_chinese(text: str) -> bool:
+    """Auto direction for source text, decided by Core's shared rule.
+
+    Delegates to the resolver Core's own pipeline uses when no direction is
+    forced. The adapter must not copy that rule: if Core tunes it, every
+    path here should move with it at once instead of drifting apart.
+    """
+    try:
+        application = import_module("wuwaterm.application")
+    except ImportError as exc:  # pragma: no cover - Core is a hard dependency
+        raise CoreCompatibilityError(
+            "installed WuwaTerm Core lacks the shared direction rule"
+        ) from exc
+    resolve = getattr(application, "_resolve_to_chinese", None)
+    if resolve is None:
+        raise CoreCompatibilityError(
+            "installed WuwaTerm Core lacks wuwaterm.application._resolve_to_chinese"
+        )
+    return bool(resolve(text, None))
+
+
 # What `/review` needs from the Core runtime (semantic-review-v1, segmentation-v1).
 # `verify_core_compatibility` probes all of them at start-up.
 REVIEW_CORE_SYMBOLS: dict[str, tuple[str, ...]] = {
@@ -221,6 +242,7 @@ def verify_core_compatibility() -> None:
             "build_translator",
             "count_cjk",
             "count_latin",
+            "_resolve_to_chinese",
             "error_code_for_llm_reason",
             "llm_configured",
             "translate_request_async",

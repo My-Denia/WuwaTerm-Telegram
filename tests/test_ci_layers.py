@@ -2,12 +2,13 @@
 
 These are the parts of the layering that are worth failing on: a change routed
 to a layer that does not exercise it, a gate that accepts a missing layer, and a
-record that names a different commit than the one the job checked out. The
-workflow's own wiring is asserted in `test_release_handoff.py`.
+record that names a different commit than the one the job checked out.
+Trust-boundary workflow wiring is asserted in `test_release_handoff.py`.
 """
 from __future__ import annotations
 
 import json
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -125,15 +126,43 @@ def test_the_gate_runs_clean_on_the_matching_matrix() -> None:
 
 def test_the_light_layer_installs_the_project_before_pip_check() -> None:
     """`importlib.metadata.version("wuwaterm-telegram")` and the startup probe
-    read the installed distribution, so the source tree alone is not enough."""
+    read the installed distribution, so the source tree alone is not enough.
+
+    Only non-comment lines count: commenting the install out must fail here,
+    not pass on the substring it leaves behind.
+    """
     text = CI.read_text(encoding="utf-8")
     unit = text[text.index("  unit:\n"):text.index("  package:\n")]
-    assert unit.index("-m pip install --disable-pip-version-check --no-deps .") < unit.index("-m pip check")
+    lines = [
+        line.strip()
+        for line in unit.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+    def tokens(line: str) -> list[str]:
+        try:
+            return shlex.split(line)
+        except ValueError:
+            return []
+
+    token_lines = [tokens(line) for line in lines]
+    installs_project = [
+        index
+        for index, parts in enumerate(token_lines)
+        if "pip" in parts and "install" in parts and parts[-1:] == ["."] and "--no-deps" in parts
+    ]
+    pip_checks = [
+        index
+        for index, parts in enumerate(token_lines)
+        if "pip" in parts and parts[-1:] == ["check"]
+    ]
+    assert installs_project, "no executable pip-install of the project in the unit job"
+    assert pip_checks and installs_project[0] < pip_checks[0]
     # The wheels are named exactly, not globbed into pip.
-    assert 'core=("$RUNNER_TEMP"/core-wheel/wuwaterm-*.whl)' in unit
-    assert 'native=("$RUNNER_TEMP"/core-wheel/wuwaterm_text_kernel-*.whl)' in unit
-    assert 'test "${#core[@]}" -eq 1 && test "${#native[@]}" -eq 1' in unit
-    assert '"${core[0]}" "${native[0]}"' in unit
+    assert any(line.startswith('core=("$RUNNER_TEMP"/core-wheel/wuwaterm-*.whl)') for line in lines)
+    assert any(line.startswith('native=("$RUNNER_TEMP"/core-wheel/wuwaterm_text_kernel-*.whl)') for line in lines)
+    assert 'test "${#core[@]}" -eq 1 && test "${#native[@]}" -eq 1' in lines
+    assert any('"${core[0]}" "${native[0]}"' in line for line in lines)
 
 
 

@@ -37,8 +37,6 @@ from wuwaterm.application import (
     TranslationContext,
     TranslationJob,
     TranslationOutcome,
-    count_cjk,
-    count_latin,
     llm_configured,
     translate_request_async,
 )
@@ -50,7 +48,11 @@ from wuwaterm.segmentation import (
 )
 from wuwaterm.structural_checks import check_segment_structure
 
-from .core_compat import installed_core_version, probe_local_core_capabilities
+from .core_compat import (
+    installed_core_version,
+    probe_local_core_capabilities,
+    source_to_chinese,
+)
 from .review_backend import (
     CODE_INTERNAL,
     CODE_UNAVAILABLE,
@@ -1286,11 +1288,10 @@ class HttpCoreBackend:
         segments = segment_text(text, limit=SEGMENT_LIMIT)
         pieces: list[str] = []
         before = context.before if context is not None else None
-        if to_chinese is None:
-            cjk = count_cjk(text)
-            resolved_to_chinese = True if cjk == 0 else (count_latin(text) > cjk * 4)
-        else:
-            resolved_to_chinese = to_chinese
+        # Resolve once on the whole text (Core's shared rule), then force
+        # that direction on every segment: a segment on its own could
+        # legitimately flip the ratio.
+        resolved_to_chinese = source_to_chinese(text) if to_chinese is None else to_chinese
         for seg in segments:
             core = text[seg.core_start : seg.core_end]
             if not core:
