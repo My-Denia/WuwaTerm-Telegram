@@ -66,7 +66,11 @@ from .core_backend import (
     CoreBackendError,
     HttpCoreBackend,
 )
-from .core_compat import installed_core_version, strip_telegram_wrapper_noise
+from .core_compat import (
+    installed_core_version,
+    source_to_chinese,
+    strip_telegram_wrapper_noise,
+)
 from .runtime_keys import (
     CHANNEL_CAPACITY_NOTIFIER_KEY,
     CHANNEL_QUEUE_KEY,
@@ -1477,11 +1481,16 @@ def _classify_post(state: _PostState) -> ChannelPostOutcome | None:
         state.event("received", "no_html_plain_fallback")
     pipeline_plain = strip_telegram_wrapper_noise(state.plain)
     state.pipeline_plain = pipeline_plain
+    # The classifier only gates whether a post is worth auto-translating
+    # (enough CJK, or enough Latin with no CJK). Which way it translates is
+    # Core's shared direction rule, applied to the stripped text, so an
+    # English sentence carrying a Chinese term goes to Chinese.
     cjk = count_cjk(pipeline_plain)
-    if pipeline_plain and cjk >= state.config.channel_min_cjk:
-        state.to_chinese = False
-    elif pipeline_plain and cjk == 0 and count_latin(pipeline_plain) >= state.config.channel_min_latin:
-        state.to_chinese = True
+    if pipeline_plain and (
+        cjk >= state.config.channel_min_cjk
+        or (cjk == 0 and count_latin(pipeline_plain) >= state.config.channel_min_latin)
+    ):
+        state.to_chinese = source_to_chinese(pipeline_plain)
     else:
         return state.exit("skipped", "language_threshold", "permanent_skip")
     state.direction = "to_zh" if state.to_chinese else "to_en"

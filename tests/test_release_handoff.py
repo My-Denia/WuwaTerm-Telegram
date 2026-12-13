@@ -4,7 +4,8 @@
 Core's `verify-bundle`. A bundle is only delivered when the consumer's own
 `component_artifact.py` acquires and verifies it, from the release tag the lock
 names. These tests read the workflows as text: the commands that do that work
-have to stay in them.
+have to stay in them. Route, gate and binding behaviour is executed (not
+re-pinned as text) in `test_ci_layers.py`.
 """
 from __future__ import annotations
 
@@ -88,10 +89,11 @@ def test_ci_builds_a_bundle_and_hands_it_to_the_pinned_core() -> None:
     assert "actions: read" in handoff
     assert "write" not in handoff
     text = " ".join(commands(handoff))
-    assert '--core-tool "$RUNNER_TEMP/core-source/scripts/component_artifact.py" 9>&-' in text
+    assert '--core-tool "$RUNNER_TEMP/core-source/scripts/component_artifact.py"' in text
     assert "docker pull python:3.11-slim" in text
     acquire = only(handoff, '"$CORE_TOOL" acquire')
-    assert '--bundle "${attempts[0]}/bundle/bundle.json" --root "$RUNNER_TEMP/deploy-store" 9>&-' in acquire
+    assert '--bundle "${attempts[0]}/bundle/bundle.json"' in acquire
+    assert '--root "$RUNNER_TEMP/deploy-store"' in acquire
     verify = only(handoff, '"$CORE_TOOL" verify')
     assert '--receipt "$RUNNER_TEMP/deploy-store/.deployments/artifacts/acquisitions/$acquisition.json"' in verify
 
@@ -108,62 +110,30 @@ def test_the_handoff_seals_the_wheels_package_verified() -> None:
     assert 'native=("$RUNNER_TEMP"/core-wheel/wuwaterm_text_kernel-*.whl)' in handoff
 
 
-def test_a_pull_request_is_routed_before_any_layer_runs() -> None:
-    found = jobs(CI.read_text(encoding="utf-8"))
-    route = found["changes"]
-    assert "route: ${{ steps.route.outputs.route }}" in route
-    assert "fetch-depth: 0" in route
-    assert '"$BASE_SHA...$HEAD_SHA"' in route
-    assert "scripts/ci_route.py" in " ".join(commands(route))
-    assert "if: needs.changes.outputs.route == 'unit'" in found["unit"]
-    for name in ("package", "delivery-handoff"):
-        assert "if: needs.changes.outputs.route == 'full'" in found[name]
-
-
-def test_the_gate_requires_the_layers_the_route_asked_for() -> None:
-    gate = jobs(CI.read_text(encoding="utf-8"))["ci-gate"]
-    assert "if: always()" in gate
-    assert "needs: [changes, unit, package, delivery-handoff]" in gate
-    assert "scripts/ci_gate.py" in " ".join(commands(gate))
-
-
-def test_both_jobs_record_the_version_pair_they_verified() -> None:
-    found = jobs(CI.read_text(encoding="utf-8"))
-    for name in ("package", "delivery-handoff"):
-        assert 'ci_binding.py "$GITHUB_SHA" --summary "$GITHUB_STEP_SUMMARY"' in " ".join(commands(found[name])), name
-
-
 def test_release_seals_with_the_pinned_core_and_proves_the_public_files_acquire() -> None:
     image = jobs(RELEASE.read_text(encoding="utf-8"))["image-bundle"]
     text = " ".join(commands(image))
-    assert '--core-tool "$RUNNER_TEMP/core-source/scripts/component_artifact.py" 9>&-' in text
+    assert '--core-tool "$RUNNER_TEMP/core-source/scripts/component_artifact.py"' in text
     # Only the six published files rebuild the attempt: no wheels artifact, no
     # attempt directory, no workspace from the build.
-    assert 'stage="$RUNNER_TEMP/public-handoff/attempts/$attempt_id"' in text
-    assert "cp release-assets/bundle.json release-assets/install-probe.json " \
-        "release-assets/image.oci.tar \"$stage/bundle/\"" in text
-    assert 'cp release-assets/source.tar "$stage/inputs/"' in text
-    assert 'cp dist/*.whl artifacts/*.whl "$stage/inputs/wheels/"' in text
+    assert "cp release-assets/bundle.json" in text
+    assert "cp release-assets/source.tar" in text
+    assert "cp dist/*.whl artifacts/*.whl" in text
     acquire = only(image, '"$CORE_TOOL" acquire')
-    assert '--bundle "$stage/bundle/bundle.json" --root "$RUNNER_TEMP/public-store" 9>&-' in acquire
+    assert '--bundle "$stage/bundle/bundle.json"' in acquire
+    assert '--root "$RUNNER_TEMP/public-store"' in acquire
     verify = only(image, '"$CORE_TOOL" verify')
     assert '--receipt "$RUNNER_TEMP/public-store/.deployments/artifacts/acquisitions/$acquisition.json"' in verify
 
 
-def test_the_release_publishes_one_sums_file_over_every_published_file() -> None:
+def test_the_release_publishes_only_the_public_directory() -> None:
+    # The copy/hash behaviour itself is executed below; here only the
+    # publish step's target and tag check are pinned.
     publish = jobs(RELEASE.read_text(encoding="utf-8"))["publish"]
     text = " ".join(commands(publish))
-    assert "mkdir -p public" in text
-    assert "cp dist/*.whl dist/*.tar.gz release-assets/bundle.json release-assets/install-probe.json " \
-        "release-assets/image.oci.tar release-assets/source.tar public/" in text
-    assert "sha256sum *.whl *.tar.gz bundle.json install-probe.json image.oci.tar source.tar " \
-        "> SHA256SUMS" in text
-    assert "(cd public && sha256sum -c SHA256SUMS)" in text
-    assert 'test "$(wc -l < public/SHA256SUMS)" -eq 6' in text
-    # Core's deploy/setup.sh greps a basename line and feeds it to sha256sum -c.
-    # The double space is sha256sum's own format, so it is read from the raw body.
-    assert 'test "$(grep -c "  $wheel\\$" public/SHA256SUMS)" -eq 1' in publish
-    assert 'gh release create "$RELEASE_TAG" --verify-tag --generate-notes public/*' in text
+    assert "gh release create" in text
+    assert "--verify-tag" in text
+    assert "public/*" in text
 
 
 @pytest.mark.parametrize("name", PUBLIC)

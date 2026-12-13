@@ -629,12 +629,36 @@ def test_channel_plain_post_strips_wrapper_markers_before_translation(
     assert "Wuthering Waves" not in message.replies[0][0]
 
 
+def test_mixed_language_posts_follow_the_shared_core_direction(
+    monkeypatch, sample_db
+):
+    # Direction is Core's shared rule on the stripped text, not script
+    # presence: an English sentence carrying one Chinese term goes to
+    # Chinese, and a Chinese sentence carrying one English name goes to
+    # English.
+    cases = [
+        ("Jinhsi 今汐 gains 20 percent damage after using this skill.", True),
+        ("今汐 Jinhsi 释放共鸣技能。", False),
+    ]
+    for index, (text, to_chinese) in enumerate(cases):
+        seen = _capture_llm(monkeypatch)
+        update, message = channel_update(text=text, message_id=4065 + index)
+        context = make_context(sample_db)
+
+        asyncio.run(channel_post_handler(update, context))
+
+        assert [(html_mode, direction) for _t, html_mode, direction in seen] == [
+            (True, to_chinese)
+        ], text
+        assert message.replies, text
+
+
 def test_channel_spoiler_label_does_not_flip_english_content_to_to_en(
     monkeypatch, sample_db
 ):
-    # Direction is script presence, not a ratio: one CJK character in the
-    # label ("剧透" = 2) is enough to send English content to English. Judging
-    # the stripped text is what keeps it on the to_zh side.
+    # The classifier gates on the stripped text, so the CJK label must not
+    # flip English content: stripped, the post is pure English and the
+    # shared direction sends it to Chinese.
     for index, text in enumerate(("【剧透】Rover meets Jinhsi", "#剧透 Rover meets Jinhsi")):
         seen = _capture_llm(monkeypatch)
         update, message = channel_update(text=text, message_id=4040 + index)
