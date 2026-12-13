@@ -82,12 +82,13 @@ jobs:
         run: |
           set -euo pipefail
           python -m venv "$RUNNER_TEMP/runtime-env"
-          core=(artifacts/*.whl)
+          core=(artifacts/wuwaterm-*.whl)
+          native=(artifacts/wuwaterm_text_kernel-*.whl)
           telegram=(dist/*.whl)
-          test "${#core[@]}" -eq 1 && test "${#telegram[@]}" -eq 1
+          test "${#core[@]}" -eq 1 && test "${#native[@]}" -eq 1 && test "${#telegram[@]}" -eq 1
           sha=$(sha256sum "${telegram[0]}" | cut -d' ' -f1)
           "$RUNNER_TEMP/runtime-env/bin/python" scripts/install_verified.py \
-            --lock core-lock.json --core "${core[0]}" \
+            --lock core-lock.json --core "${core[0]}" --native "${native[0]}" \
             --telegram "${telegram[0]}" --telegram-sha256 "$sha"
           "$RUNNER_TEMP/runtime-env/bin/python" -m pip check
           "$RUNNER_TEMP/runtime-env/bin/python" -m pip freeze > installed.txt

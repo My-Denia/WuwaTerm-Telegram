@@ -45,18 +45,18 @@ Without `--to`, `/tr`, `/term` and `/sentence` pick the direction themselves: te
 
 ## Installation from verified artifacts
 
-Download the pinned Core wheel through the lock and the Telegram wheel from its release, and obtain the Telegram wheel's SHA-256 from that release's `SHA256SUMS`. From a checkout of this repository:
+Download the pinned Core wheel and the pinned native kernel wheel through the lock and the Telegram wheel from its release, and obtain the Telegram wheel's SHA-256 from that release's `SHA256SUMS`. From a checkout of this repository:
 
 ```sh
 python3 -m venv .venv
 python3 scripts/fetch_core.py --lock core-lock.json --output-dir artifacts
 .venv/bin/python scripts/install_verified.py --lock core-lock.json \
-  --core artifacts/<core-wheel> --telegram artifacts/<telegram-wheel> \
-  --telegram-sha256 <verified-telegram-sha256>
+  --core artifacts/<core-wheel> --native artifacts/<native-kernel-wheel> \
+  --telegram artifacts/<telegram-wheel> --telegram-sha256 <verified-telegram-sha256>
 .venv/bin/python -m pip check
 ```
 
-Both wheel hashes and metadata are checked before pip starts. Pip installs both wheels with `--no-deps` and installs the pinned PyPI runtime dependencies from `requirements.lock` with `--require-hashes`. The lock and the release checksum record are the trust roots; a checksum taken only from the same untrusted download does not establish provenance. See [artifact verification](docs/artifact-verification.md).
+All wheel hashes and metadata are checked before pip starts. Pip installs Core, the native kernel and Telegram with `--no-deps` and installs the pinned PyPI runtime dependencies from `requirements.lock` with `--require-hashes`. An explicit local build may instead pass `--local-core-wheel`/`--local-core-sha256` and an optional `--local-native-wheel`/`--local-native-sha256`. The lock and the release checksum record are the trust roots; a checksum taken only from the same untrusted download does not establish provenance. See [artifact verification](docs/artifact-verification.md).
 
 Set the environment variables needed by your deployment using [the example](deploy/env.example), then start the bot:
 
@@ -123,12 +123,13 @@ In local mode, `operations health` checks local SDK polling evidence without mak
 
 ## Container
 
-The image contains only the bot runtime and installs the same two verified wheels. Prepare a minimal build context with the reviewed lock and verified artifacts:
+The image contains only the bot runtime and installs the same verified wheels, including the native kernel. Prepare a minimal build context with the reviewed lock and verified artifacts:
 
 ```sh
 python3 scripts/prepare_docker_context.py --lock core-lock.json \
-  --core artifacts/<core-wheel> --telegram artifacts/<telegram-wheel> \
-  --telegram-sha256 <verified-telegram-sha256> --output-dir artifacts/docker-context
+  --core artifacts/<core-wheel> --native artifacts/<native-kernel-wheel> \
+  --telegram artifacts/<telegram-wheel> --telegram-sha256 <verified-telegram-sha256> \
+  --output-dir artifacts/docker-context
 cp deploy/env.example .env
 # Fill in the required values without committing .env.
 docker compose -f deploy/docker-compose.yml up --build -d
@@ -136,7 +137,7 @@ docker compose -f deploy/docker-compose.yml up --build -d
 
 For an offline or local build, pass one explicit Core wheel instead of the lock: `--local-core-wheel <wheel> --local-core-sha256 <sha256>` replaces `--lock`/`--core`. The wheel must match that hash and satisfy the `wuwaterm` semver range in `pyproject.toml`; the committed lock is not read or changed, and the context carries no lock. Build it with the printed `--build-arg CORE_WHEEL_SHA256=<sha256>`; the image then records no reviewed Core lock.
 
-The final image layer only adds `/usr/local/share/wuwaterm/install-probe.json`, a build-time report of the installed files and their SHA-256 values for `wuwaterm` and `wuwaterm-telegram`.
+The final image layer only adds `/usr/local/share/wuwaterm/install-probe.json`, a build-time report of the installed files and their SHA-256 values for `wuwaterm` and `wuwaterm-telegram`, plus `wuwaterm-text-kernel` when the native wheel is installed.
 
 An optional `WUWATERM_SOURCE_REVISION` build argument may be supplied as a full lowercase commit SHA after verifying the wheel provenance. The image records it as an unverified claim. Compose keeps API Web credentials out of the bot container even when a shared `.env` contains them.
 

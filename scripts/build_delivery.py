@@ -653,9 +653,10 @@ def check_report(raw: bytes) -> dict[str, Any]:
     if type(report["interpreter"]) is not str or type(report["site_packages"]) is not str:
         fail("probe report has an invalid interpreter or site-packages path")
     packages = report["packages"]
-    if type(packages) is not list \
-            or [p.get("name") if type(p) is dict else None for p in packages] != ["wuwaterm", "wuwaterm-telegram"]:
-        fail("probe report must describe exactly wuwaterm and wuwaterm-telegram")
+    names = [p.get("name") if type(p) is dict else None for p in packages] if type(packages) is list else None
+    if names not in (["wuwaterm", "wuwaterm-telegram"],
+                     ["wuwaterm", "wuwaterm-telegram", "wuwaterm-text-kernel"]):
+        fail("probe report must describe wuwaterm and wuwaterm-telegram, plus wuwaterm-text-kernel when installed")
     for package in packages:
         if set(package) != PACKAGE_KEYS or type(package["version"]) is not str \
                 or type(package["record_entries"]) is not int or package["record_entries"] < 1:
@@ -989,7 +990,7 @@ def check_sealed(attempt: Path) -> dict[str, Any]:
         path = attempt / "inputs" / "wheels" / wheel["filename"]
         if hash_file(path)[0] != wheel["sha256"]:
             fail("wheel bytes differ from the bundle: " + wheel["filename"])
-        if wheel["role"] in ("core", "telegram"):
+        if wheel["role"] in ("core", "telegram") or wheel["package"] == "wuwaterm-text-kernel":
             wheels[wheel["package"]] = wheel_members(path, wheel["package"], wheel["version"])
             wheel_scripts[wheel["package"]] = wheel_script_names(path)
             wheel_hashes[wheel["package"]] = wheel["sha256"]
@@ -1017,6 +1018,11 @@ def check_image(image: OciArchive, bundle: dict[str, Any], report_raw: bytes,
         fail("installed Core version differs from the Core binding")
     if versions.get("wuwaterm-telegram") != bundle["version"]:
         fail("installed Telegram version differs from the bundle")
+    native_wheels = [w for w in bundle["wheels"] if w["package"] == "wuwaterm-text-kernel"]
+    if len(native_wheels) > 1 or ("wuwaterm-text-kernel" in versions) != (len(native_wheels) == 1):
+        fail("native kernel wheel and probed native kernel distribution differ")
+    if native_wheels and versions.get("wuwaterm-text-kernel") != native_wheels[0]["version"]:
+        fail("installed native kernel version differs from the bundle")
     check_installed(image.rootfs, report, wheels, wheel_scripts, wheel_hashes, source_members)
 
 
@@ -1122,10 +1128,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--tag", help="annotated or lightweight tag that must peel to the commit")
     official = p.add_argument_group("official Core", "the committed core-lock.json decides the Core wheel")
     official.add_argument("--core-wheel", type=Path)
+    official.add_argument("--native-wheel", type=Path, help="native kernel wheel pinned by the committed lock")
     local = p.add_argument_group("local Core", "an explicit Core wheel; the committed lock is untouched")
     local.add_argument("--local-core-wheel", type=Path)
     local.add_argument("--local-core-sha256")
     local.add_argument("--local-core-source-commit")
+    local.add_argument("--local-native-wheel", type=Path)
+    local.add_argument("--local-native-sha256")
     p.add_argument("--telegram-wheel", type=Path, required=True)
     p.add_argument("--wheelhouse", type=Path, help="dependency wheels; builds offline with --network none")
     p.add_argument("--authority", choices=("local-source", "official-ci"), default="local-source")
@@ -1141,6 +1150,12 @@ def main(argv: list[str] | None = None) -> int:
             p.error("use --core-wheel, or --local-core-wheel with --local-core-sha256 and --local-core-source-commit")
         if is_local and (not HEX64.fullmatch(args.local_core_sha256) or not GIT.fullmatch(args.local_core_source_commit)):
             p.error("invalid --local-core-sha256 or --local-core-source-commit")
+        if (is_local and args.native_wheel is not None) or (not is_local and args.local_native_wheel is not None) \
+                or (args.local_native_wheel is not None and not args.local_native_sha256) \
+                or (args.local_native_sha256 and args.local_native_wheel is None):
+            p.error("use --native-wheel with --core-wheel, or --local-native-wheel with --local-native-sha256")
+        if args.local_native_sha256 and not HEX64.fullmatch(args.local_native_sha256):
+            p.error("invalid --local-native-sha256")
         return build(args)
     except (BuildError, OSError) as exc:
         print("build_delivery: " + str(exc), file=sys.stderr)
@@ -1189,6 +1204,7 @@ def build(args: argparse.Namespace) -> int:
     wheels_dir = attempt / "inputs" / "wheels"
     wheels_dir.mkdir()
     core_path = args.local_core_wheel or args.core_wheel
+    native_path = args.local_native_wheel or args.native_wheel
     telegram_path = args.telegram_wheel
     context = attempt / "context" / "build"
     telegram_sha = hash_file(telegram_path)[0]
@@ -1197,18 +1213,29 @@ def build(args: argparse.Namespace) -> int:
     if args.local_core_wheel:
         core_sha, source_commit = args.local_core_sha256, args.local_core_source_commit
         prepare += ["--local-core-wheel", str(core_path), "--local-core-sha256", core_sha]
+        if native_path is not None:
+            prepare += ["--local-native-wheel", str(native_path), "--local-native-sha256", args.local_native_sha256]
     else:
         lock = source_dir / "core-lock.json"
         record = json.loads(lock.read_text(encoding="utf-8"))
         core_sha, source_commit = record["sha256"], core_source_commit(record)
+        if record.get("native_kernel") and native_path is None:
+            fail("the lock pins a native kernel wheel; pass --native-wheel")
+        if not record.get("native_kernel") and native_path is not None:
+            fail("the lock pins no native kernel wheel")
         prepare += ["--lock", str(lock), "--core", str(core_path)]
+        if native_path is not None:
+            prepare += ["--native", str(native_path)]
     # The archive's own context builder checks both wheels' hashes, names and versions.
     run(prepare)
     core_version = wheel_identity(core_path)[1]
     check_wheel_matches_source(telegram_path, source_dir)
 
     wheels = []
-    for role, package, path in (("core", "wuwaterm", core_path), ("telegram", "wuwaterm-telegram", telegram_path)):
+    specs = [("core", "wuwaterm", core_path), ("telegram", "wuwaterm-telegram", telegram_path)]
+    if native_path is not None:
+        specs.append(("dependency", "wuwaterm-text-kernel", native_path))
+    for role, package, path in specs:
         shutil.copyfile(path, wheels_dir / path.name)
         wheels.append({"filename": path.name, "package": package, "version": wheel_identity(path)[1],
                        "sha256": hash_file(path)[0], "role": role})
@@ -1218,7 +1245,7 @@ def build(args: argparse.Namespace) -> int:
         deps = context / WHEELHOUSE_DIR
         deps.mkdir()
         for path in sorted(args.wheelhouse.glob("*.whl")):
-            if path.name in (core_path.name, telegram_path.name):
+            if path.name in {spec_path.name for _, _, spec_path in specs}:
                 if hash_file(path)[0] != hash_file(wheels_dir / path.name)[0]:
                     fail("wheelhouse holds a different " + path.name)
                 continue

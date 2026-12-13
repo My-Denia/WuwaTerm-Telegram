@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import shutil
 from pathlib import Path
 
@@ -15,7 +16,12 @@ def main() -> None:
     args = parse_args(p=p)
     try:
         verify(args)
-        if args.core.name == args.telegram.name:
+        native = getattr(args, "native", None)
+        names = {args.core.name, args.telegram.name}
+        if native is not None:
+            names.add(native.name)
+        expected_names = 3 if native is not None else 2
+        if len(names) != expected_names:
             raise LockError("wheel filenames must differ")
         if args.output_dir.exists():
             raise LockError("Docker context output already exists")
@@ -36,11 +42,16 @@ def main() -> None:
             (ROOT / "scripts/install_probe.py", "scripts/install_probe.py"),
             (args.core, f"wheels/{args.core.name}"),
             (args.telegram, f"wheels/{args.telegram.name}"),
+            *([(native, f"wheels/{native.name}")] if native is not None else []),
         ):
             shutil.copyfile(source, args.output_dir / target)
         (args.output_dir / "wheels/telegram.sha256").write_text(args.telegram_sha256 + "\n")
         (args.output_dir / "wheels/core.filename").write_text(args.core.name + "\n")
         (args.output_dir / "wheels/telegram.filename").write_text(args.telegram.name + "\n")
+        if native is not None:
+            (args.output_dir / "wheels/native.filename").write_text(native.name + "\n")
+            (args.output_dir / "wheels/native.sha256").write_text(
+                hashlib.sha256(native.read_bytes()).hexdigest() + "\n")
     except (LockError, OSError) as exc:
         raise SystemExit(f"Docker context preparation failed: {exc}") from exc
     print("Verified Docker build context prepared")
