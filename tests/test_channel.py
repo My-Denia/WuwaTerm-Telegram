@@ -3501,6 +3501,52 @@ def test_edit_reply_gone_is_skipped_silently(monkeypatch, sample_db):
     assert len(bot.edit_attempts) >= 1
 
 
+def test_observed_without_reply_survives_restart_so_caption_edit_translates(
+    monkeypatch, sample_db, tmp_path
+):
+    # Telegram can deliver a media post before its caption exists. The sentinel
+    # that lets the later caption edit translate must survive a restart, or the
+    # edit is dropped as untracked and the post is never translated.
+    calls = []
+    enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: "translated")
+    context = make_context(sample_db)
+    path = tmp_path / "channel_replies.json"
+    ttl = 24 * 60 * 60.0
+    now = datetime.now(timezone.utc)
+
+    async def run():
+        context.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(
+            ttl_seconds=ttl, storage_path=path
+        )
+        original_update, original_message = channel_update(message_id=4262, date=now)
+        await channel_post_handler(original_update, context)
+        assert original_message.replies == []
+        index = context.application.bot_data[CHANNEL_REPLY_INDEX_KEY]
+        await index.aflush()
+        assert json.loads(path.read_text(encoding="utf-8"))["observed"]
+
+        # Restart: a fresh instance loads the same state file.
+        context.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(
+            ttl_seconds=ttl, storage_path=path
+        )
+        edit_update, edit_message = channel_update(
+            text=CN_TEXT, message_id=4262, date=now, edit_date=now
+        )
+        await channel_post_handler(edit_update, context)
+        assert edit_message.replies == [("translated", "HTML", 4262)]
+        assert len(calls) == 1
+
+        # A post never observed before its edit keeps the edit_untracked contract.
+        untracked_update, untracked_message = channel_update(
+            text=CN_TEXT, message_id=4263, date=now, edit_date=now
+        )
+        await channel_post_handler(untracked_update, context)
+        assert untracked_message.replies == []
+        assert len(calls) == 1
+
+    asyncio.run(run())
+
+
 def test_fresh_edit_with_no_tracked_reply_bypasses_public_command_throttle(
     monkeypatch, sample_db
 ):
@@ -3567,6 +3613,40 @@ def test_channel_reply_index_enforces_stable_capacity_for_entries_and_sentinels(
     assert index.was_observed_without_reply(1, 2, now=0.0) is False
     assert index.was_observed_without_reply(2, 1, now=0.0) is True
     assert index.was_observed_without_reply(3, 1, now=0.0) is True
+
+
+def test_channel_reply_index_observed_sentinels_persist_trim_and_load_legacy(
+    tmp_path,
+):
+    now = 1000.0
+    path = tmp_path / "channel_replies.json"
+    # A state file written before sentinels were persisted has no observed list.
+    path.write_text(json.dumps({"version": 1, "entries": []}), encoding="utf-8")
+    index = ChannelReplyIndex(
+        ttl_seconds=60.0,
+        storage_path=path,
+        clock=lambda: now,
+        max_entries=2,
+    )
+    assert index.observed_count() == 0
+
+    index.remember_observed_without_reply(-2001, 4001)
+    index.remember_observed_without_reply(-2001, 4002)
+    index.remember_observed_without_reply(-2001, 4003)
+    persisted = json.loads(path.read_text(encoding="utf-8"))
+    # Capped like the reply entries, oldest first, so the file cannot grow forever.
+    assert {row["message_id"] for row in persisted["observed"]} == {4002, 4003}
+
+    # Re-observing an unexpired post changes nothing, so it does not rewrite.
+    before = path.read_text(encoding="utf-8")
+    index.remember_observed_without_reply(-2001, 4002)
+    assert path.read_text(encoding="utf-8") == before
+
+    now = 1060.0
+    reloaded = ChannelReplyIndex(
+        ttl_seconds=60.0, storage_path=path, clock=lambda: now
+    )
+    assert reloaded.observed_count() == 0
 
 
 def test_channel_reply_index_trims_loaded_state_and_persists_survivors(tmp_path):
