@@ -2237,8 +2237,8 @@ def test_t2_legacy_in_flight_conversion_and_v070_backward_compatibility(tmp_path
 
     reply_raw = json.loads(reply_path.read_text(encoding="utf-8"))
     assert reply_raw["version"] == CHANNEL_REPLY_INDEX_VERSION == 1
-    parsed_rows, malformed = parse_channel_reply_payload(reply_raw)
-    assert malformed == 0 and len(parsed_rows) == 3
+    parsed = parse_channel_reply_payload(reply_raw)
+    assert parsed.malformed is False and len(parsed.entries) == 3
 
     def _legacy_task(msg_id: int, state: str, *, is_edit: bool = False) -> dict:
         return {

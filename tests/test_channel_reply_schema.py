@@ -62,10 +62,10 @@ def test_oversized_expiry_is_malformed_without_crashing_runtime_load(tmp_path) -
     payload = json.loads(json.dumps(VALID_PAYLOAD))
     payload["entries"][0]["expires_at"] = 10**1000
 
-    rows, malformed = parse_channel_reply_payload(payload, allow_partial=True)
+    parsed = parse_channel_reply_payload(payload, allow_partial=True)
 
-    assert rows == []
-    assert malformed is True
+    assert parsed.entries == []
+    assert parsed.malformed is True
 
     path = tmp_path / "channel_replies.json"
     path.write_text(json.dumps(payload), encoding="utf-8")

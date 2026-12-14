@@ -55,9 +55,11 @@ class ChannelReplyIndex:
     adding untracked duplicates. Entries are bounded by age (the channel
     freshness window) and can be persisted; if an edit finds no entry, it is
     skipped, degrading to "no update", never to a duplicate reply. The index
-    also keeps a process-local sentinel for posts this process observed without
-    replying, so a later fresh edit can be treated as the first translatable
-    version without reopening the restart duplicate-reply window.
+    also keeps a sentinel for posts this process observed without replying, so
+    a later fresh edit can be treated as the first translatable version without
+    reopening the restart duplicate-reply window. Both the reply entries and
+    those sentinels are persisted, so an edit that completes a caption after a
+    restart is still recognized as the same post.
     """
 
     def __init__(
@@ -201,8 +203,15 @@ class ChannelReplyIndex:
         now: float | None = None,
     ) -> None:
         now = self._clock() if now is None else now
-        self._observed_without_reply[(chat_id, message_id)] = now + self.ttl_seconds
-        self._trim_observed(now)
+        key = (chat_id, message_id)
+        current = self._observed_without_reply.get(key)
+        # An unexpired sentinel already says the post was seen inside the
+        # freshness window; refreshing it would only rewrite the file.
+        changed = current is None or current <= now
+        if changed:
+            self._observed_without_reply[key] = now + self.ttl_seconds
+        if self._trim_observed(now) or changed:
+            self._save_best_effort()
 
     def was_observed_without_reply(
         self,
@@ -220,6 +229,11 @@ class ChannelReplyIndex:
             return False
         return True
 
+    def forget_observed_without_reply(self, chat_id: int, message_id: int) -> None:
+        """Drop a sentinel whose post may already have an unknown-delivery reply."""
+        if self._observed_without_reply.pop((chat_id, message_id), None) is not None:
+            self._save_best_effort()
+
     def entry_count(self, now: float | None = None) -> int:
         self.prune(now=now)
         return len(self._entries)
@@ -232,8 +246,8 @@ class ChannelReplyIndex:
     def prune(self, now: float | None = None) -> None:
         now = self._clock() if now is None else now
         entries_changed = self._trim_entries(now)
-        self._trim_observed(now)
-        if entries_changed:
+        observed_changed = self._trim_observed(now)
+        if entries_changed or observed_changed:
             self._save_best_effort()
 
     def _trim_entries(self, now: float) -> bool:
@@ -254,7 +268,8 @@ class ChannelReplyIndex:
         self._prune_edit_state()
         return set(self._entries) != before
 
-    def _trim_observed(self, now: float) -> None:
+    def _trim_observed(self, now: float) -> bool:
+        before = dict(self._observed_without_reply)
         self._observed_without_reply = {
             key: expires_at
             for key, expires_at in self._observed_without_reply.items()
@@ -272,6 +287,7 @@ class ChannelReplyIndex:
             )
             for key in oldest[:overflow]:
                 self._observed_without_reply.pop(key, None)
+        return self._observed_without_reply != before
 
     def _forget_key(self, key: tuple[int, int], *, persist: bool) -> None:
         self._entries.pop(key, None)
@@ -467,14 +483,12 @@ class ChannelReplyIndex:
             self._record_load_failure()
             return
         try:
-            rows, skipped_malformed_rows = parse_channel_reply_payload(
-                payload, allow_partial=True
-            )
+            parsed = parse_channel_reply_payload(payload, allow_partial=True)
         except ChannelReplyPayloadError:
             self._record_load_failure()
             return
         now = self._clock()
-        for row in rows:
+        for row in parsed.entries:
             if row.expires_at <= now:
                 continue
             key = (row.chat_id, row.message_id)
@@ -487,13 +501,19 @@ class ChannelReplyIndex:
                 and row.expected_chunks > len(row.reply_message_ids)
             ):
                 self._incomplete_deliveries[key] = row.expected_chunks
-        if skipped_malformed_rows:
+        for observed in parsed.observed:
+            if observed.expires_at <= now:
+                continue
+            self._observed_without_reply[
+                (observed.chat_id, observed.message_id)
+            ] = observed.expires_at
+        if parsed.malformed:
             self._record_load_failure(
                 "channel reply index contained malformed rows"
             )
         else:
             self._last_load_ok = True
-        if self._trim_entries(now):
+        if self._trim_entries(now) or self._trim_observed(now):
             self._save_best_effort()
 
     def _save_best_effort(self) -> None:
@@ -573,7 +593,24 @@ class ChannelReplyIndex:
             if expected is not None and expected > len(reply_ids):
                 row["expected_chunks"] = expected
             rows.append(row)
-        return {"version": CHANNEL_REPLY_INDEX_VERSION, "entries": rows}
+        payload: dict[str, object] = {
+            "version": CHANNEL_REPLY_INDEX_VERSION,
+            "entries": rows,
+        }
+        # Omitted while empty so state files from before the sentinel was
+        # persisted stay byte-identical until there is something to store.
+        if self._observed_without_reply:
+            payload["observed"] = [
+                {
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "expires_at": expires_at,
+                }
+                for (chat_id, message_id), expires_at in sorted(
+                    self._observed_without_reply.items()
+                )
+            ]
+        return payload
 
     def _write_payload(self, payload: dict) -> None:
         assert self.storage_path is not None

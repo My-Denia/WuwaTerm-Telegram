@@ -1941,7 +1941,16 @@ async def _handle_channel_post(
             state.op_registry.release(state.operation)
         if state.original_claim is not None and chat_id is not None:
             try:
-                if state.reply_index.get(chat_id, message.message_id) is None:
+                session = state.delivery_session
+                if (session is not None and session.any_chunk_uncertain) or (
+                    state.unknown_record() is not None
+                ):
+                    # A kept sentinel would survive the restart that drops
+                    # DELIVERY_UNKNOWN and let the next edit send a duplicate.
+                    state.reply_index.forget_observed_without_reply(
+                        chat_id, message.message_id
+                    )
+                elif state.reply_index.get(chat_id, message.message_id) is None:
                     state.reply_index.remember_observed_without_reply(
                         chat_id, message.message_id
                     )

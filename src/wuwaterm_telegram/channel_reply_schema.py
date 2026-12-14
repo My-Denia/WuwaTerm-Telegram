@@ -23,11 +23,27 @@ class ChannelReplyRow:
     expected_chunks: int | None = None
 
 
+@dataclass(frozen=True)
+class ChannelReplyObservedRow:
+    """A post seen without a reply, so a later edit may still translate it."""
+
+    chat_id: int
+    message_id: int
+    expires_at: float
+
+
+@dataclass(frozen=True)
+class ChannelReplyPayload:
+    entries: list[ChannelReplyRow]
+    observed: list[ChannelReplyObservedRow]
+    malformed: bool
+
+
 def parse_channel_reply_payload(
     payload: Any,
     *,
     allow_partial: bool = False,
-) -> tuple[list[ChannelReplyRow], bool]:
+) -> ChannelReplyPayload:
     if not isinstance(payload, dict):
         raise ChannelReplyPayloadError("payload must be an object")
     if (
@@ -38,7 +54,11 @@ def parse_channel_reply_payload(
     entries = payload.get("entries")
     if not isinstance(entries, list):
         raise ChannelReplyPayloadError("entries must be a list")
+    observed_raw = payload.get("observed", [])
+    if not isinstance(observed_raw, list):
+        raise ChannelReplyPayloadError("observed must be a list")
     parsed: list[ChannelReplyRow] = []
+    observed: list[ChannelReplyObservedRow] = []
     malformed = False
     for raw in entries:
         try:
@@ -47,7 +67,24 @@ def parse_channel_reply_payload(
             if not allow_partial:
                 raise
             malformed = True
-    return parsed, malformed
+    for raw in observed_raw:
+        try:
+            observed.append(_parse_observed_row(raw))
+        except ChannelReplyPayloadError:
+            if not allow_partial:
+                raise
+            malformed = True
+    return ChannelReplyPayload(parsed, observed, malformed)
+
+
+def _parse_observed_row(raw: Any) -> ChannelReplyObservedRow:
+    if not isinstance(raw, dict):
+        raise ChannelReplyPayloadError("observed entry must be an object")
+    return ChannelReplyObservedRow(
+        _strict_int(raw.get("chat_id"), "chat_id"),
+        _strict_int(raw.get("message_id"), "message_id"),
+        _parse_expires_at(raw.get("expires_at")),
+    )
 
 
 def _parse_row(raw: Any) -> ChannelReplyRow:
@@ -55,15 +92,7 @@ def _parse_row(raw: Any) -> ChannelReplyRow:
         raise ChannelReplyPayloadError("entry must be an object")
     chat_id = _strict_int(raw.get("chat_id"), "chat_id")
     message_id = _strict_int(raw.get("message_id"), "message_id")
-    expires_raw = raw.get("expires_at")
-    if isinstance(expires_raw, bool) or not isinstance(expires_raw, (int, float)):
-        raise ChannelReplyPayloadError("expires_at must be numeric")
-    try:
-        expires_at = float(expires_raw)
-    except (OverflowError, ValueError) as exc:
-        raise ChannelReplyPayloadError("expires_at is out of range") from exc
-    if not math.isfinite(expires_at):
-        raise ChannelReplyPayloadError("expires_at must be finite")
+    expires_at = _parse_expires_at(raw.get("expires_at"))
     reply_raw = raw.get("reply_message_ids")
     if not isinstance(reply_raw, list) or not reply_raw:
         raise ChannelReplyPayloadError("reply_message_ids must be a non-empty list")
@@ -83,6 +112,18 @@ def _parse_row(raw: Any) -> ChannelReplyRow:
         reply_message_ids,
         expected_chunks=expected_chunks,
     )
+
+
+def _parse_expires_at(raw: Any) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ChannelReplyPayloadError("expires_at must be numeric")
+    try:
+        expires_at = float(raw)
+    except (OverflowError, ValueError) as exc:
+        raise ChannelReplyPayloadError("expires_at is out of range") from exc
+    if not math.isfinite(expires_at):
+        raise ChannelReplyPayloadError("expires_at must be finite")
+    return expires_at
 
 
 def _strict_int(value: Any, name: str) -> int:
