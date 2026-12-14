@@ -229,6 +229,11 @@ class ChannelReplyIndex:
             return False
         return True
 
+    def forget_observed_without_reply(self, chat_id: int, message_id: int) -> None:
+        """Drop a sentinel whose post may already have an unknown-delivery reply."""
+        if self._observed_without_reply.pop((chat_id, message_id), None) is not None:
+            self._save_best_effort()
+
     def entry_count(self, now: float | None = None) -> int:
         self.prune(now=now)
         return len(self._entries)

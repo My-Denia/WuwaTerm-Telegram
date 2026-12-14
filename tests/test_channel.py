@@ -3547,6 +3547,69 @@ def test_observed_without_reply_survives_restart_so_caption_edit_translates(
     asyncio.run(run())
 
 
+def test_uncertain_delivery_forgets_observed_sentinel_before_restart(
+    monkeypatch, sample_db, tmp_path
+):
+    # DELIVERY_UNKNOWN is memory-only with the default queue settings, so a
+    # restart loses it. A kept observed sentinel would then make the next edit
+    # look like a first translatable version and send a duplicate reply.
+    from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
+
+    calls = []
+    enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: "translated")
+    path = tmp_path / "channel_replies.json"
+    ttl = 24 * 60 * 60.0
+    now = datetime.now(timezone.utc)
+
+    async def failing_reply(*_args, **_kwargs):
+        raise TelegramError("transient send failure")
+
+    async def run():
+        context = make_context(sample_db)
+        context.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(
+            ttl_seconds=ttl, storage_path=path
+        )
+        # A media post without a caption is observed and persisted.
+        original_update, _ = channel_update(message_id=4270, date=now)
+        await channel_post_handler(original_update, context)
+        index = context.application.bot_data[CHANNEL_REPLY_INDEX_KEY]
+        await index.aflush()
+        assert index.was_observed_without_reply(-2001, 4270) is True
+
+        # The caption edit times out while sending: delivery is uncertain.
+        edit_update, edit_message = channel_update(
+            text=CN_TEXT, message_id=4270, date=now, edit_date=now
+        )
+        edit_message.reply_text = failing_reply
+        await channel_post_handler(edit_update, context)
+        queue = context.application.bot_data[CHANNEL_QUEUE_KEY]
+        assert queue.has_delivery_unknown(-2001, 4270) is True
+        assert index.was_observed_without_reply(-2001, 4270) is False
+        await index.aflush()
+        assert "observed" not in json.loads(path.read_text(encoding="utf-8"))
+
+        # A text post whose very first send is uncertain is not remembered either.
+        text_update, text_message = channel_update(text=CN_TEXT, message_id=4271, date=now)
+        text_message.reply_text = failing_reply
+        await channel_post_handler(text_update, context)
+        assert index.was_observed_without_reply(-2001, 4271) is False
+
+        # Restart with the default queue: the tombstone is gone, and the edit is
+        # untracked instead of resending the post.
+        restarted = make_context(sample_db)
+        restarted.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(
+            ttl_seconds=ttl, storage_path=path
+        )
+        next_update, next_message = channel_update(
+            text=CN_TEXT, message_id=4270, date=now, edit_date=now
+        )
+        await channel_post_handler(next_update, restarted)
+        assert next_message.replies == []
+        assert len(calls) == 2  # only the two uncertain attempts translated
+
+    asyncio.run(run())
+
+
 def test_fresh_edit_with_no_tracked_reply_bypasses_public_command_throttle(
     monkeypatch, sample_db
 ):
@@ -3637,10 +3700,25 @@ def test_channel_reply_index_observed_sentinels_persist_trim_and_load_legacy(
     # Capped like the reply entries, oldest first, so the file cannot grow forever.
     assert {row["message_id"] for row in persisted["observed"]} == {4002, 4003}
 
-    # Re-observing an unexpired post changes nothing, so it does not rewrite.
+    # Re-observing an unexpired post changes nothing, so it does not rewrite:
+    # even with the clock advanced, the stored expiry is not refreshed.
     before = path.read_text(encoding="utf-8")
+    writes = []
+    original_write = index._write_payload
+
+    def counting_write(payload):
+        writes.append(payload)
+        original_write(payload)
+
+    index._write_payload = counting_write
+    now = 1010.0
     index.remember_observed_without_reply(-2001, 4002)
+    assert writes == []
     assert path.read_text(encoding="utf-8") == before
+    assert [row["expires_at"] for row in json.loads(before)["observed"]] == [
+        1060.0,
+        1060.0,
+    ]
 
     now = 1060.0
     reloaded = ChannelReplyIndex(
