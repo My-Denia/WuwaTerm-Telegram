@@ -15,7 +15,14 @@ import sqlite3
 # lives only in core-lock.json (read by scripts/core_lock.py from a checkout,
 # before any install); at runtime the installed Core version comes from
 # package metadata (`installed_core_version`), never a second constant.
-DATABASE_SCHEMA_VERSION = "2"
+# Schema written by the pinned Core release; Core still serves the legacy
+# schema for Chinese/English lookups.
+DATABASE_SCHEMA_VERSION = "3"
+LEGACY_DATABASE_SCHEMA_VERSIONS = ("2",)
+SUPPORTED_DATABASE_SCHEMA_VERSIONS = (
+    *LEGACY_DATABASE_SCHEMA_VERSIONS,
+    DATABASE_SCHEMA_VERSION,
+)
 
 _PEP440_FINAL_RE = re.compile(
     r"^(?:(?P<epoch>\d+)!)?(?P<release>\d+(?:\.\d+)*)"
@@ -291,9 +298,10 @@ def verify_dictionary(db_path: str | Path) -> None:
             row = connection.execute(
                 "SELECT value FROM metadata WHERE key = 'schema_version'"
             ).fetchone()
-            if row is None or row[0] != DATABASE_SCHEMA_VERSION:
+            if row is None or row[0] not in SUPPORTED_DATABASE_SCHEMA_VERSIONS:
+                supported = " or ".join(SUPPORTED_DATABASE_SCHEMA_VERSIONS)
                 raise CoreCompatibilityError(
-                    f"terms database schema {DATABASE_SCHEMA_VERSION} is required"
+                    f"terms database schema {supported} is required"
                 )
             connection.execute("SELECT 1 FROM terms LIMIT 1").fetchone()
     except (OSError, sqlite3.Error, ValueError) as exc:
