@@ -1,6 +1,6 @@
 # Core contract: channel auto-translation, `/tr`, and `/review`
 
-This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (verified against Core `0.24.0`, commit `f48597a0`, ADR 0018, 0019, and 0022, `docs/segmentation-v1.md`, `contracts/semantic-review-v1/`). Runtime startup checks the semantic version range plus runtime capability probing (`core_compat.py`) instead of rejecting newer compatible `0.x` Core releases. Service-consumption mode (`core_backend.py`, `HttpCoreBackend`) negotiates optional capabilities via `GET /v1/capabilities` without modifying `GET /v1/meta`'s exact-key contract.
+This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (verified against Core `0.28.0`, commit `a8588cc5`, ADR 0018, 0019, and 0022, `docs/segmentation-v1.md`, `contracts/semantic-review-v1/`). Runtime startup checks the semantic version range plus runtime capability probing (`core_compat.py`) instead of rejecting newer compatible `0.x` Core releases; local mode also accepts the terms database schema Core `0.28.0` writes (`3`) and the legacy schema `2` it still serves for Chinese/English lookups. Service-consumption mode (`core_backend.py`, `HttpCoreBackend`) negotiates optional capabilities via `GET /v1/capabilities` without modifying `GET /v1/meta`'s exact-key contract.
 
 ## What the adapter uses
 
@@ -24,26 +24,32 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (verif
 - `review_pair(..., review_version="review-v2")` for the dictionary track;
   `direction` is the language of the translation. The term findings come from
   Core's CJK matcher (`wuwaterm-cjk-matcher-v9` through Core 0.12.0,
-  `wuwaterm-cjk-matcher-v10` on 0.13.0, `wuwaterm-cjk-matcher-v11` from 0.14.0;
-  v11 took no matcher input over from v10, so every matcher function, the
-  lexicon slice and the single-character name sets are still v10's and the
-  admission decisions are the same), so single-character CJK names are
-  admitted only at plausible right boundaries and translation reference
-  admission and `review-v2` share the same matcher helper. v11 adds the opt-in
+  `wuwaterm-cjk-matcher-v10` on 0.13.0, `wuwaterm-cjk-matcher-v11` on 0.14.0
+  through 0.21.0, `wuwaterm-cjk-matcher-v15` from 0.22.0; v12-v15 took no
+  matcher input over from v11, so every matcher function, the lexicon slice
+  and the single-character name sets are still v11's, while `review-v2`
+  admission changed: pairing paragraphs across blank-line-only layout
+  differences (v12), generic speaker labels no longer asserted and their
+  system/interface subset no longer offered as translation references (v13),
+  middle-dot spellings and a lowercase leading "the" on the target (v14),
+  combined as v15), so single-character CJK names are admitted only at
+  plausible right boundaries and translation reference admission and
+  `review-v2` share the same matcher helper. v11 adds the opt-in
   `ambiguous-mention-v1` `review-v2` feature on top: a one-character resonator
   name the matcher could not settle but whose surrounding source gives enough
   evidence comes back as a `not_evaluated` finding. The adapter asks for no
-  review feature, so its `/review` report stays the v10 one.
+  review feature, so its `/review` report uses the v15 base report without the
+  opt-in `ambiguous-mention-v1` findings.
 - `/tr` & rich HTML: `translate_request_async` activates Core's single-segment
   `OperationExecutionBudget` (at most 2 upstream calls and 1 shared corrective
   slot across HTML-to-plain fallback, timeout fallback, and paragraph repair),
   so opt-in `WUWATERM_TRANSLATION_THINKING_EN_ZH=auto` cannot trigger a 3-call
   blowup; from Core `0.24.0` both directions default to thinking `disabled`
-  (`G4`), so `auto` is opt-in only. In production `build_translator` also
-  enables all-soft `en->zh` term guidance and the deterministic post-verify
-  repair; `WUWATERM_TRANSLATION_EN_ZH_SOFT_ALL=off` and
-  `WUWATERM_TRANSLATION_POST_VERIFY_REPAIR=off` remain one-step rollback
-  switches.
+  (`G4`, unchanged in `0.28.0`), so `auto` is opt-in only. In production
+  `build_translator` also enables all-soft `en->zh` term guidance and the
+  deterministic post-verify repair; `WUWATERM_TRANSLATION_EN_ZH_SOFT_ALL=off`
+  and `WUWATERM_TRANSLATION_POST_VERIFY_REPAIR=off` remain one-step rollback
+  switches in `0.28.0`.
 - Linked-channel posts (`channel.py`): `channel_post_handler` aligns an outer
   `OperationExecutionBudget` with `ChannelRuntime.reserve(...)` (`allow_plain_fallback`
   gated on `len(plain) <= LLM_INPUT_CHAR_LIMIT` for short posts, and at most one
