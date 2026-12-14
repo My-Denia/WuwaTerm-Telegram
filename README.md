@@ -39,7 +39,7 @@ Without `--to`, `/tr`, `/term` and `/sentence` pick the direction themselves: te
 ## Requirements
 
 - Python 3.11 or later.
-- A running WuwaTerm Core HTTP API service (`WUWATERM_CORE_MODE=http` + `WUWATERM_CORE_API_URL`), **or** (legacy embedded fallback) a local schema-2 `terms.db` with `WUWATERM_CORE_MODE=local` (or `auto` with `WUWATERM_CORE_API_URL` unset).
+- A running WuwaTerm Core HTTP API service (`WUWATERM_CORE_MODE=http` + `WUWATERM_CORE_API_URL`), **or** (legacy embedded fallback) a local `terms.db` (schema 3, or a legacy schema-2 database) with `WUWATERM_CORE_MODE=local` (or `auto` with `WUWATERM_CORE_API_URL` unset).
 - WuwaTerm Core installed, within the `wuwaterm` range in `pyproject.toml` (used for shared text/HTML helpers and optional embedded fallback).
 - A Telegram bot token. In pure HTTP mode, LLM credentials live on the Core service; in local fallback mode, an OpenAI-compatible model is optional (without it dictionary lookup remains available).
 
