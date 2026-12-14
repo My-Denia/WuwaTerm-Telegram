@@ -245,8 +245,9 @@ def test_real_sdk_polling_handlers_and_persistent_channel_restart(sample_db, tmp
         assert sum(int(body['chat_id']) == -2001 and body['text'] == 'Jinhsi' for body in sent) == 1
         assert model_requests == []
         index_path = state_dir / 'channel_replies.json'
-        rows, malformed = parse_channel_reply_payload(json.loads(index_path.read_text()))
-        assert not malformed and len(rows) == 1
+        parsed = parse_channel_reply_payload(json.loads(index_path.read_text()))
+        rows = parsed.entries
+        assert not parsed.malformed and len(rows) == 1
         assert (rows[0].chat_id, rows[0].message_id) == (-2001, 300)
         assert rows[0].reply_message_ids
 
