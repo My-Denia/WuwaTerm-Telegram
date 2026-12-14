@@ -4,6 +4,7 @@
 from __future__ import annotations
 import argparse
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -17,6 +18,7 @@ from wuwaterm.segmentation import SEGMENT_LIMIT, segment_text
 
 SCHEMA = "channel-sample-v1"
 PEAK_WINDOWS = ((1, 4), (6, 10))  # UTC hours Mon-Fri, DeepSeek peak
+STABLE_MIN_ROUNDS = 2
 
 
 def _limitations(sample_rows, judgment_rows) -> str:
@@ -355,12 +357,35 @@ def _rounds_by_index(rounds) -> dict[int, dict]:
     return indexed
 
 
-def _judgment_for_version(rows: list[dict], sample_id: str, version) -> dict | None:
-    latest = None
+def _merged_rounds(rounds, updates: dict[int, dict] | None = None) -> list[dict]:
+    by_index = _rounds_by_index(rounds)
+    if updates:
+        by_index.update(updates)
+    return [by_index[round_no] for round_no in sorted(by_index)]
+
+
+def _content_fingerprint(source: str, target: str, direction: str) -> str:
+    payload = json.dumps([source, target, direction], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _sample_identity(sample: dict) -> tuple[str, object, str]:
+    direction = "zh" if sample.get("direction") == "to_zh" else "en"
+    fingerprint = _content_fingerprint(
+        str(sample.get("source", "")), str(sample.get("translation", "")), direction
+    )
+    return str(sample["id"]), sample.get("delivered_at"), fingerprint
+
+
+def _judgment_index(rows: list[dict]) -> dict[tuple[str, object, str], dict]:
+    index: dict[tuple[str, object, str], dict] = {}
     for row in rows:
-        if str(row.get("id") or "") == sample_id and row.get("sample_version") == version:
-            latest = row
-    return latest
+        sample_id = row.get("id")
+        fingerprint = row.get("content_fingerprint")
+        if not sample_id or not isinstance(fingerprint, str) or not fingerprint:
+            continue
+        index[(str(sample_id), row.get("sample_version"), fingerprint)] = row
+    return index
 
 
 def _missing_round_numbers(row: dict | None, rounds_required: int) -> list[int]:
@@ -380,6 +405,7 @@ def _record_judgment(
     *,
     sample_id: str,
     version,
+    fingerprint: str,
     direction: str,
     official_terms: int | None,
     model: str | None,
@@ -398,6 +424,7 @@ def _record_judgment(
             "id": sample_id,
             "origin": sample.get("origin"),
             "sample_version": version,
+            "content_fingerprint": fingerprint,
             "corpus_id": sample.get("corpus_id"),
             "set": sample.get("set"),
             "judged_at": _now_iso(),
@@ -425,7 +452,7 @@ async def _judge_async(args) -> int:
 
     samples = _latest_by_id(_read_jsonl(args.samples or (args.data_dir / "samples.jsonl")))
     judged_path = args.data_dir / "judgments.jsonl"
-    judgment_rows = _read_jsonl(judged_path)
+    judgment_index = _judgment_index(_read_jsonl(judged_path))
     backend, translator = make_backend(args.data_dir)
     done = failed = unreviewable_n = 0
     stopped_at, model = None, os.getenv("WUWATERM_OPENAI_MODEL") or None
@@ -443,14 +470,15 @@ async def _judge_async(args) -> int:
                 str(sample.get("translation", "")),
             )
             version = sample.get("delivered_at")
-            existing = _judgment_for_version(judgment_rows, sample_id, version)
+            direction = "zh" if sample.get("direction") == "to_zh" else "en"
+            fingerprint = _content_fingerprint(source, target, direction)
+            existing = judgment_index.get((sample_id, version, fingerprint))
             if _judgment_complete(existing, args.rounds):
                 continue
             if done >= args.limit:
                 break
             recorded_terms = sample.get("official_terms")
             official_terms = recorded_terms if type(recorded_terms) is int else len(_official_hits(translator, source))
-            direction = "zh" if sample.get("direction") == "to_zh" else "en"
             ready = [p for p in review_backend.plan_pairs(source, target) if p.status == PAIR_READY]
             unreviewable_reason = (
                 "no ready pair"
@@ -460,24 +488,18 @@ async def _judge_async(args) -> int:
                 else None
             )
             unreviewable = unreviewable_reason is not None
-            rounds_by_index = (
-                {}
-                if unreviewable
-                else {
-                    round_no: row
-                    for round_no, row in _rounds_by_index((existing or {}).get("rounds")).items()
-                    if round_no < args.rounds
-                }
-            )
+            existing_rounds = [] if unreviewable else ((existing or {}).get("rounds") or [])
+            existing_by_index = _rounds_by_index(existing_rounds)
             pending = (
                 []
                 if unreviewable
                 else [
                     round_no
                     for round_no in range(args.rounds)
-                    if not _round_is_done(rounds_by_index.get(round_no))
+                    if not _round_is_done(existing_by_index.get(round_no))
                 ]
             )
+            updates: dict[int, dict] = {}
             stop_code = None
             for round_no in pending:
                 started = time.monotonic()
@@ -485,7 +507,7 @@ async def _judge_async(args) -> int:
                 if report.stopped_code in STOP_CODES:
                     stop_code = report.stopped_code
                     break
-                rounds_by_index[round_no] = {
+                updates[round_no] = {
                     "round": round_no,
                     "model": model,
                     "elapsed_ms": int((time.monotonic() - started) * 1000),
@@ -514,15 +536,16 @@ async def _judge_async(args) -> int:
                         for i in report.issues
                     ],
                 }
-            rounds = [rounds_by_index[round_no] for round_no in sorted(rounds_by_index)]
+            rounds = _merged_rounds(existing_rounds, updates)
             if stop_code:
                 stopped_at = sample_id
-                if rounds:
+                if updates:
                     _record_judgment(
                         judged_path,
                         sample,
                         sample_id=sample_id,
                         version=version,
+                        fingerprint=fingerprint,
                         direction=direction,
                         official_terms=official_terms,
                         model=model,
@@ -537,6 +560,7 @@ async def _judge_async(args) -> int:
                 sample,
                 sample_id=sample_id,
                 version=version,
+                fingerprint=fingerprint,
                 direction=direction,
                 official_terms=official_terms,
                 model=model,
@@ -546,8 +570,9 @@ async def _judge_async(args) -> int:
             )
             done += not unreviewable
             unreviewable_n += bool(unreviewable)
+            merged_by_index = _rounds_by_index(rounds)
             failed += not unreviewable and any(
-                not _round_is_done(rounds_by_index.get(round_no)) for round_no in range(args.rounds)
+                not _round_is_done(merged_by_index.get(round_no)) for round_no in range(args.rounds)
             )
     finally:
         await backend.aclose()
@@ -574,33 +599,24 @@ def cmd_report(args) -> int:
     sample_rows = _latest_by_id(_read_jsonl(args.samples or (args.data_dir / "samples.jsonl")))
     samples = {str(r["id"]): r for r in sample_rows}
     judgment_rows = _read_jsonl(args.data_dir / "judgments.jsonl")
-    judgments = {
-        str(r["id"]): r
-        for r in judgment_rows
-        if r.get("id")
-        and str(r["id"]) in samples
-        and r.get("sample_version") == samples[str(r["id"])].get("delivered_at")
-    }
-    joined = [(samples[k], judgments[k]) for k in judgments]
+    judgment_index = _judgment_index(judgment_rows)
+    joined = []
+    for sample in sample_rows:
+        row = judgment_index.get(_sample_identity(sample))
+        if row is not None:
+            joined.append((sample, row))
     categories, confidence_flagged, latencies = Counter(), Counter(), {}
     term_by_tag = {True: [Counter(), 0, 0], False: [Counter(), 0, 0], None: [Counter(), 0, 0]}
     max_rounds = max(
         (
-            max(
-                (
-                    row["round"] + 1
-                    for row in (judgment.get("rounds") or [])
-                    if type(row.get("round")) is int and row["round"] >= 0
-                ),
-                default=0,
-            )
+            max((row["round"] + 1 for row in _merged_rounds(judgment.get("rounds"))), default=0)
             for _, judgment in joined
         ),
         default=0,
     )
     round_denom = [0] * max_rounds
     round_flagged = [0] * max_rounds
-    stable_n = min(2, max_rounds) if max_rounds else 0
+    stable_n = STABLE_MIN_ROUNDS
     stable_counts, done_round_counts, ranked_scores = {}, {}, {}
     name_docs = []
     unknown_latency = completed = unreviewable = 0
@@ -611,21 +627,17 @@ def cmd_report(args) -> int:
             unreviewable += 1
             unreviewable_by_reason[str(row.get("unreviewable_reason") or "unknown")] += 1
             continue
-        rounds = row.get("rounds") or []
+        rounds = _merged_rounds(row.get("rounds"))
         first = rounds[0] if rounds else {}
-        done_rounds = [r for r in rounds if r.get("semantic_state") == "done"]
+        done_rounds = [r for r in rounds if _round_is_done(r)]
         completed += bool(done_rounds)
         done_round_counts[str(sample.get("id"))] = len(done_rounds)
         reviewed = done_rounds[0] if done_rounds else {}
         stable_counts[str(sample.get("id"))] = sum(1 for r in done_rounds if r.get("semantic_issues"))
         ranked_scores[str(sample.get("id"))] = _worst_score(reviewed)
         for round_row in rounds:
-            round_no = round_row.get("round")
-            if (
-                round_row.get("semantic_state") == "done"
-                and type(round_no) is int
-                and 0 <= round_no < max_rounds
-            ):
+            round_no = round_row["round"]
+            if round_row.get("semantic_state") == "done" and 0 <= round_no < max_rounds:
                 round_denom[round_no] += 1
                 round_flagged[round_no] += bool(round_row.get("semantic_issues"))
         for issue in reviewed.get("semantic_issues", []):
@@ -653,13 +665,11 @@ def cmd_report(args) -> int:
                 corpus_disagreements += int(row.get("corpus_dict_ref_disagreements") or 0)
             src, tgt = str(sample.get("source", "")), str(sample.get("translation", ""))
             name_docs.append((src, tgt, sample.get("names"), "zh" if sample.get("direction") == "to_zh" else "en"))
-    stable_eligible = sum(
-        1 for count in done_round_counts.values() if stable_n and count >= stable_n
-    )
+    stable_eligible = sum(1 for count in done_round_counts.values() if count >= stable_n)
     stable = sum(
         1
         for sample_id, count in stable_counts.items()
-        if stable_n and done_round_counts.get(sample_id, 0) >= stable_n and count >= stable_n
+        if done_round_counts.get(sample_id, 0) >= stable_n and count >= stable_n
     )
     name_hits, name_total = h3_name_score(name_docs)
     round_rates = [f"round {i + 1}: {_rate(round_flagged[i], round_denom[i])}" for i in range(max_rounds)]
@@ -673,7 +683,7 @@ def cmd_report(args) -> int:
         f"- Actually reviewed (semantic completed): {completed}",
         f"- Unreviewable: {unreviewable} ({dict(unreviewable_by_reason.most_common()) or 'none'})",
         f"- Semantic issue rate by round: {'; '.join(round_rates) or '-'}",
-        f"- Stable semantic issue rate (>= {stable_n} completed rounds, n={stable_eligible}): {_rate(stable, stable_eligible) if stable_n else '-'}",
+        f"- Stable semantic issue rate (>= {stable_n} completed rounds, n={stable_eligible}): {_rate(stable, stable_eligible)}",
         f"- Posts with semantic issue by confidence (first completed round): high {ratios['high']}, medium {ratios['medium']}, low {ratios['low']}",
         f"- Semantic issue categories (first completed round): {dict(categories.most_common()) or 'none'}",
         f"- Term-review verdicts (official_terms >= 1, n={term_by_tag[True][2]}): {dict(term_by_tag[True][0].most_common()) or 'none'}; verified total: {term_by_tag[True][1]}",

@@ -67,6 +67,18 @@ def _sample(sample_id: str, version: str = "2026-12-01T00:00:00Z") -> dict:
     }
 
 
+def _judgment(sample: dict, rounds: list[dict], **overrides) -> dict:
+    return {
+        "id": sample["id"],
+        "origin": sample["origin"],
+        "sample_version": sample["delivered_at"],
+        "content_fingerprint": channel_quality._sample_identity(sample)[2],
+        "unreviewable": False,
+        "rounds": rounds,
+        **overrides,
+    }
+
+
 def _read_rows(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
@@ -75,7 +87,7 @@ def _judge_args(data_dir: Path, rounds: int) -> list[str]:
     return ["--data-dir", str(data_dir), "judge", "--rounds", str(rounds), "--allow-peak"]
 
 
-def _install_judge_fakes(monkeypatch, outcomes: dict[str, list[tuple[str, int]]]):
+def _install_judge_fakes(monkeypatch, outcomes: dict[str, list[tuple]]):
     import wuwaterm_telegram.review_backend as review_backend
     import wuwaterm_telegram.review_flow as review_flow
     from wuwaterm_telegram.review_model import ReviewReport
@@ -99,7 +111,7 @@ def _install_judge_fakes(monkeypatch, outcomes: dict[str, list[tuple[str, int]]]
         calls.append(source)
         queue = queues.get(source) or []
         assert queue, f"unexpected review call for {source}"
-        state, term_verified = queue.pop(0)
+        state, term_verified, *rest = queue.pop(0)
         return ReviewReport(
             source=source,
             target=target,
@@ -107,6 +119,7 @@ def _install_judge_fakes(monkeypatch, outcomes: dict[str, list[tuple[str, int]]]
             explain_language="zh",
             semantic_state=state,
             term_matches_verified=term_verified,
+            stopped_code=rest[0] if rest else None,
         )
 
     monkeypatch.setattr(
@@ -119,7 +132,7 @@ def _install_judge_fakes(monkeypatch, outcomes: dict[str, list[tuple[str, int]]]
     return calls
 
 
-def test_partial_round_rerun_runs_only_missing_rounds_until_all_done(monkeypatch, tmp_path):
+def test_partial_round_rerun_resumes_only_missing_rounds_until_complete(monkeypatch, tmp_path):
     _write_samples(tmp_path, _sample("s1"))
     args = _judge_args(tmp_path, 3)
     calls = _install_judge_fakes(
@@ -128,31 +141,16 @@ def test_partial_round_rerun_runs_only_missing_rounds_until_all_done(monkeypatch
     )
     assert channel_quality.main(args) == 1
     assert calls == ["source-s1"] * 3
-    rows = _read_rows(tmp_path / "judgments.jsonl")
-    assert [row["semantic_state"] for row in rows[-1]["rounds"]] == ["done", "partial", "done"]
-
-    calls = _install_judge_fakes(monkeypatch, {"source-s1": [("done", 21)]})
-    assert channel_quality.main(args) == 0
-    assert calls == ["source-s1"]
     latest = _read_rows(tmp_path / "judgments.jsonl")[-1]
     assert [row["round"] for row in latest["rounds"]] == [0, 1, 2]
-    assert [row["semantic_state"] for row in latest["rounds"]] == ["done", "done", "done"]
-    assert [row["term_verified"] for row in latest["rounds"]] == [10, 21, 30]
-
-
-def test_partial_round_rerun_stays_failed_until_missing_round_succeeds(monkeypatch, tmp_path):
-    _write_samples(tmp_path, _sample("s1"))
-    args = _judge_args(tmp_path, 3)
-    _install_judge_fakes(
-        monkeypatch,
-        {"source-s1": [("done", 10), ("partial", 20), ("done", 30)]},
-    )
-    assert channel_quality.main(args) == 1
+    assert [row["semantic_state"] for row in latest["rounds"]] == ["done", "partial", "done"]
+    assert [row["term_verified"] for row in latest["rounds"]] == [10, 20, 30]
 
     calls = _install_judge_fakes(monkeypatch, {"source-s1": [("partial", 22)]})
     assert channel_quality.main(args) == 1
     assert calls == ["source-s1"]
     latest = _read_rows(tmp_path / "judgments.jsonl")[-1]
+    assert [row["round"] for row in latest["rounds"]] == [0, 1, 2]
     assert [row["semantic_state"] for row in latest["rounds"]] == ["done", "partial", "done"]
     assert [row["term_verified"] for row in latest["rounds"]] == [10, 22, 30]
 
@@ -160,32 +158,54 @@ def test_partial_round_rerun_stays_failed_until_missing_round_succeeds(monkeypat
     assert channel_quality.main(args) == 0
     assert calls == ["source-s1"]
     latest = _read_rows(tmp_path / "judgments.jsonl")[-1]
+    assert [row["round"] for row in latest["rounds"]] == [0, 1, 2]
     assert [row["semantic_state"] for row in latest["rounds"]] == ["done", "done", "done"]
     assert [row["term_verified"] for row in latest["rounds"]] == [10, 23, 30]
+
+
+def test_three_to_two_to_three_rounds_preserves_completed_high_rounds(monkeypatch, tmp_path):
+    _write_samples(tmp_path, _sample("s1"))
+    calls = _install_judge_fakes(
+        monkeypatch,
+        {"source-s1": [("done", 10), ("partial", 20), ("done", 30)]},
+    )
+    assert channel_quality.main(_judge_args(tmp_path, 3)) == 1
+    assert calls == ["source-s1"] * 3
+
+    calls = _install_judge_fakes(monkeypatch, {"source-s1": [("done", 21)]})
+    assert channel_quality.main(_judge_args(tmp_path, 2)) == 0
+    assert calls == ["source-s1"]
+    latest = _read_rows(tmp_path / "judgments.jsonl")[-1]
+    assert [row["round"] for row in latest["rounds"]] == [0, 1, 2]
+    assert [row["semantic_state"] for row in latest["rounds"]] == ["done", "done", "done"]
+    assert [row["term_verified"] for row in latest["rounds"]] == [10, 21, 30]
+
+    calls = _install_judge_fakes(monkeypatch, {})
+    assert channel_quality.main(_judge_args(tmp_path, 3)) == 0
+    assert calls == []
 
 
 def test_judgment_completion_requires_matching_version_and_all_requested_rounds(
     monkeypatch, tmp_path
 ):
-    _write_samples(tmp_path, _sample("s1", version="v2"))
+    sample = _sample("s1", version="v2")
+    _write_samples(tmp_path, sample)
     judged_path = tmp_path / "judgments.jsonl"
-    old = {
-        "id": "s1",
-        "sample_version": "v1",
-        "rounds": [{"round": n, "semantic_state": "done", "term_verified": n} for n in range(3)],
-        "unreviewable": False,
-    }
-    current = {
-        "id": "s1",
-        "sample_version": "v2",
-        "rounds": [
+    current = _judgment(
+        sample,
+        [
             {"round": 0, "semantic_state": "done", "term_verified": 40},
             {"round": 1, "semantic_state": "done", "term_verified": 50},
         ],
-        "unreviewable": False,
-    }
+    )
+    # The older version is deliberately last so ignoring sample_version would pick it and skip.
+    old = _judgment(
+        sample,
+        [{"round": n, "semantic_state": "done", "term_verified": n} for n in range(3)],
+        sample_version="v1",
+    )
     judged_path.write_text(
-        "\n".join(json.dumps(row) for row in (old, current)) + "\n",
+        "\n".join(json.dumps(row) for row in (current, old)) + "\n",
         encoding="utf-8",
     )
     args = _judge_args(tmp_path, 3)
@@ -193,6 +213,7 @@ def test_judgment_completion_requires_matching_version_and_all_requested_rounds(
     assert channel_quality.main(args) == 0
     assert calls == ["source-s1"]
     latest = _read_rows(judged_path)[-1]
+    assert latest["sample_version"] == "v2"
     assert [row["round"] for row in latest["rounds"]] == [0, 1, 2]
     assert [row["term_verified"] for row in latest["rounds"]] == [40, 50, 60]
 
@@ -201,8 +222,77 @@ def test_judgment_completion_requires_matching_version_and_all_requested_rounds(
     assert calls == []
 
 
+def test_content_fingerprint_change_and_missing_fingerprint_trigger_review(monkeypatch, tmp_path):
+    old_sample = _sample("s1", version="v1")
+    new_sample = _sample("s1", version="v1")
+    new_sample["translation"] = "translation-s1-edited"
+    legacy_sample = _sample("s2", version="v1")
+    _write_samples(tmp_path, new_sample, legacy_sample)
+    judged_path = tmp_path / "judgments.jsonl"
+    stale = _judgment(
+        old_sample,
+        [{"round": n, "semantic_state": "done", "term_verified": n} for n in range(3)],
+    )
+    legacy = {
+        "id": "s2",
+        "origin": "history",
+        "sample_version": "v1",
+        "unreviewable": False,
+        "rounds": [{"round": n, "semantic_state": "done", "term_verified": 4 + n} for n in range(3)],
+    }
+    judged_path.write_text(
+        "\n".join(json.dumps(row) for row in (stale, legacy)) + "\n",
+        encoding="utf-8",
+    )
+    assert channel_quality.main(["--data-dir", str(tmp_path), "report"]) == 0
+    report = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "- Judged (paired): 0" in report
+
+    calls = _install_judge_fakes(
+        monkeypatch,
+        {
+            "source-s1": [("done", 90), ("done", 91), ("done", 92)],
+            "source-s2": [("done", 93), ("done", 94), ("done", 95)],
+        },
+    )
+    assert channel_quality.main(_judge_args(tmp_path, 3)) == 0
+    assert calls.count("source-s1") == 3
+    assert calls.count("source-s2") == 3
+    by_id = {row["id"]: row for row in _read_rows(judged_path)}
+    assert by_id["s1"]["content_fingerprint"] == channel_quality._sample_identity(new_sample)[2]
+    assert [row["term_verified"] for row in by_id["s1"]["rounds"]] == [90, 91, 92]
+    assert by_id["s2"]["content_fingerprint"] == channel_quality._sample_identity(legacy_sample)[2]
+    assert [row["term_verified"] for row in by_id["s2"]["rounds"]] == [93, 94, 95]
+
+
+def test_single_completed_round_after_quota_stop_is_excluded_from_stability(monkeypatch, tmp_path):
+    _write_samples(tmp_path, _sample("s1"))
+    calls = _install_judge_fakes(
+        monkeypatch,
+        {"source-s1": [("done", 10), ("stopped", 0, "rate_limited")]},
+    )
+    assert channel_quality.main(_judge_args(tmp_path, 3)) == 1
+    assert calls == ["source-s1", "source-s1"]
+    latest = _read_rows(tmp_path / "judgments.jsonl")[-1]
+    assert [row["round"] for row in latest["rounds"]] == [0]
+    assert [row["semantic_state"] for row in latest["rounds"]] == ["done"]
+
+    assert channel_quality.main(["--data-dir", str(tmp_path), "report"]) == 0
+    report = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "- Actually reviewed (semantic completed): 1" in report
+    assert "- Stable semantic issue rate (>= 2 completed rounds, n=0): -" in report
+
+    calls = _install_judge_fakes(monkeypatch, {"source-s1": [("done", 11), ("done", 12)]})
+    assert channel_quality.main(_judge_args(tmp_path, 3)) == 0
+    assert calls == ["source-s1", "source-s1"]
+    latest = _read_rows(tmp_path / "judgments.jsonl")[-1]
+    assert [row["round"] for row in latest["rounds"]] == [0, 1, 2]
+    assert [row["term_verified"] for row in latest["rounds"]] == [10, 11, 12]
+
+
 def test_report_stability_denominator_excludes_samples_with_too_few_completed_rounds(tmp_path):
-    _write_samples(tmp_path, *(_sample(sample_id) for sample_id in ("a", "b", "c", "d")))
+    samples = {sample_id: _sample(sample_id) for sample_id in ("a", "b", "c", "d", "e")}
+    _write_samples(tmp_path, *samples.values())
 
     def round_row(round_no: int, state: str = "done", issue: bool = False) -> dict:
         return {
@@ -214,34 +304,12 @@ def test_report_stability_denominator_excludes_samples_with_too_few_completed_ro
         }
 
     judgments = [
-        {
-            "id": "a",
-            "origin": "history",
-            "sample_version": "2026-12-01T00:00:00Z",
-            "unreviewable": False,
-            "rounds": [round_row(0, issue=True), round_row(1, issue=True)],
-        },
-        {
-            "id": "b",
-            "origin": "history",
-            "sample_version": "2026-12-01T00:00:00Z",
-            "unreviewable": False,
-            "rounds": [round_row(0), round_row(1)],
-        },
-        {
-            "id": "c",
-            "origin": "history",
-            "sample_version": "2026-12-01T00:00:00Z",
-            "unreviewable": False,
-            "rounds": [round_row(0), round_row(1, state="partial")],
-        },
-        {
-            "id": "d",
-            "origin": "history",
-            "sample_version": "2026-12-01T00:00:00Z",
-            "unreviewable": False,
-            "rounds": [round_row(0, issue=True), round_row(1, state="partial")],
-        },
+        _judgment(samples["a"], [round_row(0, issue=True), round_row(1, issue=True)]),
+        _judgment(samples["b"], [round_row(0), round_row(1)]),
+        _judgment(samples["c"], [round_row(0), round_row(1, state="partial")]),
+        _judgment(samples["d"], [round_row(0, issue=True), round_row(1, state="partial")]),
+        # Duplicate round number entries count once: still a single completed round.
+        _judgment(samples["e"], [round_row(0), round_row(0)]),
     ]
     (tmp_path / "judgments.jsonl").write_text(
         "".join(json.dumps(row) + "\n" for row in judgments),
