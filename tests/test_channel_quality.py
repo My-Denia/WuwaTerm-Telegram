@@ -318,3 +318,61 @@ def test_report_stability_denominator_excludes_samples_with_too_few_completed_ro
     assert channel_quality.main(["--data-dir", str(tmp_path), "report"]) == 0
     report = (tmp_path / "report.md").read_text(encoding="utf-8")
     assert "- Stable semantic issue rate (>= 2 completed rounds, n=2): 1/2 (50.0%)" in report
+
+
+def _delivery(sample_id: str, latency_ms, version: str = "2026-12-01T00:00:00Z") -> dict:
+    sample = _sample(sample_id, version=version)
+    sample.update({"origin": "production", "latency_ms": latency_ms})
+    return sample
+
+
+def _latency_section(report: str, header: str) -> list[str]:
+    lines = report.splitlines()
+    section: list[str] = []
+    for line in lines[lines.index(header) + 1 :]:
+        if not line.startswith("- "):
+            break
+        section.append(line)
+    return section
+
+
+def test_report_latency_is_independent_of_review_progress(tmp_path):
+    deliveries = [
+        _delivery("p1", 100),
+        _delivery("p2", 200),
+        _delivery("p3", None),
+        _delivery("p4", 300, version="2026-12-01T00:00:00Z"),
+        _delivery("p4", 400, version="2026-12-02T00:00:00Z"),
+    ]
+    _write_samples(tmp_path, *deliveries)
+    latest = {row["id"]: row for row in channel_quality._latest_by_id(deliveries)}
+    completed = {
+        "round": 0,
+        "semantic_state": "done",
+        "semantic_issues": [],
+        "term_findings": [],
+        "term_verified": 0,
+    }
+    partial = [
+        _judgment(latest["p1"], [completed]),
+        _judgment(latest["p2"], [], unreviewable=True, unreviewable_reason="no ready pair"),
+        _judgment(latest["p4"], [{"round": 0, "semantic_state": "partial"}]),
+    ]
+    all_reviewed = [_judgment(latest[sample_id], [completed]) for sample_id in ("p1", "p2", "p3", "p4")]
+    delivery_header = "Latency ms, every delivery (independent of semantic review; production=delivery gap, history=translate time; missing = latency_ms null):"
+    latest_header = "Latency ms, per-post latest version (the rows joined with judgments):"
+    judged_path = tmp_path / "judgments.jsonl"
+    for judgments in ([], partial, all_reviewed):
+        judged_path.write_text(
+            "".join(json.dumps(row) + "\n" for row in judgments), encoding="utf-8"
+        )
+        assert channel_quality.main(["--data-dir", str(tmp_path), "report"]) == 0
+        report = (tmp_path / "report.md").read_text(encoding="utf-8")
+        # Same deliveries, three review states: the delivery denominators (including the
+        # unreviewable and unjudged rows) and percentiles must not move.
+        assert _latency_section(report, delivery_header) == [
+            "- production: n=4 p50=200 p90=400 p95=400 missing=1"
+        ]
+        assert _latency_section(report, latest_header) == [
+            "- production: n=3 p50=200 p90=400 p95=400 missing=1"
+        ]

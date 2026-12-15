@@ -588,6 +588,29 @@ def _rate(k: int, n: int) -> str:
     return f"{k}/{n} ({k / n * 100:.1f}%)" if n else "-"
 
 
+def _latency_lines(title: str, rows: list[dict]) -> list[str]:
+    """Latency lines by sample origin over ``rows`` alone: semantic review progress cannot shrink the denominator."""
+    latencies: dict[str, list[int]] = {}
+    missing: Counter = Counter()
+    for row in rows:
+        origin = str(row.get("origin") or "unknown")
+        latency = row.get("latency_ms")
+        if type(latency) is int:
+            latencies.setdefault(origin, []).append(latency)
+        else:
+            missing[origin] += 1
+    lines = [title]
+    for origin in sorted(set(latencies) | set(missing)):
+        values = latencies.get(origin, [])
+        lines.append(
+            f"- {origin}: n={len(values)} p50={_percentile(values, 50)} p90={_percentile(values, 90)} "
+            f"p95={_percentile(values, 95)} missing={missing.get(origin, 0)}"
+        )
+    if len(lines) == 1:
+        lines.append("- none")
+    return lines
+
+
 def _worst_score(round_row: dict) -> int:
     return sum(
         {"high": 3, "medium": 2, "low": 1}.get(str(i.get("confidence")), 1)
@@ -596,7 +619,8 @@ def _worst_score(round_row: dict) -> int:
 
 
 def cmd_report(args) -> int:
-    sample_rows = _latest_by_id(_read_jsonl(args.samples or (args.data_dir / "samples.jsonl")))
+    delivery_rows = _read_jsonl(args.samples or (args.data_dir / "samples.jsonl"))
+    sample_rows = _latest_by_id(delivery_rows)
     samples = {str(r["id"]): r for r in sample_rows}
     judgment_rows = _read_jsonl(args.data_dir / "judgments.jsonl")
     judgment_index = _judgment_index(judgment_rows)
@@ -605,7 +629,7 @@ def cmd_report(args) -> int:
         row = judgment_index.get(_sample_identity(sample))
         if row is not None:
             joined.append((sample, row))
-    categories, confidence_flagged, latencies = Counter(), Counter(), {}
+    categories, confidence_flagged = Counter(), Counter()
     term_by_tag = {True: [Counter(), 0, 0], False: [Counter(), 0, 0], None: [Counter(), 0, 0]}
     max_rounds = max(
         (
@@ -619,7 +643,7 @@ def cmd_report(args) -> int:
     stable_n = STABLE_MIN_ROUNDS
     stable_counts, done_round_counts, ranked_scores = {}, {}, {}
     name_docs = []
-    unknown_latency = completed = unreviewable = 0
+    completed = unreviewable = 0
     unreviewable_by_reason = Counter()
     corpus_omissions = corpus_disagreements = term_not_evaluable = corpus_term_rows = 0
     for sample, row in joined:
@@ -654,10 +678,6 @@ def cmd_report(args) -> int:
             first.get("term_findings") and all(f.get("reason") == "no_target_region" for f in first["term_findings"])
         )
         term_not_evaluable += not term_evaluable
-        if type(sample.get("latency_ms")) is int:
-            latencies.setdefault(str(sample.get("origin")), []).append(sample["latency_ms"])
-        else:
-            unknown_latency += 1
         if sample.get("origin") == "corpus":
             if term_evaluable:
                 corpus_term_rows += 1
@@ -696,12 +716,15 @@ def cmd_report(args) -> int:
         lines.append(
             f"- Corpus deterministic: omissions={corpus_omissions} over {corpus_term_rows} term-evaluable corpus rows; dictionary-reference disagreements={corpus_disagreements} (not scored); H3 name score: {_rate(name_hits, name_total)}"
         )
-    lines += ["", "Latency ms (sample `latency_ms`; production=delivery gap, history=translate time):"]
-    for origin in sorted(latencies):
-        lines.append(
-            f"- {origin}: n={len(latencies[origin])} p50={_percentile(latencies[origin], 50)} p90={_percentile(latencies[origin], 90)}"
-        )
-    lines.append(f"- unknown latency: {unknown_latency} (latency_ms null; excluded from percentiles)")
+    lines += [""]
+    lines += _latency_lines(
+        "Latency ms, every delivery (independent of semantic review; production=delivery gap, history=translate time; missing = latency_ms null):",
+        delivery_rows,
+    )
+    lines += _latency_lines(
+        "Latency ms, per-post latest version (the rows joined with judgments):",
+        sample_rows,
+    )
     lines += ["", "Worst examples:", ""]
     for sample, row in sorted(
         joined,
