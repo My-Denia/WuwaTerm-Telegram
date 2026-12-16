@@ -36,6 +36,7 @@ from wuwaterm.application import (
     llm_configured,
 )
 from wuwaterm.logging_utils import redact_id, safe_error_type, safe_text_len
+from wuwaterm.normalize import normalize_prose_text
 from wuwaterm.segmentation import (
     SEGMENT_LIMIT,
     WHITESPACE as _SEGMENT_WHITESPACE,
@@ -992,7 +993,9 @@ def _try_abort_superseded_operations(state: "_PostState") -> list[ChannelOperati
     # always eligible because a takeover edit proceeds as a new post (no yield).
     allowed_kinds: frozenset[ChannelOperationKind] = frozenset({"original", "edit"})
     if any(op.kind == "edit" for op in active_ops):
-        pipeline_plain = strip_telegram_wrapper_noise(state.raw_plain)
+        pipeline_plain = strip_telegram_wrapper_noise(
+            state.raw_plain, preserve_source=True
+        )
         required_calls = _plan_channel_calls(
             state.runtime, pipeline_plain, state.raw_html
         ).required_calls
@@ -1479,18 +1482,20 @@ def _classify_post(state: _PostState) -> ChannelPostOutcome | None:
         return ChannelPostOutcome("permanent_skip", "no_text")
     if not state.had_raw_html:
         state.event("received", "no_html_plain_fallback")
-    pipeline_plain = strip_telegram_wrapper_noise(state.plain)
+    pipeline_plain = strip_telegram_wrapper_noise(state.plain, preserve_source=True)
     state.pipeline_plain = pipeline_plain
-    # The classifier only gates whether a post is worth auto-translating
-    # (enough CJK, or enough Latin with no CJK). Which way it translates is
-    # Core's shared direction rule, applied to the stripped text, so an
-    # English sentence carrying a Chinese term goes to Chinese.
-    cjk = count_cjk(pipeline_plain)
-    if pipeline_plain and (
+    # Classification and direction use the folded view released adapters
+    # always used: NFKC can turn full-width Latin into ASCII or compatibility
+    # ideographs into CJK, which would change the language threshold and the
+    # direction. Length, segmentation, dictionary and translation use the
+    # text actually sent, above.
+    classified_plain = normalize_prose_text(pipeline_plain)
+    cjk = count_cjk(classified_plain)
+    if classified_plain and (
         cjk >= state.config.channel_min_cjk
-        or (cjk == 0 and count_latin(pipeline_plain) >= state.config.channel_min_latin)
+        or (cjk == 0 and count_latin(classified_plain) >= state.config.channel_min_latin)
     ):
-        state.to_chinese = source_to_chinese(pipeline_plain)
+        state.to_chinese = source_to_chinese(classified_plain)
     else:
         return state.exit("skipped", "language_threshold", "permanent_skip")
     state.direction = "to_zh" if state.to_chinese else "to_en"
@@ -1577,10 +1582,14 @@ async def _lookup_official(
     state: _PostState,
 ) -> tuple[str | None, ChannelPostOutcome | None]:
     """Dictionary-first: an exact term hit needs no LLM call."""
+    # Wrapper cleanup can leave surrounding blank lines. Strip the query copy
+    # before the multiline and length checks so a wrapped term still reaches
+    # the dictionary instead of the translator.
+    query = state.pipeline_plain.strip()
     http_backend = state.http_backend
     if http_backend is None:
         service: TermService = state.context.application.bot_data[SERVICE_KEY]
-        lookup_result = service.lookup_exact(state.pipeline_plain)
+        lookup_result = service.lookup_exact(query)
         if lookup_result.exact and lookup_result.best:
             return (
                 lookup_result.best.entry.zh if state.to_chinese else lookup_result.best.entry.en
@@ -1588,14 +1597,14 @@ async def _lookup_official(
         return None, await _require_llm(state)
 
     if not (
-        len(state.pipeline_plain) <= HTTP_TERM_QUERY_MAX_CHARS
-        and "\n" not in state.pipeline_plain
-        and "\r" not in state.pipeline_plain
+        len(query) <= HTTP_TERM_QUERY_MAX_CHARS
+        and "\n" not in query
+        and "\r" not in query
     ):
         return None, await _require_llm(state)
     try:
         official = await http_backend.lookup_exact(
-            state.pipeline_plain, to_chinese=state.to_chinese, execution_budget=state.op_budget
+            query, to_chinese=state.to_chinese, execution_budget=state.op_budget
         )
     except CoreBackendError as exc:
         if exc.code in {"invalid_request", "input_too_long"}:
@@ -2346,9 +2355,13 @@ async def _long_html_stage(
             ):
                 exc.failure_stage = "html-input-split"
                 raise
+            fallback_plain = strip_telegram_wrapper_noise(
+                seg_plain, preserve_source=True
+            )
+            if not fallback_plain.strip():
+                fallback_plain = seg_plain
             plain_seg = await call_plain(
-                strip_telegram_wrapper_noise(seg_plain)
-                or seg_plain,
+                fallback_plain,
                 stage="plain-fallback",
                 context=seg_context,
                 budget=budget,

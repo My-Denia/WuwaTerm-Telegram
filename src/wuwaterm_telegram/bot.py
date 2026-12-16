@@ -51,6 +51,7 @@ from wuwaterm.application import (
     translate_request_async,
 )
 from wuwaterm.logging_utils import redact_id, safe_error_type, safe_text_len
+from wuwaterm.normalize import normalize_prose_text
 
 from .channel import (
     channel_post_handler,
@@ -2572,12 +2573,16 @@ async def _http_translation_reply(
     input_limit: int = LLM_INPUT_CHAR_LIMIT,
 ) -> TranslationReply:
     """Serve `/tr` and `/sentence` via an independent Core HTTP service."""
-    prepared = strip_telegram_wrapper_noise(request.text)
-    if not prepared:
+    prepared = strip_telegram_wrapper_noise(request.text, preserve_source=True)
+    if not prepared.strip():
         return TranslationReply(EMPTY_INPUT_MESSAGE)
     if len(prepared) > input_limit:
         return TranslationReply(input_too_long_message(input_limit))
-    to_chinese = _resolve_direction_for_http(prepared, request.forced_to_chinese)
+    # Resolve direction locally only where a local decision needs it (dictionary
+    # side, markup call, long draft). A short plain request leaves it to Core,
+    # which normalizes the prose text before choosing.
+    direction_text = normalize_prose_text(prepared)
+    to_chinese = _resolve_direction_for_http(direction_text, request.forced_to_chinese)
 
     # Exact dictionary hit takes precedence over markup (dictionary-first).
     if request.html and len(prepared) <= LLM_INPUT_CHAR_LIMIT:
@@ -2604,6 +2609,10 @@ async def _http_translation_reply(
             if reason not in HTML_CONTENT_FAILURE_REASONS:
                 return TranslationReply(exc.user_message)
 
+    # Direction comes from the folded view only for the local decisions above:
+    # NFKC can change the CJK/Latin counts (full-width Latin folds to ASCII,
+    # compatibility ideographs to CJK). The request text itself keeps its
+    # source form, and a short plain request sends no direction at all.
     resolved_direction = (
         to_chinese
         if len(prepared) > LLM_INPUT_CHAR_LIMIT
@@ -2625,15 +2634,20 @@ async def telegram_translation_reply(
 ) -> TranslationReply:
     """Run the shared pipeline with the Telegram markup hook."""
     # The wrapper is stripped from the plain text Core reads for the dictionary
-    # stage, the direction, the size gate and the plain fallback; Core 0.13.0
-    # no longer does it, and marker letters would tip the automatic direction.
-    # The HTML payload stays as written: the markup translator works on it
-    # alone, and stripping there would delete brackets its placeholders need.
+    # stage, the size gate and the plain fallback; Core 0.13.0 no longer does
+    # it. The text sent to Core keeps its source form (only marker spans are
+    # removed); the caller's direction is passed through unchanged, and Core
+    # normalizes the prose text when it has to choose one. The HTML payload
+    # stays as written: the markup translator works on it alone, and stripping
+    # there would delete brackets its placeholders need.
+    prepared = strip_telegram_wrapper_noise(request.text, preserve_source=True)
+    if not prepared.strip():
+        return TranslationReply(EMPTY_INPUT_MESSAGE)
     outcome = await translate_request_async(
         service,
         translator,
         TranslationJob(
-            text=strip_telegram_wrapper_noise(request.text),
+            text=prepared,
             markup=request.html,
             forced_to_chinese=request.forced_to_chinese,
         ),

@@ -115,15 +115,8 @@ def wrapper_strip_is_native() -> bool:
     return hasattr(normalize, "strip_telegram_wrapper_noise")
 
 
-def strip_telegram_wrapper_noise(value: str) -> str:
-    """Strip Telegram screenshot/wrapper markers using Core's native helper.
-
-    Telegram-facing text only: version tags (`[Wuthering Waves 3.7]`), spoiler
-    labels (`[spoiler]`), and quote bars are screenshot furniture, not content.
-    The declared Core range always provides
-    `wuwaterm.normalize.strip_telegram_wrapper_noise`, which always keeps
-    paragraph blank lines.
-    """
+def _core_wrapper_strip():
+    """The installed Core's wrapper cleanup, or a clear compatibility error."""
     try:
         normalize = import_module("wuwaterm.normalize")
     except ImportError as exc:  # pragma: no cover - Core is a hard dependency
@@ -135,6 +128,25 @@ def strip_telegram_wrapper_noise(value: str) -> str:
         raise CoreCompatibilityError(
             "installed WuwaTerm Core lacks wuwaterm.normalize.strip_telegram_wrapper_noise"
         )
+    return strip
+
+
+def strip_telegram_wrapper_noise(value: str, *, preserve_source: bool = False) -> str:
+    """Strip Telegram screenshot/wrapper markers using Core's native helper.
+
+    Telegram-facing text only: version tags (`[Wuthering Waves 3.7]`), spoiler
+    labels (`[spoiler]`), and quote bars are screenshot furniture, not content.
+    The declared Core range always provides
+    `wuwaterm.normalize.strip_telegram_wrapper_noise`, which always keeps
+    paragraph blank lines.
+
+    ``preserve_source=True`` forwards to Core's fidelity view, which cleans
+    marker spans and their adjoining whitespace while keeping source spelling.
+    ``verify_core_compatibility`` checks for this option at startup.
+    """
+    strip = _core_wrapper_strip()
+    if preserve_source:
+        return strip(value, preserve_source=True)
     return strip(value)
 
 
@@ -277,6 +289,11 @@ def verify_core_compatibility() -> None:
             raise AttributeError(
                 "wuwaterm.normalize.strip_telegram_wrapper_noise"
             )
+        wrapper_strip = import_module(
+            "wuwaterm.normalize"
+        ).strip_telegram_wrapper_noise
+        if "preserve_source" not in signature(wrapper_strip).parameters:
+            raise AttributeError("wrapper strip preserve_source")
         if "execution_budget" not in signature(app.semantic_review_async).parameters:
             raise AttributeError("review execution budget")
         structural = import_module("wuwaterm.structural_checks")
