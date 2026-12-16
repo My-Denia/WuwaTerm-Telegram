@@ -3057,8 +3057,8 @@ def test_inline_html_keeps_paragraphs_between_entities():
 
 
 def test_direction_flag_html_uses_the_parsed_text_offset():
-    # /tr --to EN bold words: the flag is 8 code points into the body, after
-    # the 4-unit command prefix, so the bold entity starts at unit 12.
+    # The inline text starts 8 code points into the body after the 4-unit
+    # command prefix, so the bold entity starts at UTF-16 offset 12.
     message = make_inline_message(
         "/tr --to EN bold words",
         [
