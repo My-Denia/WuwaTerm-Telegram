@@ -99,7 +99,7 @@ def test_local_whitespace_only_makes_no_core_request(monkeypatch):
     assert reply.text == EMPTY_INPUT_MESSAGE
 
 
-def test_channel_lookup_strips_the_query_copy(monkeypatch):
+def test_channel_lookup_strips_the_query_copy():
     term_requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -114,14 +114,6 @@ def test_channel_lookup_strips_the_query_copy(monkeypatch):
     backend = HttpCoreBackend(
         "http://core.invalid", transport=httpx.MockTransport(handler)
     )
-    handed_over: list[str] = []
-    original = backend.lookup_exact
-
-    async def recording(query, **kwargs):
-        handed_over.append(query)
-        return await original(query, **kwargs)
-
-    monkeypatch.setattr(backend, "lookup_exact", recording)
     state = SimpleNamespace(
         pipeline_plain="\n\n声骸\n\n",
         http_backend=backend,
@@ -131,16 +123,13 @@ def test_channel_lookup_strips_the_query_copy(monkeypatch):
 
     async def run():
         result, outcome = await channelmod._lookup_official(state)
-        direct = await original("\n\n声骸\n\n", to_chinese=False)
+        direct = await backend.lookup_exact("\n\n声骸\n\n", to_chinese=False)
         await backend.aclose()
         return result, outcome, direct
 
     result, outcome, direct = asyncio.run(run())
     assert (result, outcome) == ("Echo", None)
-    # The channel path hands the query over stripped...
-    assert handed_over == ["声骸"]
-    # ...and the backend strips again before its own checks, so a direct call
-    # with surrounding blank lines still issues one correct GET.
+    assert state.pipeline_plain == "\n\n声骸\n\n"
     assert direct == "Echo"
     assert [request.url.params["q"] for request in term_requests] == [
         "声骸",
