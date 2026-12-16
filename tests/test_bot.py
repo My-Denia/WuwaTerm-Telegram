@@ -737,9 +737,10 @@ def test_screenshot_noise_speaker_prefix_and_quote_bars_are_normalized(monkeypat
     assert "WW 3.4" not in locked_text
     assert "spolier" not in locked_text.casefold()
     assert ">" not in locked_text
-    # The speaker prefix is resolved to the official English name; the body
-    # keeps its Chinese terms as visible references.
-    assert "洛瑟菈" not in locked_text
+    # Core preserves the speaker and full-width spelling in the model input.
+    # The response stub above requires the official names as references.
+    assert "洛瑟菈" in locked_text
+    assert "Ｃａｒｔｅｔｈｙｉａ" in locked_text
     assert "声骸" in locked_text
     assert locks == ()
 
