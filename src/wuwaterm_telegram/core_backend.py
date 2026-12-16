@@ -40,6 +40,7 @@ from wuwaterm.application import (
     llm_configured,
     translate_request_async,
 )
+from wuwaterm.normalize import normalize_prose_text
 from wuwaterm.segmentation import (
     SEGMENT_LIMIT,
     WHITESPACE as _SEGMENT_WHITESPACE,
@@ -1117,6 +1118,9 @@ class HttpCoreBackend:
         to_chinese: bool = False,
         execution_budget: OperationExecutionBudget | None = None,
     ) -> str | None:
+        # Wrapper cleanup can leave surrounding blank lines: strip the query
+        # copy before the multiline and length checks.
+        query = query.strip()
         if (
             not query
             or len(query) > HTTP_TERM_QUERY_MAX_CHARS
@@ -1276,6 +1280,8 @@ class HttpCoreBackend:
                 error_code=exc.code,
             )
         if len(text) <= LLM_INPUT_CHAR_LIMIT:
+            # Short text: no whole-text pre-judgment. The single call resolves
+            # direction (when None) from Core's normalized prose view.
             return await self._translate_single_text(
                 text,
                 meta=meta,
@@ -1288,10 +1294,15 @@ class HttpCoreBackend:
         segments = segment_text(text, limit=SEGMENT_LIMIT)
         pieces: list[str] = []
         before = context.before if context is not None else None
-        # Resolve once on the whole text (Core's shared rule), then force
-        # that direction on every segment: a segment on its own could
-        # legitimately flip the ratio.
-        resolved_to_chinese = source_to_chinese(text) if to_chinese is None else to_chinese
+        # Resolve once on the whole text (Core's shared rule, on the same
+        # normalized prose view the dictionary stage uses), then force that
+        # direction on every segment: a segment on its own could legitimately
+        # flip the ratio.
+        resolved_to_chinese = (
+            source_to_chinese(normalize_prose_text(text))
+            if to_chinese is None
+            else to_chinese
+        )
         for seg in segments:
             core = text[seg.core_start : seg.core_end]
             if not core:

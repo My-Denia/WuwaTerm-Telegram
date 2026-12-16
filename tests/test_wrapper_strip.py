@@ -70,15 +70,19 @@ def test_semver_range_accepts_newer_compatible_core_and_rejects_out_of_range(mon
     spec = core_compat.core_version_spec()
 
     for ok_ver in (
-        "0.28.0",
-        "0.28.0+local",
-        "0.28.0+abc.1",
-        "0.28.0.post1+g123",
+        "0.31.1",
+        "0.31.1+local",
+        "0.31.1+abc.1",
+        "0.31.1.post1+g123",
         "0.99.9",
     ):
         assert is_compatible_core_version(ok_ver, spec=spec), ok_ver
 
     for bad_ver in (
+        "0.31.0",
+        "0.31.0+local",
+        "0.31.0.post1",
+        "0.28.0",
         "0.24.0",
         "0.24.0+local",
         "0.24.0.post1",
@@ -105,16 +109,16 @@ def test_semver_range_accepts_newer_compatible_core_and_rejects_out_of_range(mon
         "0.24.0rc1+local",
         "0.24.0.dev0",
         "0.24.0a1",
-        "0.28.0rc1",
-        "0.28.0rc1+local",
-        "0.28.0.dev0",
-        "0.28.0a1",
+        "0.31.1rc1",
+        "0.31.1rc1+local",
+        "0.31.1.dev0",
+        "0.31.1a1",
         "0.21.0rc1",
         "0.21.0rc1+local",
         "0.21.0.dev0",
         "0.21.0a1",
         "0.21.1a1",
-        "0.28.0+bad!",
+        "0.31.1+bad!",
         "1.0.0rc1",
         "1.0.0",
         "1.0.0+local",
@@ -123,20 +127,20 @@ def test_semver_range_accepts_newer_compatible_core_and_rejects_out_of_range(mon
         assert not is_compatible_core_version(bad_ver, spec=spec), bad_ver
 
     # A newer compatible 0.x Core passes runtime compatibility checks.
-    monkeypatch.setattr(core_compat.metadata, "version", lambda _name: "0.28.2")
+    monkeypatch.setattr(core_compat.metadata, "version", lambda _name: "0.31.2")
     verify_core_compatibility()
 
     # An older Core, pre-release, or breaking 1.0.0 Core is rejected.
     monkeypatch.setattr(core_compat.metadata, "version", lambda _name: "0.20.0")
-    with pytest.raises(CoreCompatibilityError, match=">=0.28.0,<1.0"):
+    with pytest.raises(CoreCompatibilityError, match=">=0.31.1,<1.0"):
         verify_core_compatibility()
 
-    monkeypatch.setattr(core_compat.metadata, "version", lambda _name: "0.28.0rc1")
-    with pytest.raises(CoreCompatibilityError, match=">=0.28.0,<1.0"):
+    monkeypatch.setattr(core_compat.metadata, "version", lambda _name: "0.31.1rc1")
+    with pytest.raises(CoreCompatibilityError, match=">=0.31.1,<1.0"):
         verify_core_compatibility()
 
     monkeypatch.setattr(core_compat.metadata, "version", lambda _name: "1.0.0")
-    with pytest.raises(CoreCompatibilityError, match=">=0.28.0,<1.0"):
+    with pytest.raises(CoreCompatibilityError, match=">=0.31.1,<1.0"):
         verify_core_compatibility()
 
 
