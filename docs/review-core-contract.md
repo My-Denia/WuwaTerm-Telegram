@@ -1,6 +1,6 @@
 # Core contract: channel auto-translation, `/tr`, and `/review`
 
-This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (pinned to Core `0.31.1`, commit `3b2fb9ec`, ADR 0018, 0019, and 0022, `docs/segmentation-v1.md`, `contracts/semantic-review-v1/`). Runtime startup checks the semantic version range plus runtime capability probing (`core_compat.py`) instead of rejecting newer compatible `0.x` Core releases; local mode also accepts the terms database schema Core `0.31.1` writes (`3`) and the legacy schema `2` it still serves for Chinese/English lookups. Service-consumption mode (`core_backend.py`, `HttpCoreBackend`) negotiates optional capabilities via `GET /v1/capabilities` without modifying `GET /v1/meta`'s exact-key contract.
+This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (pinned to Core `0.31.2`, commit `a90fd6cc`, ADR 0018, 0019, and 0022, `docs/segmentation-v1.md`, `contracts/semantic-review-v1/`). Runtime startup checks the semantic version range plus runtime capability probing (`core_compat.py`) instead of rejecting newer compatible `0.x` Core releases; local mode also accepts the terms database schema Core `0.31.2` writes (`3`) and the legacy schema `2` it still serves for Chinese/English lookups. Service-consumption mode (`core_backend.py`, `HttpCoreBackend`) negotiates optional capabilities via `GET /v1/capabilities` without modifying `GET /v1/meta`'s exact-key contract.
 
 ## What the adapter uses
 
@@ -45,11 +45,11 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (pinne
   slot across HTML-to-plain fallback, timeout fallback, and paragraph repair),
   so opt-in `WUWATERM_TRANSLATION_THINKING_EN_ZH=auto` cannot trigger a 3-call
   blowup; from Core `0.24.0` both directions default to thinking `disabled`
-  (`G4`, unchanged in `0.31.1`), so `auto` is opt-in only. In production
+  (`G4`, unchanged in `0.31.2`), so `auto` is opt-in only. In production
   `build_translator` also enables all-soft `en->zh` term guidance and the
   deterministic post-verify repair; `WUWATERM_TRANSLATION_EN_ZH_SOFT_ALL=off`
   and `WUWATERM_TRANSLATION_POST_VERIFY_REPAIR=off` remain one-step rollback
-  switches in `0.31.1`.
+  switches in `0.31.2`.
 - Linked-channel posts (`channel.py`): `channel_post_handler` aligns an outer
   `OperationExecutionBudget` with `ChannelRuntime.reserve(...)` (`allow_plain_fallback`
   gated on `len(plain) <= LLM_INPUT_CHAR_LIMIT` for short posts, and at most one
@@ -75,7 +75,7 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (pinne
   `<tg-time unix="..." format="...">` (validated Bot API 10.0 format tokens),
   and normalizes PTB 22.8's `<pre><code class="{language}">` to Telegram Bot
   API's `<pre><code class="language-{language}">` on input and delivery.
-- Both embedded and HTTP translation use the local Core 0.31.1 helper
+- Both embedded and HTTP translation use the local Core 0.31.2 helper
   `strip_telegram_wrapper_noise(value, preserve_source=True)` on plain text.
   It removes screenshot markers and tidies whitespace at the removal sites,
   preserving full-width spelling, punctuation and unrelated blank lines.
