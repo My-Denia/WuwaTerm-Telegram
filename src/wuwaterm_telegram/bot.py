@@ -123,6 +123,11 @@ from .telegram_text import (
     split_telegram_text,
     telegram_text_units,
 )
+from .translation_input import (
+    TranslationInput,
+    command_body,
+    parse_translation_body,
+)
 LOGGER = logging.getLogger(__name__)
 
 # User-facing operational notices are bilingual: Chinese line first, then an
@@ -259,15 +264,6 @@ HELP_TEXT = (
     "(/grant list lists them), owner only\n"
     "/revoke — 撤销授权，仅 bot 主人 / revoke authorization, owner only"
 )
-# Inline rich text: the /command prefix and leading direction flags are cut
-# off the raw message text so the remaining tail's formatting entities can be
-# preserved. Flags mirror _parse_translation_args (lowercase only).
-COMMAND_PREFIX_RE = re.compile(r"^/[A-Za-z0-9_]+(?:@[A-Za-z0-9_]+)?\s*")
-# No ^ anchor: matched with .match(text, pos), where ^ would still anchor to
-# the string start and never match at pos > 0. The value is case-insensitive
-# to mirror _parse_translation_args, which lowercases it; the flag itself is
-# case-sensitive there and stays so here.
-DIRECTION_FLAG_PREFIX_RE = re.compile(r"(?:--to|-to)\s+(?i:en|zh)\s+")
 ADMIN_ALLOWED_STATUSES = frozenset({"creator", "administrator"})
 ADMIN_STATUS_CACHE_TTL_SECONDS = 300.0
 DEFAULT_CHANNEL_MAX_AGE_SECONDS = 24 * 60 * 60
@@ -740,13 +736,6 @@ class TranslationActor:
 
 
 @dataclass(frozen=True)
-class ParsedTranslationArgs:
-    text: str
-    forced_to_chinese: bool | None = None
-    direction_error: bool = False
-
-
-@dataclass(frozen=True)
 class TranslationReply:
     text: str
     parse_mode: str | None = None
@@ -757,55 +746,52 @@ class TranslationReply:
     review_direction: str | None = field(default=None, compare=False)
 
 
-def _parse_translation_args(args: list[str]) -> ParsedTranslationArgs:
-    """Parse LEADING direction flags; everything after the first non-flag
-    token is literal text. A "--to" inside prose ("/tr how --to convert
-    files") is therefore translated, not treated as a broken flag, and
-    formatting entities can be preserved for the untouched tail."""
-    forced_to_chinese: bool | None = None
-    index = 0
-    while index < len(args):
-        arg = args[index].strip()
-        if arg in {"--to", "-to"}:
-            if forced_to_chinese is not None or index + 1 >= len(args):
-                return ParsedTranslationArgs(text="", direction_error=True)
-            value = args[index + 1].strip().lower()
-            if value == "en":
-                forced_to_chinese = False
-            elif value == "zh":
-                forced_to_chinese = True
-            else:
-                return ParsedTranslationArgs(text="", direction_error=True)
-            index += 2
-            continue
-        break
-    return ParsedTranslationArgs(
-        text=" ".join(args[index:]).strip(),
-        forced_to_chinese=forced_to_chinese,
-    )
+def _parse_translation_input(
+    message, args: list[str] | None
+) -> tuple[TranslationInput, int]:
+    """Parse the command text, preferring the message over its tokenized args.
+
+    `context.args` has already split the text on whitespace, so joining it back
+    folds paragraph breaks and repeated spaces; the raw text keeps them.
+    Updates without text (test doubles, non-text commands) use the args.
+    Returns the parsed input and the offset of its text in message.text.
+    """
+    text = getattr(message, "text", None)
+    if text:
+        body, start = command_body(text)
+    else:
+        body, start = " ".join(args or []), 0
+    parsed = parse_translation_body(body)
+    return parsed, start + parsed.text_start
 
 
 def _translation_request(
-    update: Update, inline_text: str, forced_to_chinese: bool | None = None
+    update: Update, parsed: TranslationInput, text_start: int
 ) -> TranslationRequest:
-    if inline_text:
-        html = _inline_translation_html(update.effective_message, inline_text)
-        return TranslationRequest(
-            text=inline_text,
-            html=html,
-            forced_to_chinese=forced_to_chinese,
+    if parsed.text:
+        html = _inline_translation_html(
+            update.effective_message, parsed.text, text_start
         )
-    return _replied_translation_request(update, forced_to_chinese=forced_to_chinese)
+        return TranslationRequest(
+            text=parsed.text,
+            html=html,
+            forced_to_chinese=parsed.forced_to_chinese,
+        )
+    return _replied_translation_request(
+        update, forced_to_chinese=parsed.forced_to_chinese
+    )
 
 
-def _inline_translation_html(message, inline_text: str) -> str | None:
+def _inline_translation_html(message, inline_text: str, start: int) -> str | None:
     """Telegram-HTML for formatted text typed inline after /tr or /sentence.
 
+    `start` is where inline_text begins in message.text, in code points, and
+    is the base the sender's entity offsets are shifted by.
+
     Preserves the sender's own formatting entities through translation. Fails
-    safe: any mismatch between the raw command tail and the parsed inline text
-    (mid-text direction flags, collapsed whitespace, multiline input joined by
-    the args tokenizer) or an entity straddling the stripped prefix returns
-    None, which keeps today's plain-text behavior.
+    safe: a mismatch between the raw tail and the parsed inline text, or an
+    entity straddling the stripped prefix, returns None, which keeps today's
+    plain-text behavior.
     """
     text = getattr(message, "text", None)
     entities = getattr(message, "entities", None) or ()
@@ -813,15 +799,6 @@ def _inline_translation_html(message, inline_text: str) -> str | None:
     chat = getattr(message, "chat", None)
     if not text or not inline_text or not entities or date is None or chat is None:
         return None
-    prefix = COMMAND_PREFIX_RE.match(text)
-    if prefix is None:
-        return None
-    start = prefix.end()
-    while True:
-        flag = DIRECTION_FLAG_PREFIX_RE.match(text, start)
-        if flag is None:
-            break
-        start = flag.end()
     tail = text[start:]
     if tail.strip() != inline_text:
         return None
@@ -1573,10 +1550,8 @@ async def _translation_command(
     if not message:
         return
     # Inline text wins; otherwise fall back to the replied-to message's content.
-    parsed = _parse_translation_args(context.args)
-    request = _translation_request(
-        update, parsed.text, forced_to_chinese=parsed.forced_to_chinese
-    )
+    parsed, text_start = _parse_translation_input(message, context.args)
+    request = _translation_request(update, parsed, text_start)
     actor = await _translation_actor_or_reject(update, context)
     if actor is None:
         return
