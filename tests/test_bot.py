@@ -60,6 +60,7 @@ from wuwaterm_telegram.bot import (
     PerChatRateLimiter,
     StateMigrationError,
     TranslationRequest,
+    TranslationReply,
     about_command,
     GRANT_USAGE,
     grant_command,
@@ -75,7 +76,9 @@ from wuwaterm_telegram.bot import (
     telegram_translation_reply,
     _inline_translation_html,
     _log_update_error,
+    _parse_translation_input,
     _publish_commands,
+    _translation_request,
     _validate_llm_config_env,
 )
 from wuwaterm.llm_transport import llm_error_from_response
@@ -3027,7 +3030,7 @@ def test_inline_html_renders_bold_tail():
         [MessageEntity(type=MessageEntity.BOLD, offset=4, length=12)],
     )
     assert (
-        _inline_translation_html(message, "这是一个需要翻译的句子。")
+        _inline_translation_html(message, "这是一个需要翻译的句子。", 4)
         == "<b>这是一个需要翻译的句子。</b>"
     )
 
@@ -3038,25 +3041,44 @@ def test_inline_html_shifts_utf16_offsets_after_emoji():
         "/tr 👋 加粗文字",
         [MessageEntity(type=MessageEntity.BOLD, offset=7, length=4)],
     )
-    assert _inline_translation_html(message, "👋 加粗文字") == "👋 <b>加粗文字</b>"
+    assert _inline_translation_html(message, "👋 加粗文字", 4) == "👋 <b>加粗文字</b>"
 
 
-def test_inline_html_skips_leading_direction_flag():
+def test_inline_html_keeps_paragraphs_between_entities():
+    # "/tr " = 4 UTF-16 units, "第一段" + "\n\n" = 5 more: bold starts at 9.
     message = make_inline_message(
-        "/tr --to zh bold words",
-        [MessageEntity(type=MessageEntity.BOLD, offset=12, length=10)],
+        "/tr 第一段\n\n第二段",
+        [MessageEntity(type=MessageEntity.BOLD, offset=9, length=3)],
     )
-    assert _inline_translation_html(message, "bold words") == "<b>bold words</b>"
+    assert (
+        _inline_translation_html(message, "第一段\n\n第二段", 4)
+        == "第一段\n\n<b>第二段</b>"
+    )
 
 
-def test_inline_html_skips_uppercase_direction_value():
-    # _parse_translation_args lowercases the value, so "--to EN" is a valid
-    # command; the prefix stripper must accept it too or formatting is lost.
+def test_direction_flag_html_uses_the_parsed_text_offset():
+    # /tr --to EN bold words: the flag is 8 code points into the body, after
+    # the 4-unit command prefix, so the bold entity starts at unit 12.
     message = make_inline_message(
         "/tr --to EN bold words",
-        [MessageEntity(type=MessageEntity.BOLD, offset=12, length=10)],
+        [
+            MessageEntity(type=MessageEntity.BOT_COMMAND, offset=0, length=3),
+            MessageEntity(type=MessageEntity.BOLD, offset=12, length=10),
+        ],
     )
-    assert _inline_translation_html(message, "bold words") == "<b>bold words</b>"
+    update = SimpleNamespace(effective_message=message)
+
+    parsed, text_start = _parse_translation_input(
+        message, ["--to", "EN", "bold", "words"]
+    )
+    request = _translation_request(update, parsed, text_start)
+
+    assert text_start == 12
+    assert (parsed.text, parsed.forced_to_chinese) == ("bold words", False)
+    assert request.text == "bold words"
+    # Passing `start` instead of `start + parsed.text_start` would mismatch the
+    # raw tail and drop the HTML.
+    assert request.html == "<b>bold words</b>"
 
 
 def test_inline_html_midtext_flag_is_literal_text():
@@ -3067,20 +3089,19 @@ def test_inline_html_midtext_flag_is_literal_text():
         [MessageEntity(type=MessageEntity.BOLD, offset=4, length=4)],
     )
     assert (
-        _inline_translation_html(message, "bold --to zh words")
+        _inline_translation_html(message, "bold --to zh words", 4)
         == "<b>bold</b> --to zh words"
     )
 
 
-def test_inline_html_whitespace_mismatch_falls_back_to_plain():
-    # The args tokenizer collapses runs of whitespace, so the raw tail no
-    # longer matches the parsed text; formatting is dropped rather than
-    # guessed against a shifted offset base.
+def test_inline_html_keeps_repeated_spaces():
+    # The body comes from the raw message text now, so the raw tail and the
+    # parsed text agree and entity offsets stay meaningful.
     message = make_inline_message(
         "/tr bold  words",
         [MessageEntity(type=MessageEntity.BOLD, offset=4, length=4)],
     )
-    assert _inline_translation_html(message, "bold words") is None
+    assert _inline_translation_html(message, "bold  words", 4) == "<b>bold</b>  words"
 
 
 def test_inline_html_entity_straddling_prefix_falls_back_to_plain():
@@ -3088,7 +3109,7 @@ def test_inline_html_entity_straddling_prefix_falls_back_to_plain():
         "/tr 词条文本",
         [MessageEntity(type=MessageEntity.BOLD, offset=2, length=6)],
     )
-    assert _inline_translation_html(message, "词条文本") is None
+    assert _inline_translation_html(message, "词条文本", 4) is None
 
 
 def test_inline_html_bot_command_entity_alone_is_plain():
@@ -3096,22 +3117,7 @@ def test_inline_html_bot_command_entity_alone_is_plain():
         "/tr 普通文本",
         [MessageEntity(type=MessageEntity.BOT_COMMAND, offset=0, length=3)],
     )
-    assert _inline_translation_html(message, "普通文本") is None
-
-
-def test_parse_translation_args_leading_flags_only():
-    from wuwaterm_telegram.bot import _parse_translation_args
-
-    leading = _parse_translation_args(["--to", "en", "你好"])
-    assert (leading.text, leading.forced_to_chinese) == ("你好", False)
-    trailing = _parse_translation_args(["how", "--to", "convert", "files"])
-    assert trailing.direction_error is False
-    assert trailing.text == "how --to convert files"
-    assert trailing.forced_to_chinese is None
-    doubled = _parse_translation_args(["--to", "en", "--to", "zh", "声骸"])
-    assert doubled.direction_error is True
-    bad_value = _parse_translation_args(["--to", "jp", "x"])
-    assert bad_value.direction_error is True
+    assert _inline_translation_html(message, "普通文本", 4) is None
 
 
 def test_short_english_word_is_not_hijacked_by_pinyin_fuzzy(monkeypatch, sample_db):
@@ -3187,6 +3193,38 @@ def test_tr_inline_formatted_text_uses_html_pipeline(monkeypatch, sample_db):
     assert message.replies == [("<b>This sentence needs translating.</b>", None)]
     assert message.reply_kwargs == [{"do_quote": False, "parse_mode": "HTML"}]
     assert len(calls) == 1
+
+
+def test_tr_inline_command_hands_core_the_raw_text(monkeypatch, sample_db):
+    captured = []
+
+    async def capture(_service, _translator, request, *, input_limit):
+        captured.append(request)
+        return TranslationReply(text="translated")
+
+    monkeypatch.setattr("wuwaterm_telegram.bot.telegram_translation_reply", capture)
+    update, message = fake_update()
+    message.text = "/tr --to EN 第一段\n\n第二段  结束"
+    # context.args is Telegram's tokenization of the same text: it has already
+    # lost the blank line and the double space.
+    context = fake_context(sample_db, ["--to", "EN", "第一段", "第二段", "结束"])
+
+    asyncio.run(term_command(update, context))
+
+    # The Telegram boundary hands Core the text verbatim; Core's own
+    # normalization is not this layer's contract.
+    assert captured[0].text == "第一段\n\n第二段  结束"
+    assert captured[0].forced_to_chinese is False
+
+
+def test_tr_bare_raw_command_uses_replied_content(sample_db):
+    update, message = fake_update(reply_to=SimpleNamespace(text="守岸人", caption=None))
+    message.text = "/tr"
+    context = fake_context(sample_db, [])
+
+    asyncio.run(term_command(update, context))
+
+    assert message.replies == [("Shorekeeper", None)]
 
 
 def test_tr_inline_text_wins_over_replied_content(sample_db):
