@@ -91,7 +91,10 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (pinne
   verifies numbers, paragraphs, placeholders, and non-empty output. Capacity
   rejections and transient LLM failures enqueue into a bounded recoverable
   `ChannelTaskQueue` (`channel_queue.py`) with exponential backoff, update-id
-  version ordering, and edit superseding.
+  version ordering, and edit superseding. When Core rejects a structurally
+  invalid draft with no corrective call left, the queue retains the
+  `operation_budget` reason. Each replay uses the normal call limits and
+  counts toward the existing attempt cap. A rejected draft is never sent.
 - Telegram HTML compatibility (`telegram_html.py`): supports PTB 22.8 / Bot API
   10.0 rich entities including `blockquote`/`expandable`, `<tg-emoji>`,
   `<tg-time unix="..." format="...">` (validated Bot API 10.0 format tokens),

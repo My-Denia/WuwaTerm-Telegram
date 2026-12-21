@@ -498,6 +498,50 @@ class FloodingFakeMessage(FakeMessage):
         return await super().reply_text(text, **kwargs)
 
 
+@pytest.mark.parametrize("recovers", [True, False])
+def test_channel_scale_loss_uses_bounded_recovery(monkeypatch, sample_db, recovers):
+    from wuwaterm_telegram.channel import _handle_channel_post, execute_queued_channel_task
+    from wuwaterm_telegram.channel_queue import ChannelTaskQueue
+    from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
+
+    calls = []
+    bad = "活动吸引了5名游客。"
+    good = "活动吸引了500万名游客。"
+    answers = iter([bad, bad, good if recovers else bad])
+    enable_mock_llm(monkeypatch, calls, lambda _text, _locks: next(answers))
+    update, message = channel_update(
+        text="The event attracted 5 million visitors.", text_html=""
+    )
+    context = make_context(sample_db)
+    app = context.application
+    app.bot = context.bot
+    queue = ChannelTaskQueue(max_attempts=2, base_backoff_seconds=0)
+    app.bot_data[CHANNEL_QUEUE_KEY] = queue
+
+    async def replay(task):
+        return await execute_queued_channel_task(app, task)
+
+    async def run():
+        outcome = await _handle_channel_post(update, context)
+        assert outcome.reason == "operation_budget"
+        assert outcome.kind == "retryable_failure"
+        assert len(calls) == 1
+        assert await queue.process_once(replay)
+        task = queue.get(-2001, message.message_id)
+        assert task is not None and task.attempts == 1
+        assert task.last_reason == "operation_budget"
+        assert not context.bot.sent_messages
+        assert await queue.process_once(replay)
+        assert not await queue.process_once(replay)
+
+    asyncio.run(run())
+    assert len(calls) == 3
+    assert message.replies == []
+    assert context.bot.sent_messages == ([(-2001, good)] if recovers else [])
+    assert queue.get(-2001, message.message_id) is None
+    assert queue.stats().failed == (0 if recovers else 1)
+
+
 def test_channel_no_html_falls_back_to_plain_pipeline(monkeypatch, sample_db, caplog):
     calls = []
     enable_mock_llm(
