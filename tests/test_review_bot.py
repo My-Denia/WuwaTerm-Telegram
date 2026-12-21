@@ -399,16 +399,21 @@ def test_a_review_that_stopped_early_can_be_run_again(tmp_path):
     assert len(backend.calls) == 4  # not treated as a duplicate of the unfinished run
 
 
-def test_long_tr_keeps_the_senders_blank_lines_and_adds_none(monkeypatch, sample_db):
+@pytest.mark.parametrize("segment_limit", [None, "1800"])
+def test_long_tr_keeps_the_senders_blank_lines_and_adds_none(monkeypatch, sample_db, segment_limit):
     from test_bot import fake_context, fake_update
     from wuwaterm_telegram.bot import term_command
 
+    if segment_limit is None:
+        monkeypatch.delenv("WUWATERM_TRANSLATION_SEGMENT_LIMIT", raising=False)
+    else:
+        monkeypatch.setenv("WUWATERM_TRANSLATION_SEGMENT_LIMIT", segment_limit)
     calls = []
 
     async def fake_call(locked_text, locks, html_mode=False, to_chinese=False, timeout_seconds=45.0,
                         transport=None, references=(), **_kwargs):
         calls.append(locked_text)
-        return f"part-{len(calls)}"
+        return locked_text.translate(str.maketrans("甲乙丙", "ABC"))
 
     monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
     monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
@@ -418,8 +423,9 @@ def test_long_tr_keeps_the_senders_blank_lines_and_adds_none(monkeypatch, sample
     context = fake_context(sample_db, [text], member_status="administrator")
     update, message = fake_update(chat_id=-2001, chat_type="supergroup", message_id=801, user_id=42)
     asyncio.run(term_command(update, context))
-    assert len(calls) == 3  # one request per segmentation-v1 segment
-    assert message.replies[0][0] == "part-1\n\npart-2\n\npart-3"
+    assert calls == ([text] if segment_limit is None else text.split("\n\n"))
+    expected = "A" * 1000 + "\n\n" + "B" * 1000 + "\n\n" + "C" * 1000
+    assert message.replies == [(expected, 801)]
 
 
 def test_review_with_the_experimental_track_off_gives_terms_only_and_does_not_claim_more(
