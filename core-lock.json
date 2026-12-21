@@ -2,16 +2,16 @@
   "schema": 2,
   "kind": "github-release",
   "repository": "My-Denia/WuwaTerm",
-  "version": "0.32.2",
-  "filename": "wuwaterm-0.32.2-py3-none-any.whl",
-  "sha256": "841fba0e93a9c3c5842da4a7248405ac523651eff6278add60eba4c2464b23e4",
-  "source_commit": "2b0ebca3a2029d83577cc52067f2fa9036e2ba51",
-  "tag": "v0.32.2",
-  "url": "https://github.com/My-Denia/WuwaTerm/releases/download/v0.32.2/wuwaterm-0.32.2-py3-none-any.whl",
+  "version": "0.32.5",
+  "filename": "wuwaterm-0.32.5-py3-none-any.whl",
+  "sha256": "d66fd76e7d70892e16da3e5244888ee03dc3b133ca3b3d3f058c25485f9a4bd6",
+  "source_commit": "bfb32a759e72a8e1456589d562d44758b31ffbc6",
+  "tag": "v0.32.5",
+  "url": "https://github.com/My-Denia/WuwaTerm/releases/download/v0.32.5/wuwaterm-0.32.5-py3-none-any.whl",
   "native_kernel": {
-    "version": "0.4.3",
-    "filename": "wuwaterm_text_kernel-0.4.3-cp311-abi3-manylinux_2_34_x86_64.whl",
-    "sha256": "3bbc5d0a444bdd83763ade11426edbebbcb28b67cd1f890705755eecdd6da450",
-    "url": "https://github.com/My-Denia/WuwaTerm/releases/download/v0.32.2/wuwaterm_text_kernel-0.4.3-cp311-abi3-manylinux_2_34_x86_64.whl"
+    "version": "0.4.4",
+    "filename": "wuwaterm_text_kernel-0.4.4-cp311-abi3-manylinux_2_34_x86_64.whl",
+    "sha256": "b197e1da70ee8e7777d89f42a11792415f862976e621b68c8a32bd41dd37f8ad",
+    "url": "https://github.com/My-Denia/WuwaTerm/releases/download/v0.32.5/wuwaterm_text_kernel-0.4.4-cp311-abi3-manylinux_2_34_x86_64.whl"
   }
 }
