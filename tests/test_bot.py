@@ -1228,6 +1228,7 @@ def test_rate_limit_is_per_chat(sample_db):
 def test_group_owner_bypasses_member_status_rate_limit_and_2000_input(
     monkeypatch, sample_db
 ):
+    monkeypatch.delenv("WUWATERM_TRANSLATION_SEGMENT_LIMIT", raising=False)
     calls = []
 
     async def fake_call(
@@ -1240,7 +1241,7 @@ def test_group_owner_bypasses_member_status_rate_limit_and_2000_input(
         **_kwargs,
     ):
         calls.append(_locked_text)
-        return f"owner-chunk-{len(calls)}"
+        return _locked_text.replace("测", "T")
 
     monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
     monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
@@ -1259,13 +1260,14 @@ def test_group_owner_bypasses_member_status_rate_limit_and_2000_input(
     )
     asyncio.run(term_command(second_update, context))
 
-    assert long_message.replies == [("owner-chunk-1owner-chunk-2", 601)]
+    assert long_message.replies == [("T" * 2500, 601)]
     assert second_message.replies == [("Echo", 602)]
-    assert len(calls) == 2
+    assert calls == ["测" * 2500]
     assert context.bot.member_calls == []
 
 
 def test_group_admin_bypasses_rate_limit_and_2000_input(monkeypatch, sample_db):
+    monkeypatch.delenv("WUWATERM_TRANSLATION_SEGMENT_LIMIT", raising=False)
     calls = []
 
     async def fake_call(
@@ -1278,7 +1280,7 @@ def test_group_admin_bypasses_rate_limit_and_2000_input(monkeypatch, sample_db):
         **_kwargs,
     ):
         calls.append(_locked_text)
-        return f"admin-chunk-{len(calls)}"
+        return _locked_text.replace("测", "T")
 
     monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
     monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
@@ -1297,9 +1299,9 @@ def test_group_admin_bypasses_rate_limit_and_2000_input(monkeypatch, sample_db):
     )
     asyncio.run(term_command(second_update, context))
 
-    assert long_message.replies == [("admin-chunk-1admin-chunk-2", 603)]
+    assert long_message.replies == [("T" * 2500, 603)]
     assert second_message.replies == [("Echo", 604)]
-    assert len(calls) == 2
+    assert calls == ["测" * 2500]
 
 
 def test_public_member_keeps_2000_input_limit(monkeypatch, sample_db):
@@ -4492,7 +4494,9 @@ def test_tr_formatted_html_fallback_and_overlength_split_strip_wrapper_noise(
         captured.append((locked_text, html_mode))
         if html_mode:
             return "<script>broken</script>"
-        return "Translated."
+        if "这是一个需要翻译的句子。" in locked_text:
+            return "Translated."
+        return locked_text.replace("甲", "A").replace("乙", "B")
 
     monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
 
@@ -4517,6 +4521,7 @@ def test_tr_formatted_html_fallback_and_overlength_split_strip_wrapper_noise(
 
     # 2. Over-length formatted message (> LLM_INPUT_CHAR_LIMIT) splits the
     #    stripped text without sending wrapper markers to the LLM.
+    monkeypatch.setenv("WUWATERM_TRANSLATION_SEGMENT_LIMIT", "1800")
     captured.clear()
     body_a = "甲" * 1200
     body_b = "乙" * 1200
@@ -4533,12 +4538,8 @@ def test_tr_formatted_html_fallback_and_overlength_split_strip_wrapper_noise(
     long_context = fake_context(sample_db, [], member_status="administrator")
     asyncio.run(term_command(long_update, long_context))
 
-    assert len(captured) == 2
-    assert all(not mode for _, mode in captured)
-    assert all("Wuthering Waves" not in text for text, _ in captured)
-    assert all("spoiler" not in text.casefold() for text, _ in captured)
-    assert all(not text.lstrip().startswith(">") for text, _ in captured)
-    assert long_message.replies == [("Translated.\n\nTranslated.", 810)]
+    assert captured == [(body_a, False), (body_b, False)]
+    assert long_message.replies == [("A" * 1200 + "\n\n" + "B" * 1200, 810)]
 
 
 # ---------------------------------------------------------------------------

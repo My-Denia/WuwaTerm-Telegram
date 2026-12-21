@@ -520,7 +520,7 @@ def test_channel_no_html_falls_back_to_plain_pipeline(monkeypatch, sample_db, ca
     assert len(runtime._budget_tokens) == 1
 
 
-def _capture_llm(monkeypatch):
+def _capture_llm(monkeypatch, *, answer=None):
     """Record the direction and input text of every mocked model call."""
     seen: list[tuple[str, bool, bool]] = []
 
@@ -536,7 +536,7 @@ def _capture_llm(monkeypatch):
     ):
         del locks, timeout_seconds, transport, references
         seen.append((locked_text, html_mode, to_chinese))
-        return locked_text
+        return answer if answer is not None else locked_text
 
     monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
     monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
@@ -612,11 +612,15 @@ def test_mixed_language_posts_follow_the_shared_core_direction(
     # Chinese, and a Chinese sentence carrying one English name goes to
     # English.
     cases = [
-        ("Jinhsi 今汐 gains 20 percent damage after using this skill.", True),
-        ("今汐 Jinhsi 释放共鸣技能。", False),
+        (
+            "Jinhsi 今汐 gains 20 percent damage after using this skill.",
+            True,
+            "今汐使用该技能后伤害提高20%。",
+        ),
+        ("今汐 Jinhsi 释放共鸣技能。", False, "Jinhsi uses her Resonance Skill."),
     ]
-    for index, (text, to_chinese) in enumerate(cases):
-        seen = _capture_llm(monkeypatch)
+    for index, (text, to_chinese, answer) in enumerate(cases):
+        seen = _capture_llm(monkeypatch, answer=answer)
         update, message = channel_update(text=text, message_id=4065 + index)
         context = make_context(sample_db)
 
@@ -625,7 +629,7 @@ def test_mixed_language_posts_follow_the_shared_core_direction(
         assert [(html_mode, direction) for _t, html_mode, direction in seen] == [
             (True, to_chinese)
         ], text
-        assert message.replies, text
+        assert message.replies == [(answer, "HTML", 4065 + index)], text
 
 
 def test_channel_spoiler_label_does_not_flip_english_content_to_to_en(
@@ -635,7 +639,7 @@ def test_channel_spoiler_label_does_not_flip_english_content_to_to_en(
     # flip English content: stripped, the post is pure English and the
     # shared direction sends it to Chinese.
     for index, text in enumerate(("【剧透】Rover meets Jinhsi", "#剧透 Rover meets Jinhsi")):
-        seen = _capture_llm(monkeypatch)
+        seen = _capture_llm(monkeypatch, answer="漂泊者遇见今汐。")
         update, message = channel_update(text=text, message_id=4040 + index)
         context = make_context(sample_db)
 
@@ -647,6 +651,7 @@ def test_channel_spoiler_label_does_not_flip_english_content_to_to_en(
         assert [(html_mode, to_chinese) for _t, html_mode, to_chinese in seen] == [
             (True, True)
         ]
+        assert message.replies == [("漂泊者遇见今汐。", "HTML", 4040 + index)]
 
 
 def test_channel_version_tag_without_content_is_skipped(
