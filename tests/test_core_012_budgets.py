@@ -180,15 +180,9 @@ def test_tr_rich_html_auto_fallback_capped_at_two_calls(monkeypatch, sample_db) 
         payload = json.loads(request.content)
         seen.append(payload)
         if len(seen) == 1:
-            # Call 1 (HTML) keeps the TERM lock placeholders but drops the HTML
-            # markup placeholders, so locked.restore() passes and
-            # protected.restore() raises html_integrity -> plain fallback via
-            # try_consume_html_fallback(). Dropping the TERM placeholders too
-            # would instead spend the single corrective call on Core's
-            # missing_placeholder repair.
-            user_content = payload["messages"][-1]["content"]
-            term_tokens = re.findall(r"__WUWA_TERM_[0-9a-f]{16}_[0-9]{4}__", user_content)
-            return _mock_chat_completion(f"{term_tokens[0]}今天有很强的{term_tokens[1]}。")
+            # Valid Chinese, missing only the HTML markers. English terms
+            # are soft references, so no term placeholders need restoring.
+            return _mock_chat_completion("云陵谷今天有很强的声骸。")
         # Call 2 (plain fallback under auto/low thinking) times out; the corrective budget is
         # already spent on the HTML->plain fallback, so _retry_without_thinking must NOT make call 3.
         raise httpx.ReadTimeout("timeout", request=request)
@@ -210,8 +204,9 @@ def test_tr_rich_html_auto_fallback_capped_at_two_calls(monkeypatch, sample_db) 
             ),
         )
     )
-    assert len(seen) <= 2
     assert len(seen) == 2
+    assert "__WUWA_HTML_" in seen[0]["messages"][-1]["content"]
+    assert "__WUWA_HTML_" not in seen[1]["messages"][-1]["content"]
     assert seen[1].get("thinking") != {"type": "disabled"}
     assert reply.text == TRANSLATION_UNAVAILABLE_NOTICE
     assert reply.parse_mode is None
@@ -222,16 +217,7 @@ def test_tr_rich_html_auto_fallback_capped_at_two_calls(monkeypatch, sample_db) 
     def recover_handler(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content)
         seen_recover.append(payload)
-        if len(seen_recover) == 1:
-            # Keep the TERM lock placeholders and drop only the HTML markup
-            # placeholders, so the failure is html_integrity (plain fallback),
-            # not missing_placeholder (Core's bounded corrective repair).
-            user_content = payload["messages"][-1]["content"]
-            term_tokens = re.findall(r"__WUWA_TERM_[0-9a-f]{16}_[0-9]{4}__", user_content)
-            return _mock_chat_completion(f"{term_tokens[0]}今天有很强的{term_tokens[1]}。")
-        user_content = payload["messages"][-1]["content"]
-        term_tokens = re.findall(r"__WUWA_TERM_[0-9a-f]{16}_[0-9]{4}__", user_content)
-        return _mock_chat_completion(f"{term_tokens[0]}今天有很强的{term_tokens[1]}。")
+        return _mock_chat_completion("云陵谷今天有很强的声骸。")
 
     recover_translator = SentenceTranslator(
         sample_db,
@@ -250,6 +236,8 @@ def test_tr_rich_html_auto_fallback_capped_at_two_calls(monkeypatch, sample_db) 
         )
     )
     assert len(seen_recover) == 2
+    assert "__WUWA_HTML_" in seen_recover[0]["messages"][-1]["content"]
+    assert "__WUWA_HTML_" not in seen_recover[1]["messages"][-1]["content"]
     assert ok_reply.parse_mode is None
     assert "云陵谷今天有很强的声骸。" in ok_reply.text
 
@@ -265,7 +253,7 @@ def test_channel_plain_single_segment_auto_never_blows_admission(monkeypatch, sa
         # must suppress that retry so ChannelRuntime.reserve(1) is never blown.
         raise httpx.ReadTimeout("timeout", request=request)
 
-    update, message = _channel_update(text="Gorges of Spirits has strong Echo today.")
+    update, message = _channel_update(text="Gorges of Spirits has strong Echo today.", text_html="")
     context = _channel_context(sample_db, timeout_handler, calls_per_minute=1)
     asyncio.run(channel_post_handler(update, context))
 
@@ -279,21 +267,18 @@ def test_channel_plain_single_segment_auto_never_blows_admission(monkeypatch, sa
     def ok_handler(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content)
         ok_seen.append(payload)
-        user_content = payload["messages"][-1]["content"]
-        term_tokens = re.findall(r"__WUWA_TERM_[0-9a-f]{16}_[0-9]{4}__", user_content)
-        return _mock_chat_completion(f"{term_tokens[0]}今天有很强的{term_tokens[1]}。")
+        return _mock_chat_completion("云陵谷今天有很强的声骸。")
 
     ok_update, ok_message = _channel_update(
         text="Gorges of Spirits has strong Echo today.",
+        text_html="",
         message_id=4002,
     )
     ok_context = _channel_context(sample_db, ok_handler, calls_per_minute=1)
     asyncio.run(channel_post_handler(ok_update, ok_context))
 
     assert len(ok_seen) == 1
-    assert len(ok_message.replies) == 1
-    assert "云陵谷" in ok_message.replies[0][0]
-    assert "声骸" in ok_message.replies[0][0]
+    assert ok_message.replies == [("云陵谷今天有很强的声骸。", None, 4002)]
 
 
 def test_channel_html_auto_fallback_capped_at_two_calls(monkeypatch, sample_db) -> None:
@@ -305,7 +290,7 @@ def test_channel_html_auto_fallback_capped_at_two_calls(monkeypatch, sample_db) 
 
     def broken_handler_one(request: httpx.Request) -> httpx.Response:
         seen_one_broken.append(json.loads(request.content))
-        return _mock_chat_completion("broken without html or term placeholders")
+        return _mock_chat_completion("云陵谷今天有很强的声骸。")
 
     update1a, msg1a = _channel_update(
         text="Gorges of Spirits has strong Echo today.",
@@ -341,7 +326,7 @@ def test_channel_html_auto_fallback_capped_at_two_calls(monkeypatch, sample_db) 
     def html_then_timeout_handler(request: httpx.Request) -> httpx.Response:
         seen_two.append(json.loads(request.content))
         if len(seen_two) == 1:
-            return _mock_chat_completion("broken without html or term placeholders")
+            return _mock_chat_completion("云陵谷今天有很强的声骸。")
         raise httpx.ReadTimeout("timeout", request=request)
 
     update2, msg2 = _channel_update(
@@ -361,7 +346,7 @@ def test_channel_long_split_post_with_html_disables_corrective_calls(
     monkeypatch, sample_db
 ) -> None:
     _configure_llm(monkeypatch)
-    # Build > LLM_INPUT_CHAR_LIMIT text in 2 chunks where chunk 1 hard-locks "Gorges of Spirits".
+    # Build > LLM_INPUT_CHAR_LIMIT text in 2 chunks where chunk 1 contains "Gorges of Spirits".
     filler = "a " * ((LLM_INPUT_CHAR_LIMIT - 40) // 2)
     first_line = f"Gorges of Spirits is peaceful today. {filler}".strip()
     second_line = "Echo resonance looks steady across every zone."
@@ -396,18 +381,14 @@ def test_channel_long_split_post_with_html_disables_corrective_calls(
         payload = json.loads(request.content)
         seen_ok.append(payload)
         user_content = payload["messages"][-1]["content"]
-        term_tokens = re.findall(r"__WUWA_TERM_[0-9a-f]{16}_[0-9]{4}__", user_content)
-        html_tokens = re.findall(r"__WUWA_HTML_[0-9a-f]{16}_[0-9]{4}__", user_content)
+        html_tokens = re.findall(r"__WUWA_HTML_[0-9a-f]{16}_[0-9]{4,}__", user_content)
         if len(html_tokens) == 2:
-            return _mock_chat_completion(
-                f"{html_tokens[0]}{term_tokens[0]}状态稳定。{html_tokens[1]}"
-            )
-        if len(html_tokens) == 4:
-            return _mock_chat_completion(
-                f"{html_tokens[0]}续段{html_tokens[1]}\n"
-                f"{html_tokens[2]}{term_tokens[0]}状态稳定。{html_tokens[3]}"
-            )
-        return _mock_chat_completion(f"{term_tokens[0]}状态稳定。")
+            return _mock_chat_completion(f"{html_tokens[0]}云陵谷状态稳定。{html_tokens[1]}")
+        assert len(html_tokens) == 4
+        return _mock_chat_completion(
+            f"{html_tokens[0]}续段{html_tokens[1]}\n"
+            f"{html_tokens[2]}声骸状态稳定。{html_tokens[3]}"
+        )
 
     update_ok, msg_ok = _channel_update(
         text=plain,
@@ -419,7 +400,8 @@ def test_channel_long_split_post_with_html_disables_corrective_calls(
 
     assert len(seen_ok) == 2
     assert len(msg_ok.replies) == 1
-    reply_text, reply_mode, _reply_to = msg_ok.replies[0]
+    reply_text, reply_mode, reply_to = msg_ok.replies[0]
+    assert reply_to == 4202
     assert reply_mode == "HTML"
     assert "<b>云陵谷状态稳定。</b>" in reply_text
     assert "<i>声骸状态稳定。</i>" in reply_text
