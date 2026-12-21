@@ -1,6 +1,6 @@
 # Core contract: channel auto-translation, `/tr`, and `/review`
 
-This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (pinned to Core `0.32.1`, commit `50507999`, ADR 0018, 0019, and 0022, `docs/segmentation-v1.md`, `contracts/semantic-review-v1/`). Runtime startup checks the semantic version range plus runtime capability probing (`core_compat.py`) instead of rejecting newer compatible `0.x` Core releases; local mode also accepts the terms database schema Core `0.32.1` writes (`3`) and the legacy schema `2` it still serves for Chinese/English lookups. Service-consumption mode (`core_backend.py`, `HttpCoreBackend`) negotiates optional capabilities via `GET /v1/capabilities` without modifying `GET /v1/meta`'s exact-key contract.
+This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (pinned to Core `0.32.2`, commit `2b0ebca3`, ADR 0018, 0019, and 0022, `docs/segmentation-v1.md`, `contracts/semantic-review-v1/`). Runtime startup checks the semantic version range plus runtime capability probing (`core_compat.py`) instead of rejecting newer compatible `0.x` Core releases; local mode also accepts the terms database schema Core `0.32.2` writes (`3`) and the legacy schema `2` it still serves for Chinese/English lookups. Service-consumption mode (`core_backend.py`, `HttpCoreBackend`) negotiates optional capabilities via `GET /v1/capabilities` without modifying `GET /v1/meta`'s exact-key contract.
 
 ## What the adapter uses
 
@@ -37,7 +37,7 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (pinne
   `review-v2` share the same matcher helper. v11 adds the opt-in
   `ambiguous-mention-v1` `review-v2` feature on top: a one-character resonator
   name the matcher could not settle but whose surrounding source gives enough
-  evidence comes back as a `not_evaluated` finding. Core `0.32.1` `review-v2`
+  evidence comes back as a `not_evaluated` finding. Core `0.32.2` `review-v2`
   also recognizes native `zh-Hant` surfaces on both source and target sides
   with canonical `(zh, en)` candidates, keeping the existing longest-match,
   multi-sense and ordinary-word exclusions (a Traditional spelling shared by
@@ -52,14 +52,14 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (pinne
   slot across HTML-to-plain fallback, timeout fallback, and paragraph repair),
   so opt-in `WUWATERM_TRANSLATION_THINKING_EN_ZH=auto` cannot trigger a 3-call
   blowup; from Core `0.24.0` both directions default to thinking `disabled`
-  (`G4`, unchanged in `0.32.1`), so `auto` is opt-in only. Core `0.32.0`
+  (`G4`, unchanged in `0.32.2`), so `auto` is opt-in only. Core `0.32.0`
   fixed the G4 translation policy: official `en->zh` terms are always soft
   references and the deterministic post-verify repair always judges the
   request's own term evidence; the `WUWATERM_TRANSLATION_EN_ZH_SOFT_ALL=off`
   and `WUWATERM_TRANSLATION_POST_VERIFY_REPAIR=off` rollback switches and the
   retired `en_zh_soft_all` / `post_verify_repair` constructor arguments are
   removed.
-- Translation and review term references (Core `0.32.1`): Core applies
+- Translation and review term references (Core `0.32.2`): Core applies
   official references per occurrence from local sentence and clause context,
   rejects a corrective retry that overwrites a preserved out-of-domain name or
   adds an official translation for it, and keeps mixed-context review
@@ -68,8 +68,10 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (pinne
   inapplicable ones), preserve known and user-specified names and explicit
   aliases, and may translate unknown names naturally or keep them. Pure HTTP
   mode receives this behavior from the remote Core service; the embedded
-  fallback receives it from the pinned Core runtime. Position-scoped uncertain
-  name references (`My-Denia/WuwaTerm#642`) are not part of Core `0.32.1`.
+  fallback receives it from the pinned Core runtime. For uncertain Latin-script names,
+  Core offers the official translation as an optional hint for that occurrence
+  and rejects term retries that overwrite a preserved name there. Ambiguous
+  knowledge-base references require local context in translation prompts.
 - Linked-channel posts (`channel.py`): `channel_post_handler` aligns an outer
   `OperationExecutionBudget` with `ChannelRuntime.reserve(...)` (`allow_plain_fallback`
   gated on `len(plain) <= LLM_INPUT_CHAR_LIMIT` for short posts, and at most one
@@ -95,7 +97,7 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (pinne
   `<tg-time unix="..." format="...">` (validated Bot API 10.0 format tokens),
   and normalizes PTB 22.8's `<pre><code class="{language}">` to Telegram Bot
   API's `<pre><code class="language-{language}">` on input and delivery.
-- Both embedded and HTTP translation use the local Core 0.32.1 helper
+- Both embedded and HTTP translation use the local Core 0.32.2 helper
   `strip_telegram_wrapper_noise(value, preserve_source=True)` on plain text.
   It removes screenshot markers and tidies whitespace at the removal sites,
   preserving full-width spelling, punctuation and unrelated blank lines.
