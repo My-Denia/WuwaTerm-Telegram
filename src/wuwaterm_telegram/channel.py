@@ -139,6 +139,7 @@ RECOVERABLE_CHANNEL_REASONS = frozenset(
     {
         "queue_full",
         "llm_budget",
+        "operation_budget",
         "timeout",
         "rate_limit",
         "upstream",
