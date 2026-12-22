@@ -1619,10 +1619,9 @@ async def _send_kb_lookup(
     if backend is None:
         await reply_to_user(update, KB_LOOKUP_UNAVAILABLE_NOTICE)
         return
-    localized = ()
-    terms = ()
+    text: str | None = None
+    parse_mode: str | None = None
     terms_checked = len(query) <= HTTP_TERM_QUERY_MAX_CHARS
-    terms_failed = False
     inspect_lookup = getattr(backend, "inspect_knowledge", None)
     if terms_checked and callable(inspect_lookup):
         inspect = None
@@ -1633,62 +1632,53 @@ async def _send_kb_lookup(
             # endpoints below still answer exactly as they did before.
             LOGGER.info("kb inspect lookup failed code=%s", exc.code)
         if inspect is not None:
-            if not await _passes_delivery_gate(update, context):
-                LOGGER.info(
-                    "kb reply skipped: authorization changed before delivery "
-                    "chat=%s",
-                    redact_id(chat_id_for(update)),
-                )
-                return
             text, parse_mode = format_inspect_reply(query, inspect)
-            await reply_to_user(
-                update,
-                text,
-                parse_mode=parse_mode,
-                retry_gate=lambda: _passes_delivery_gate(update, context),
-            )
-            return
-    if terms_checked:
+    if text is None:
+        localized = ()
+        terms = ()
+        terms_failed = False
+        if terms_checked:
+            try:
+                localized = await backend.lookup_localized_terms(
+                    query, source_lang=detect_source_lang(query)
+                )
+            except CoreBackendError as exc:
+                # Localized surfaces are an enhancement; zh/en lookup still runs.
+                LOGGER.info("kb localized lookup failed code=%s", exc.code)
+                localized = ()
+            try:
+                terms = await backend.lookup_terms(query)
+            except CoreBackendError as exc:
+                LOGGER.info("kb term lookup failed code=%s", exc.code)
+                terms_failed = True
+        knowledge: CoreKnowledgeResult | None
         try:
-            localized = await backend.lookup_localized_terms(
-                query, source_lang=detect_source_lang(query)
+            knowledge = await backend.query_knowledge(query, top_k=3)
+        except CoreBackendError as exc:
+            LOGGER.info("kb knowledge lookup failed code=%s", exc.code)
+            knowledge = None
+        if knowledge is None and (terms_failed or not terms_checked):
+            # Nothing was checked that could justify a result, so say the
+            # lookup failed rather than implying the term is absent.
+            text = KB_LOOKUP_UNAVAILABLE_NOTICE
+        else:
+            text, parse_mode = format_kb_reply(
+                query,
+                localized=localized,
+                terms=terms,
+                knowledge=knowledge,
+                terms_checked=terms_checked,
+                terms_failed=terms_failed,
             )
-        except CoreBackendError as exc:
-            # Localized surfaces are an enhancement; zh/en lookup still runs.
-            LOGGER.info("kb localized lookup failed code=%s", exc.code)
-            localized = ()
-        try:
-            terms = await backend.lookup_terms(query)
-        except CoreBackendError as exc:
-            LOGGER.info("kb term lookup failed code=%s", exc.code)
-            terms_failed = True
-    knowledge: CoreKnowledgeResult | None
-    try:
-        knowledge = await backend.query_knowledge(query, top_k=3)
-    except CoreBackendError as exc:
-        LOGGER.info("kb knowledge lookup failed code=%s", exc.code)
-        knowledge = None
     # A slow backend or a flood-wait can outlive a /revoke or /public off:
-    # re-check silently before delivering anything after the lookups.
+    # re-check silently before delivering anything, and again before any
+    # flood-wait retry inside reply_to_user.
     if not await _passes_delivery_gate(update, context):
         LOGGER.info(
             "kb reply skipped: authorization changed before delivery chat=%s",
             redact_id(chat_id_for(update)),
         )
         return
-    if knowledge is None and (terms_failed or not terms_checked):
-        # Nothing was checked that could justify a result, so say the lookup
-        # failed rather than implying the term is absent.
-        await reply_to_user(update, KB_LOOKUP_UNAVAILABLE_NOTICE)
-        return
-    text, parse_mode = format_kb_reply(
-        query,
-        localized=localized,
-        terms=terms,
-        knowledge=knowledge,
-        terms_checked=terms_checked,
-        terms_failed=terms_failed,
-    )
     await reply_to_user(
         update,
         text,

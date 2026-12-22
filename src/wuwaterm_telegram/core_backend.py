@@ -426,7 +426,6 @@ class CoreInspectExample:
 
     zh: str
     en: str
-    match_kind: str = ""
 
 
 @dataclass(frozen=True)
@@ -440,9 +439,7 @@ class CoreKnowledgeInspect:
     an unavailable base is never rendered as "not recorded".
     """
 
-    surface: str
     provenance: str | None
-    provenance_reason: str
     knowledge_status: str
     official: CoreLocalizedTerm | None = None
     dossiers: tuple[CoreInspectDossier, ...] = ()
@@ -956,183 +953,202 @@ def _local_knowledge_inspect() -> Callable[..., object] | None:
     return inspect if callable(inspect) else None
 
 
-def _inspect_official(
-    zh: object, en: object, ja: object, ko: object, category: object
-) -> CoreLocalizedTerm | None:
-    zh_text = str(zh or "")
-    en_text = str(en or "")
-    if not (zh_text or en_text):
+class _InspectFields(Protocol):
+    """One inspect payload, read the same way from Core objects or JSON."""
+
+    def text(self, name: str, default: str = "") -> str: ...
+
+    def optional_text(self, name: str) -> str | None: ...
+
+    def count(self, name: str) -> int: ...
+
+    def flag(self, name: str) -> bool: ...
+
+    def nested(self, name: str) -> "_InspectFields | None": ...
+
+    def items(self, name: str) -> tuple["_InspectFields", ...]: ...
+
+
+class _CoreInspectFields:
+    """Trusted in-process Core dataclass attributes."""
+
+    def __init__(self, value: object) -> None:
+        self._value = value
+
+    def text(self, name: str, default: str = "") -> str:
+        value = getattr(self._value, name, default)
+        if value is None:
+            return default
+        return value if isinstance(value, str) else str(value)
+
+    def optional_text(self, name: str) -> str | None:
+        return _optional_surface(getattr(self._value, name, None))
+
+    def count(self, name: str) -> int:
+        return int(getattr(self._value, name, 0) or 0)
+
+    def flag(self, name: str) -> bool:
+        return bool(getattr(self._value, name, False))
+
+    def nested(self, name: str) -> "_CoreInspectFields | None":
+        value = getattr(self._value, name, None)
+        return None if value is None else _CoreInspectFields(value)
+
+    def items(self, name: str) -> tuple["_CoreInspectFields", ...]:
+        return tuple(
+            _CoreInspectFields(item) for item in getattr(self._value, name, ()) or ()
+        )
+
+
+class _WireInspectFields:
+    """Published JSON shape, with every field type checked explicitly.
+
+    A wrong type is a malformed response (``invalid_response``), never a
+    silently coerced string, number or flag: ``str({})`` or ``bool("false")``
+    would turn a broken server answer into a plausible-looking reply.
+    """
+
+    def __init__(self, data: Mapping[str, Any]) -> None:
+        self._data = data
+
+    def text(self, name: str, default: str = "") -> str:
+        value = self._data.get(name)
+        if value is None:
+            return default
+        if not isinstance(value, str):
+            raise CoreBackendError("invalid_response")
+        return value
+
+    def optional_text(self, name: str) -> str | None:
+        return _optional_surface(self.text(name))
+
+    def count(self, name: str) -> int:
+        value = self._data.get(name)
+        if value is None:
+            return 0
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise CoreBackendError("invalid_response")
+        return value
+
+    def flag(self, name: str) -> bool:
+        value = self._data.get(name)
+        if value is None:
+            return False
+        if not isinstance(value, bool):
+            raise CoreBackendError("invalid_response")
+        return value
+
+    def nested(self, name: str) -> "_WireInspectFields | None":
+        value = self._data.get(name)
+        if value is None:
+            return None
+        if not isinstance(value, Mapping):
+            raise CoreBackendError("invalid_response")
+        return _WireInspectFields(value)
+
+    def items(self, name: str) -> tuple["_WireInspectFields", ...]:
+        value = self._data.get(name)
+        if value is None:
+            return ()
+        if not isinstance(value, list):
+            raise CoreBackendError("invalid_response")
+        entries: list[_WireInspectFields] = []
+        for item in value:
+            if not isinstance(item, Mapping):
+                raise CoreBackendError("invalid_response")
+            entries.append(_WireInspectFields(item))
+        return tuple(entries)
+
+
+def _inspect_official(fields: _InspectFields) -> CoreLocalizedTerm | None:
+    zh = fields.text("zh")
+    en = fields.text("en")
+    if not (zh or en):
         return None
     return CoreLocalizedTerm(
-        zh=zh_text,
-        en=en_text,
-        ja=_optional_surface(ja),
-        ko=_optional_surface(ko),
-        category=str(category or ""),
+        zh=zh,
+        en=en,
+        ja=fields.optional_text("ja"),
+        ko=fields.optional_text("ko"),
+        category=fields.text("category"),
+    )
+
+
+def _inspect_from_fields(source: _InspectFields) -> CoreKnowledgeInspect:
+    """Map one inspect payload into the Telegram display DTO.
+
+    The local Core dataclass and the published HTTP JSON are both read
+    through ``_InspectFields``, so there is exactly one mapping to maintain.
+    """
+    official = source.nested("official")
+    return CoreKnowledgeInspect(
+        provenance=source.optional_text("provenance"),
+        knowledge_status=source.text("knowledge_status", "unavailable"),
+        official=_inspect_official(official) if official is not None else None,
+        dossiers=tuple(
+            CoreInspectDossier(
+                entity_type=entry.text("entity_type"),
+                field_role=entry.text("field_role"),
+                zh=entry.text("zh"),
+                en=entry.text("en"),
+                summary=entry.text("summary"),
+                relations=tuple(
+                    CoreInspectDossierRelation(
+                        relation_type=rel.text("relation_type"),
+                        target=rel.text("target"),
+                        label_zh=rel.text("label_zh"),
+                        label_en=rel.text("label_en"),
+                    )
+                    for rel in entry.items("relations")
+                ),
+            )
+            for entry in source.items("dossiers")
+        ),
+        senses=tuple(
+            CoreInspectSense(
+                surface=entry.text("surface"),
+                en_norm=entry.text("en_norm"),
+                field_role=entry.text("field_role"),
+                occurrence_count=entry.count("occurrence_count"),
+                is_multi_translation=entry.flag("is_multi_translation"),
+                is_multi_role=entry.flag("is_multi_role"),
+            )
+            for entry in source.items("senses")
+        ),
+        phrases=tuple(
+            CoreInspectPhrase(
+                phrase_zh=entry.text("phrase_zh"),
+                phrase_en=entry.text("phrase_en"),
+                support=entry.count("support"),
+            )
+            for entry in source.items("phrases")
+        ),
+        relations=tuple(
+            CoreInspectRelation(
+                relation_type=entry.text("relation_type"),
+                direction=entry.text("direction"),
+                related_zh=entry.text("related_zh"),
+                related_en=entry.text("related_en"),
+            )
+            for entry in source.items("relations")
+        ),
+        examples=tuple(
+            CoreInspectExample(zh=entry.text("zh"), en=entry.text("en"))
+            for entry in source.items("examples")
+        ),
+        examples_available=source.flag("examples_available"),
+        truncated=source.flag("truncated"),
     )
 
 
 def _inspect_from_core(result: object) -> CoreKnowledgeInspect:
     """Map Core's ``KnowledgeInspectResult`` without importing its types."""
-    official_raw = getattr(result, "official", None)
-    official = None
-    if official_raw is not None:
-        official = _inspect_official(
-            getattr(official_raw, "zh", ""),
-            getattr(official_raw, "en", ""),
-            getattr(official_raw, "ja", None),
-            getattr(official_raw, "ko", None),
-            getattr(official_raw, "category", ""),
-        )
-    return CoreKnowledgeInspect(
-        surface=str(getattr(result, "surface", "")),
-        provenance=_optional_surface(getattr(result, "provenance", None)),
-        provenance_reason=str(getattr(result, "provenance_reason", "")),
-        knowledge_status=str(getattr(result, "knowledge_status", "unavailable")),
-        official=official,
-        dossiers=tuple(
-            CoreInspectDossier(
-                entity_type=str(getattr(item, "entity_type", "")),
-                field_role=str(getattr(item, "field_role", "")),
-                zh=str(getattr(item, "zh", "")),
-                en=str(getattr(item, "en", "")),
-                summary=str(getattr(item, "summary", "")),
-                relations=tuple(
-                    CoreInspectDossierRelation(
-                        relation_type=str(getattr(rel, "relation_type", "")),
-                        target=str(getattr(rel, "target", "")),
-                        label_zh=str(getattr(rel, "label_zh", "")),
-                        label_en=str(getattr(rel, "label_en", "")),
-                    )
-                    for rel in getattr(item, "relations", ()) or ()
-                ),
-            )
-            for item in getattr(result, "dossiers", ()) or ()
-        ),
-        senses=tuple(
-            CoreInspectSense(
-                surface=str(getattr(item, "surface", "")),
-                en_norm=str(getattr(item, "en_norm", "")),
-                field_role=str(getattr(item, "field_role", "")),
-                occurrence_count=int(getattr(item, "occurrence_count", 0) or 0),
-                is_multi_translation=bool(
-                    getattr(item, "is_multi_translation", False)
-                ),
-                is_multi_role=bool(getattr(item, "is_multi_role", False)),
-            )
-            for item in getattr(result, "senses", ()) or ()
-        ),
-        phrases=tuple(
-            CoreInspectPhrase(
-                phrase_zh=str(getattr(item, "phrase_zh", "")),
-                phrase_en=str(getattr(item, "phrase_en", "")),
-                support=int(getattr(item, "support", 0) or 0),
-            )
-            for item in getattr(result, "phrases", ()) or ()
-        ),
-        relations=tuple(
-            CoreInspectRelation(
-                relation_type=str(getattr(item, "relation_type", "")),
-                direction=str(getattr(item, "direction", "")),
-                related_zh=str(getattr(item, "related_zh", "")),
-                related_en=str(getattr(item, "related_en", "")),
-            )
-            for item in getattr(result, "relations", ()) or ()
-        ),
-        examples=tuple(
-            CoreInspectExample(
-                zh=str(getattr(item, "zh", "")),
-                en=str(getattr(item, "en", "")),
-                match_kind=str(getattr(item, "match_kind", "")),
-            )
-            for item in getattr(result, "examples", ()) or ()
-        ),
-        examples_available=bool(getattr(result, "examples_available", False)),
-    )
+    return _inspect_from_fields(_CoreInspectFields(result))
 
 
 def _inspect_from_wire(data: Mapping[str, Any]) -> CoreKnowledgeInspect:
     """Map one ``/v1/knowledge/inspect`` body from its published JSON shape."""
-    official_raw = data.get("official")
-    official = None
-    if isinstance(official_raw, Mapping):
-        official = _inspect_official(
-            official_raw.get("zh"),
-            official_raw.get("en"),
-            official_raw.get("ja"),
-            official_raw.get("ko"),
-            official_raw.get("category"),
-        )
-    return CoreKnowledgeInspect(
-        surface=str(data.get("surface", "")),
-        provenance=_optional_surface(data.get("provenance")),
-        provenance_reason=str(data.get("provenance_reason", "")),
-        knowledge_status=str(data.get("knowledge_status", "unavailable")),
-        official=official,
-        dossiers=tuple(
-            CoreInspectDossier(
-                entity_type=str(entry.get("entity_type", "")),
-                field_role=str(entry.get("field_role", "")),
-                zh=str(entry.get("zh", "")),
-                en=str(entry.get("en", "")),
-                summary=str(entry.get("summary", "")),
-                relations=tuple(
-                    CoreInspectDossierRelation(
-                        relation_type=str(rel.get("relation_type", "")),
-                        target=str(rel.get("target", "")),
-                        label_zh=str(rel.get("label_zh", "")),
-                        label_en=str(rel.get("label_en", "")),
-                    )
-                    for rel in entry.get("relations") or ()
-                    if isinstance(rel, Mapping)
-                ),
-            )
-            for entry in data.get("dossiers") or ()
-            if isinstance(entry, Mapping)
-        ),
-        senses=tuple(
-            CoreInspectSense(
-                surface=str(entry.get("surface", "")),
-                en_norm=str(entry.get("en_norm", "")),
-                field_role=str(entry.get("field_role", "")),
-                occurrence_count=int(entry.get("occurrence_count") or 0),
-                is_multi_translation=bool(entry.get("is_multi_translation", False)),
-                is_multi_role=bool(entry.get("is_multi_role", False)),
-            )
-            for entry in data.get("senses") or ()
-            if isinstance(entry, Mapping)
-        ),
-        phrases=tuple(
-            CoreInspectPhrase(
-                phrase_zh=str(entry.get("phrase_zh", "")),
-                phrase_en=str(entry.get("phrase_en", "")),
-                support=int(entry.get("support") or 0),
-            )
-            for entry in data.get("phrases") or ()
-            if isinstance(entry, Mapping)
-        ),
-        relations=tuple(
-            CoreInspectRelation(
-                relation_type=str(entry.get("relation_type", "")),
-                direction=str(entry.get("direction", "")),
-                related_zh=str(entry.get("related_zh", "")),
-                related_en=str(entry.get("related_en", "")),
-            )
-            for entry in data.get("relations") or ()
-            if isinstance(entry, Mapping)
-        ),
-        examples=tuple(
-            CoreInspectExample(
-                zh=str(entry.get("zh", "")),
-                en=str(entry.get("en", "")),
-                match_kind=str(entry.get("match_kind", "")),
-            )
-            for entry in data.get("examples") or ()
-            if isinstance(entry, Mapping)
-        ),
-        examples_available=bool(data.get("examples_available", False)),
-        truncated=bool(data.get("truncated", False)),
-    )
+    return _inspect_from_fields(_WireInspectFields(data))
 
 
 _T = TypeVar("_T")

@@ -295,9 +295,7 @@ def _inspect(**overrides):
     from wuwaterm_telegram.core_backend import CoreKnowledgeInspect
 
     fields = dict(
-        surface="声骸",
         provenance="official_confirmed",
-        provenance_reason="Exact match in official terms dictionary.",
         knowledge_status="available",
     )
     fields.update(overrides)
@@ -350,7 +348,7 @@ def test_inspect_official_entry_renders_title_four_languages_and_details():
         relations=(
             CoreInspectRelation("member_of", "outgoing", "瑝珑", "Huanglong"),
         ),
-        examples=(CoreInspectExample("这片声骸很强。", "This Echo is strong.", "exact"),),
+        examples=(CoreInspectExample("这片声骸很强。", "This Echo is strong."),),
         examples_available=True,
     )
 
@@ -369,46 +367,49 @@ def test_inspect_official_entry_renders_title_four_languages_and_details():
     assert validate_telegram_html(text)
 
 
-def test_inspect_corpus_free_says_examples_are_missing_not_term_absent():
+@pytest.mark.parametrize(
+    "provenance,status,shown,hidden",
+    [
+        # Core said the term is unrecorded and the base has no examples.
+        (
+            "unrecorded_model",
+            "corpus_free",
+            ("未收录", "没有可用的双语例句"),
+            (),
+        ),
+        # An unavailable base is never rendered as "not recorded".
+        (
+            None,
+            "unavailable",
+            ("知识库暂不可用", "知识库不可用"),
+            ("未收录",),
+        ),
+        (
+            "retrieval_candidate",
+            "available",
+            ("检索候选",),
+            ("未收录",),
+        ),
+    ],
+)
+def test_inspect_provenance_and_status_matrix(provenance, status, shown, hidden):
     from wuwaterm_telegram.core_backend import CoreLocalizedTerm
     from wuwaterm_telegram.term_lookup import format_inspect_reply
 
     text, _ = format_inspect_reply(
         "声骸",
         _inspect(
-            provenance="unrecorded_model",
-            knowledge_status="corpus_free",
+            provenance=provenance,
+            knowledge_status=status,
             official=CoreLocalizedTerm(zh="声骸", en="Echo"),
         ),
     )
 
-    assert "没有可用的双语例句" in text
-    assert "未收录" in text  # Core said the term is unrecorded
+    for fragment in shown:
+        assert fragment in text
+    for fragment in hidden:
+        assert fragment not in text
     assert validate_telegram_html(text)
-
-
-def test_inspect_unavailable_is_never_rendered_as_not_recorded():
-    from wuwaterm_telegram.term_lookup import format_inspect_reply
-
-    text, _ = format_inspect_reply(
-        "qqqqzzzz",
-        _inspect(provenance=None, knowledge_status="unavailable"),
-    )
-
-    assert "知识库暂不可用" in text
-    assert "未收录" not in text
-    assert "知识库不可用" in text
-
-
-def test_inspect_retrieval_candidate_title():
-    from wuwaterm_telegram.term_lookup import format_inspect_reply
-
-    text, _ = format_inspect_reply(
-        "今汐", _inspect(provenance="retrieval_candidate")
-    )
-
-    assert "检索候选" in text
-    assert "未收录" not in text
 
 
 def test_inspect_truncated_notes_omission():
@@ -464,7 +465,7 @@ def test_inspect_sections_are_escaped_and_budgeted_under_one_message():
             CoreInspectRelation("<r>", "incoming", "<z>", "<en>") for _ in range(6)
         ),
         examples=tuple(
-            CoreInspectExample(long_text, long_text, "<kind>") for _ in range(4)
+            CoreInspectExample(long_text, long_text) for _ in range(4)
         ),
         examples_available=True,
         truncated=True,
