@@ -58,7 +58,12 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (minim
   request's own term evidence; the `WUWATERM_TRANSLATION_EN_ZH_SOFT_ALL=off`
   and `WUWATERM_TRANSLATION_POST_VERIFY_REPAIR=off` rollback switches and the
   retired `en_zh_soft_all` / `post_verify_repair` constructor arguments are
-  removed.
+  removed. Core `0.33.0` (`My-Denia/WuwaTerm#680`) narrows the automatic
+  corrective retry to required-term omissions, a missing paragraph/segment,
+  empty output and markup/placeholder defects: number and line-count
+  differences, a pure soft `preferred` reference and a paragraph count that is
+  not a missing paragraph no longer start an automatic rewrite, so an
+  `en->zh` answer is not re-run for a preferred reference alone.
 - Long interactive translations (`bot.py`, `_LongTextProgress`): when a `/tr`
   input segments into two or more pieces, one placeholder is sent on the
   first segment and edited at most once every 1.5 s, then deleted when the
@@ -105,9 +110,11 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (minim
   (`未收录`). One field-reader protocol maps both the local Core dataclass and
   the published inspect JSON into the same bounded DTO; the wire reader
   rejects a wrong field type as `invalid_response` instead of coercing it,
-  and the DTO keeps only the fields the reply renders (localized surfaces,
-  ranked candidates, dossiers, senses, phrases, relations, examples and
-  provenance). The reply distinguishes official-confirmed,
+  and the DTO keeps only the fields the reply renders (official surfaces,
+  dossiers, senses, phrases, relations, examples, availability flags and
+  provenance). Ranked dictionary candidates come from the fallback reply
+  (`lookup_localized_terms` / `lookup_terms` match kinds and reasons), not from
+  the inspect answer. The reply distinguishes official-confirmed,
   retrieval-candidate and unrecorded-model provenance and is assembled under
   a UTF-16 budget.
 - HTTP upstream errors (`core_backend.py`): `_extract_error_code` propagates a
