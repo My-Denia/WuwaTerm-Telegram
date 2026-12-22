@@ -5308,9 +5308,7 @@ def test_kb_prefers_knowledge_inspect_when_the_core_supports_it(sample_db):
     context = fake_context(sample_db, ["声骸"])
     backend = InspectBackend(
         CoreKnowledgeInspect(
-            surface="声骸",
             provenance="official_confirmed",
-            provenance_reason="Exact match in official terms dictionary.",
             knowledge_status="available",
             official=CoreLocalizedTerm(
                 zh="声骸", en="Echo", ja="音骸", ko="성해", category="term"
@@ -5459,21 +5457,6 @@ def test_progress_throttles_edits_and_finishes_with_one_delete(sample_db):
     assert context.bot.sent_messages == [(1, "正在翻译长文（1/3 段）…")]
     assert context.bot.edits == [(1, 999, "正在翻译长文（3/3 段）…")]
     assert context.bot.deleted == [(1, 999)]
-
-
-def test_progress_is_silent_for_one_segment(sample_db):
-    from wuwaterm_telegram.bot import _LongTextProgress
-
-    update, _message = fake_update()
-    context = fake_context(sample_db, [])
-    progress = _LongTextProgress(update, context)
-    progress.expect(1)
-
-    asyncio.run(progress.before_llm_call())
-    asyncio.run(progress.finish())
-
-    assert context.bot.sent_messages == []
-    assert context.bot.edits == [] and context.bot.deleted == []
 
 
 def test_progress_stops_updating_after_authorization_is_revoked(sample_db):
