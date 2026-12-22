@@ -5518,3 +5518,17 @@ def test_progress_replaces_the_placeholder_when_delete_fails(sample_db):
     # No "translating" orphan survives a failed delete.
     assert context.bot.deleted == []
     assert context.bot.edits == [(1, 999, "（翻译完成）")]
+
+
+def test_long_text_segment_total_mirrors_each_backend_window():
+    from wuwaterm_telegram.bot import _long_text_segment_total
+
+    # A short request is one call on both paths.
+    assert _long_text_segment_total("short", http=True) == 0
+    assert _long_text_segment_total("short", http=False) == 0
+    # The HTTP path slices at the cross-end 1800-unit limit.
+    assert _long_text_segment_total("A" * 2500, http=True) == 2
+    # The embedded pipeline slices at its wider long-text window, so a long
+    # text can still be one segment (and then sends no progress at all).
+    assert _long_text_segment_total("A" * 2001, http=False) == 1
+    assert _long_text_segment_total("A" * 5000, http=False) == 2

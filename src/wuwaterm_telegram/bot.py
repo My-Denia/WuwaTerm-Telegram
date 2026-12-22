@@ -1725,8 +1725,10 @@ class _LongTextProgress:
     One placeholder is sent on the first segment and edited at most once per
     interval. Every Telegram call is optional: a flood wait, a failed edit or a
     revoked authorization drops that update and never touches the translation
-    itself. ``finish`` removes the placeholder so no "translating" message
-    outlives the answer; one segment sends nothing at all.
+    itself. The count follows Core's call guard, so a corrective retry can
+    advance it early; it is clamped to the total. ``finish`` removes the
+    placeholder so no "translating" message outlives the answer; one segment
+    sends nothing at all.
     """
 
     def __init__(
