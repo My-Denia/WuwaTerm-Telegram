@@ -265,6 +265,15 @@ def verify_core_compatibility() -> None:
             "error_code_for_llm_reason",
             "llm_configured",
             "translate_request_async",
+            # /kb term and knowledge lookup (read-only, no model call).
+            "KnowledgeRuntime",
+            "KnowledgeUnavailableError",
+            "LocalizedTermsUnavailableError",
+            "build_knowledge_runtime",
+            "lookup_localized_term_candidates",
+            "lookup_localized_terms",
+            "lookup_terms",
+            "query_domain_knowledge",
         )
         for name in required:
             getattr(app, name)

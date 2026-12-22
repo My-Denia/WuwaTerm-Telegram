@@ -25,6 +25,7 @@ from wuwaterm_telegram.core_backend import (
     CAP_TRANSLATION_CONTEXT,
     CAPABILITY_TOKEN_RE,
     CoreBackendError,
+    CoreLocalizedTerm,
     HttpCoreBackend,
     HttpReviewBackend,
     LocalCoreBackend,
@@ -1970,3 +1971,217 @@ def test_http_backend_cancelled_probe_cleanup_does_not_clobber_newer_probe_times
             await backend.aclose()
 
     asyncio.run(exercise())
+
+
+# --- term, localized term and knowledge lookup surfaces ----------------------
+
+
+def test_http_localized_term_lookup_sends_typed_language_and_candidates_mode():
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        assert request.url.path == "/v1/terms/localized"
+        return httpx.Response(
+            200,
+            json={
+                "query": "Echo",
+                "source_lang": "en",
+                "matches": [
+                    {
+                        "zh": "声骸",
+                        "en": "Echo",
+                        "ja": "音骸",
+                        "ko": "성해",
+                        "category": "term",
+                        "match_kind": "exact",
+                    },
+                    {
+                        "zh": "残响",
+                        "en": "Echoing",
+                        "ja": None,
+                        "ko": None,
+                        "category": "term",
+                        "match_kind": "prefix",
+                    },
+                ],
+                "request_id": "req-loc-1",
+            },
+        )
+
+    async def exercise():
+        backend = HttpCoreBackend(
+            "http://127.0.0.1:8000", transport=httpx.MockTransport(handler)
+        )
+        try:
+            return await backend.lookup_localized_terms(" Echo ", source_lang="en")
+        finally:
+            await backend.aclose()
+
+    terms = asyncio.run(exercise())
+
+    params = seen[0].url.params
+    assert params["q"] == "Echo"
+    assert params["source_lang"] == "en"
+    assert params["match"] == "candidates"
+    assert params["limit"] == "5"
+    assert terms[0] == CoreLocalizedTerm(
+        zh="声骸", en="Echo", ja="音骸", ko="성해", category="term", match_kind="exact"
+    )
+    assert terms[1].ja is None and terms[1].match_kind == "prefix"
+
+
+def test_http_localized_term_lookup_is_empty_when_unavailable_or_unknown():
+    codes = iter(
+        [
+            httpx.Response(503, json={"error": {"code": "localized_terms_unavailable"}}),
+            httpx.Response(404, json={"error": {"code": "not_found"}}),
+        ]
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/terms/localized"
+        return next(codes)
+
+    async def exercise():
+        backend = HttpCoreBackend(
+            "http://127.0.0.1:8000", transport=httpx.MockTransport(handler)
+        )
+        try:
+            first = await backend.lookup_localized_terms("Echo", source_lang="en")
+            second = await backend.lookup_localized_terms("Echo", source_lang="en")
+        finally:
+            await backend.aclose()
+        return first, second
+
+    first, second = asyncio.run(exercise())
+    # Neither "no localization table" nor "old Core without the route" is an
+    # error: zh/en term lookup still answers.
+    assert first == [] and second == []
+
+
+def test_http_knowledge_query_maps_hits_and_reports_unavailable():
+    responses = iter(
+        [
+            httpx.Response(
+                200,
+                json={
+                    "request_id": "req-kb-1",
+                    "knowledge_revision": "a" * 64,
+                    "mode_used": "lexical",
+                    "source_provenance": {
+                        "source_profile": None,
+                        "source_commit": None,
+                        "source_game_version": None,
+                        "source_resource_version": None,
+                        "source_changelist": None,
+                        "terms_db_revision": "b" * 64,
+                    },
+                    "hits": [
+                        {
+                            "entity_id": "e1",
+                            "source_surface": "声骸",
+                            "zh": "声骸",
+                            "en": "Echo",
+                            "entity_type": "mechanic",
+                            "trust_tier": "official",
+                            "retrieval_channel": "lexical_alias",
+                            "score": 12.5,
+                            "context_gloss": "Equippable echo.",
+                            "source_file": "data/echoes.json",
+                            "source_id": "s1",
+                            "match_reason": {
+                                "primary_channel": "lexical_alias",
+                                "channels": ["lexical_alias"],
+                                "evidence_kind": "surface",
+                                "matched_spans": [{"start": 0, "end": 2}],
+                                "graph_boosted": False,
+                                "anchor_entity_ids": [],
+                            },
+                            "contexts": [
+                                {
+                                    "context_kind": "lore",
+                                    "source_file": "data/echoes.json",
+                                    "text_key": "k1",
+                                    "zh_text": "装备声骸",
+                                    "en_text": "Equip echoes",
+                                    "truncated": False,
+                                }
+                            ],
+                            "relations": [
+                                {
+                                    "relation_type": "equips",
+                                    "direction": "outgoing",
+                                    "related_entity_id": "e2",
+                                    "related_zh": "今汐",
+                                    "related_en": "Jinhsi",
+                                    "source_file": "data/echoes.json",
+                                    "evidence_key": "ev1",
+                                }
+                            ],
+                            "lock_eligible": False,
+                        }
+                    ],
+                    "abstained": False,
+                    "decision_reason": "matched",
+                },
+            ),
+            httpx.Response(404, json={"error": {"code": "not_found"}}),
+            httpx.Response(503, json={"error": {"code": "knowledge_unavailable"}}),
+        ]
+    )
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/knowledge/query"
+        assert request.method == "POST"
+        bodies.append(json.loads(request.content))
+        return next(responses)
+
+    async def exercise():
+        backend = HttpCoreBackend(
+            "http://127.0.0.1:8000", transport=httpx.MockTransport(handler)
+        )
+        try:
+            matched = await backend.query_knowledge("声骸", top_k=3)
+            old_core = await backend.query_knowledge("声骸", top_k=3)
+            no_kb = await backend.query_knowledge("声骸", top_k=3)
+        finally:
+            await backend.aclose()
+        return matched, old_core, no_kb
+
+    matched, old_core, no_kb = asyncio.run(exercise())
+
+    assert bodies[0] == {"query": "声骸", "top_k": 3, "mode": "lexical"}
+    assert matched.available is True and matched.abstained is False
+    hit = matched.hits[0]
+    assert (hit.zh, hit.en, hit.entity_type) == ("声骸", "Echo", "mechanic")
+    assert hit.contexts[0].zh == "装备声骸"
+    assert hit.relations[0].zh == "今汐" and hit.relations[0].direction == "outgoing"
+    # An old Core (no route) and a Core without a knowledge DB are both
+    # "unavailable", never an empty "not found".
+    assert old_core.available is False and old_core.hits == ()
+    assert no_kb.available is False and no_kb.hits == ()
+
+
+def test_local_backend_term_lookup_and_knowledge_availability(sample_db):
+    async def exercise():
+        service = TermService(sample_db)
+        translator = SentenceTranslator(sample_db)
+        backend = LocalCoreBackend(service, translator)
+        try:
+            terms = await backend.lookup_terms("Echo")
+            localized = await backend.lookup_localized_terms("Echo", source_lang="en")
+            knowledge = await backend.query_knowledge("声骸")
+        finally:
+            await backend.aclose()
+        return terms, localized, knowledge
+
+    terms, localized, knowledge = asyncio.run(exercise())
+
+    assert any(item.zh == "声骸" and item.reason == "exact" for item in terms)
+    # The fixture dictionary carries no localization table: an empty answer,
+    # not a raised error, so the zh/en result still reaches the user.
+    assert localized == []
+    # No companion knowledge.db was configured for this embedded backend.
+    assert knowledge.available is False

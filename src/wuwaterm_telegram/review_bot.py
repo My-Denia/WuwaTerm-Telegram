@@ -259,12 +259,6 @@ def card_keyboard(job: ReviewJob, number: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def tr_review_keyboard(record: TranslationRecord) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [[InlineKeyboardButton("审校这段译文", callback_data=_data(record.id, "g"))]]
-    )
-
-
 # --- wiring ----------------------------------------------------------------------
 
 
@@ -306,11 +300,14 @@ def offer_translation_review(
     source: str,
     target: str | None,
     direction: str | None,
+    dictionary_miss: bool = False,
 ) -> TranslationOffer | None:
     """Keep a time-limited source/translation record for a model translation.
 
     The record always lets the user reply to the result with `/review`. The
-    button is offered only while the model track is on.
+    review button is offered only while the model track is on; a dictionary
+    miss adds a bounded `/kb` lookup button on the same record instead of a
+    technical tail on the translation itself.
     """
     if not target or direction not in ("en", "zh") or not source.strip():
         return None
@@ -320,7 +317,12 @@ def offer_translation_review(
     if store is None or backend is None or chat_id is None:
         return None
     record = store.remember_translation(chat_id, _user_id(update), source, target, direction, ())
-    markup = tr_review_keyboard(record) if backend.semantic_available() else None
+    rows = []
+    if backend.semantic_available():
+        rows.append([InlineKeyboardButton("审校这段译文", callback_data=_data(record.id, "g"))])
+    if dictionary_miss:
+        rows.append([InlineKeyboardButton("查词条", callback_data=_data(record.id, "k"))])
+    markup = InlineKeyboardMarkup(rows) if rows else None
     return TranslationOffer(record, markup)
 
 
@@ -964,6 +966,18 @@ async def review_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await _start_review(
             update, context, actor, source=record.source, target=record.target
         )
+        return
+
+    if action == "k":  # /kb lookup button under a dictionary-miss /tr result
+        record = store.get_translation(chat_id, item_id)
+        if record is None:
+            await query.answer(TR_EXPIRED_TOAST, show_alert=True)
+            return
+        if not (actor.trusted or (user_id is not None and user_id == record.user_id)):
+            await query.answer(NOT_OWNER_TOAST, show_alert=True)
+            return
+        await query.answer()
+        await b._send_kb_lookup(update, context, record.source)
         return
 
     job = store.get(chat_id, item_id)
