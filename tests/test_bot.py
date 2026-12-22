@@ -28,11 +28,14 @@ from wuwaterm_telegram.bot import (
     CHANNEL_RUNTIME_KEY,
     CHAT_SETTINGS_KEY,
     CONFIG_KEY,
+    CORE_BACKEND_KEY,
     DEFAULT_GROUP_TR_REJECT_TEXT,
     DEFAULT_PRIVATE_TR_REJECT_TEXT,
     DIRECTION_USAGE_NOTICE,
     BOT_COMMANDS,
     HELP_TEXT,
+    KB_USAGE_NOTICE,
+    KB_LOOKUP_UNAVAILABLE_NOTICE,
     LLM_INPUT_CHAR_LIMIT,
     PUBLIC_DISABLED_NOTICE,
     PUBLIC_ENABLED_NOTICE,
@@ -65,6 +68,7 @@ from wuwaterm_telegram.bot import (
     GRANT_USAGE,
     grant_command,
     help_command,
+    kb_command,
     create_application,
     my_chat_member_handler,
     public_command,
@@ -75,6 +79,7 @@ from wuwaterm_telegram.bot import (
     term_command,
     telegram_translation_reply,
     _inline_translation_html,
+    _close_translator_on_shutdown,
     _log_update_error,
     _parse_translation_input,
     _publish_commands,
@@ -83,6 +88,11 @@ from wuwaterm_telegram.bot import (
 )
 from wuwaterm.llm_transport import llm_error_from_response
 from wuwaterm.lookup import TermService
+from wuwaterm_telegram.core_backend import (
+    CoreBackendError,
+    CoreKnowledgeResult,
+    LocalCoreBackend,
+)
 from wuwaterm_telegram.channel_runtime import ChannelRuntime
 from wuwaterm.sentence import (
     BUDGET_EXHAUSTED_NOTICE,
@@ -110,6 +120,7 @@ _BOT_CONFIG_ENV_NAMES = (
     "WUWATERM_CHANNEL_MAX_PENDING",
     "WUWATERM_CHANNEL_LLM_CALLS_PER_MINUTE",
     "WUWATERM_CHANNEL_REPLY_INDEX_PATH",
+    "WUWATERM_KNOWLEDGE_DB_PATH",
     "WUWATERM_LLM_TIMEOUT_SECONDS",
     "WUWATERM_LLM_MAX_CONCURRENCY",
     "WUWATERM_OPENAI_BASE_URL",
@@ -280,6 +291,12 @@ def fake_context(
 ):
     config = config or BotConfig(rate_limit_per_minute=limit, owner_user_id=11)
     bot = FakeBot(default_status=member_status, overrides=member_overrides)
+    service = TermService(sample_db)
+    translator = SentenceTranslator(
+        sample_db,
+        llm_timeout_seconds=config.llm_timeout_seconds,
+        llm_max_concurrency=config.llm_max_concurrency,
+    )
     if chat_settings is None:
         # Each test gets its own settings file under sample_db's per-test tmp dir.
         # The bot only serves allowlisted groups, so the common test group ids are
@@ -292,12 +309,9 @@ def fake_context(
         bot=bot,
         application=SimpleNamespace(
             bot_data={
-                SERVICE_KEY: TermService(sample_db),
-                TRANSLATOR_KEY: SentenceTranslator(
-                    sample_db,
-                    llm_timeout_seconds=config.llm_timeout_seconds,
-                    llm_max_concurrency=config.llm_max_concurrency,
-                ),
+                SERVICE_KEY: service,
+                TRANSLATOR_KEY: translator,
+                CORE_BACKEND_KEY: LocalCoreBackend(service, translator),
                 CONFIG_KEY: config,
                 RATE_LIMITER_KEY: PerChatRateLimiter(limit=config.rate_limit_per_minute),
                 REJECT_LIMITER_KEY: PerChatRateLimiter(limit=config.rate_limit_per_minute),
@@ -547,7 +561,9 @@ def test_group_tr_admin_sentence_uses_llm(monkeypatch, sample_db):
     assert len(calls) == 1
 
 
-def test_short_dictionary_miss_appends_bilingual_flag_without_hash(monkeypatch, sample_db):
+def test_short_dictionary_miss_replies_with_clean_translation_only(
+    monkeypatch, sample_db
+):
     calls = []
     enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: "Unlisted term")
     update, message = fake_update()
@@ -555,14 +571,7 @@ def test_short_dictionary_miss_appends_bilingual_flag_without_hash(monkeypatch, 
 
     asyncio.run(term_command(update, context))
 
-    assert message.replies == [
-        (
-            "Unlisted term\n\n"
-            "(词典外,机器直译)\n"
-            "(Not in official dictionary; machine-translated)",
-            None,
-        )
-    ]
+    assert message.replies == [("Unlisted term", None)]
     # The 40-char commit hash must never reach a user-facing reply.
     assert re.search(r"[0-9a-f]{40}", message.replies[0][0]) is None
     assert len(calls) == 1
@@ -1592,7 +1601,7 @@ def test_delivery_gate_skip_logs_redacted_ids(monkeypatch, caplog, sample_db):
 
 def test_command_menu_lists_every_canonical_command():
     names = [command.command for command in BOT_COMMANDS]
-    assert names == ["tr", "sentence", "review", "help", "start", "about", "status", "public", "grant", "revoke"]
+    assert names == ["tr", "sentence", "kb", "review", "help", "start", "about", "status", "public", "grant", "revoke"]
     assert all(command.description.strip() and len(command.description) <= 256 for command in BOT_COMMANDS)
 
 
@@ -1934,11 +1943,11 @@ def test_state_dir_invalid_channel_reply_target_with_legacy_fails_fast(
 
 
 def test_handler_set_is_exactly_commands_plus_channel_listener(sample_db):
-    """Pin evolution (deliberate): nine command handlers (/tr+/term,
-    /sentence+/sent, /review+/check, /help+/start, /about, /status, /public,
-    /grant, /revoke), one callback-query handler (the /review buttons), exactly
-    one passive channel listener (the linked-channel hard boundary), and exactly
-    one MY_CHAT_MEMBER handler (the group-authorization gate)."""
+    """Pin evolution (deliberate): ten command handlers (/tr+/term,
+    /sentence+/sent, /kb, /review+/check, /help+/start, /about, /status, /public,
+    /grant, /revoke), one callback-query handler (the /review and /kb buttons),
+    exactly one passive channel listener (the linked-channel hard boundary), and
+    exactly one MY_CHAT_MEMBER handler (the group-authorization gate)."""
     app = create_application(
         "123:ABC",
         sample_db,
@@ -1951,8 +1960,8 @@ def test_handler_set_is_exactly_commands_plus_channel_listener(sample_db):
 
     chat_member_handlers = [h for h in handlers if isinstance(h, ChatMemberHandler)]
     callback_handlers = [h for h in handlers if isinstance(h, CallbackQueryHandler)]
-    assert len(handlers) == 12  # 9 command + 1 callback + 1 message + 1 chat-member
-    assert len(command_handlers) == 9
+    assert len(handlers) == 13  # 10 command + 1 callback + 1 message + 1 chat-member
+    assert len(command_handlers) == 10
     assert len(callback_handlers) == 1
     assert len(message_handlers) == 1
     assert len(chat_member_handlers) == 1
@@ -1977,6 +1986,7 @@ def test_data_plane_handlers_are_non_blocking_control_handlers_block(sample_db):
 
     assert by_commands[frozenset({"tr", "term"})].block is False
     assert by_commands[frozenset({"sentence", "sent"})].block is False
+    assert by_commands[frozenset({"kb"})].block is False
     assert message_handlers[0].block is False
     assert bool(by_commands[frozenset({"public"})].block) is True
     assert bool(by_commands[frozenset({"help", "start"})].block) is True
@@ -2965,14 +2975,7 @@ def test_formatted_reply_without_llm_uses_plain_fallback(monkeypatch, sample_db)
 
     asyncio.run(term_command(update, context))
 
-    assert message.replies == [
-        (
-            "不存在词条\n\n"
-            "(词典外,机器直译)\n"
-            "(Not in official dictionary; machine-translated)",
-            None,
-        )
-    ]
+    assert message.replies == [("不存在词条", None)]
     assert message.reply_kwargs == [{"do_quote": False}]
 
 
@@ -3461,6 +3464,209 @@ def test_help_has_no_auth_gate_and_stays_plain_text(sample_db):
     assert telegram_text_units(HELP_TEXT) <= TELEGRAM_TEXT_MESSAGE_LIMIT
 
 
+# --- /kb term and knowledge lookup ---
+
+
+def test_kb_lists_official_term_and_reports_knowledge_unavailable(sample_db):
+    update, message = fake_update()
+    context = fake_context(sample_db, ["Echo"])
+
+    asyncio.run(kb_command(update, context))
+
+    assert len(message.replies) == 1
+    text, reply_target = message.replies[0]
+    assert reply_target is None  # no quote in private chat
+    assert "官方收录" in text
+    assert "声骸" in text and "Echo" in text
+    assert "知识库当前不可用" in text
+    assert "未收录" not in text
+    assert message.reply_kwargs[0]["parse_mode"] == "HTML"
+
+
+def test_kb_flood_wait_retry_rechecks_authorization(sample_db):
+    update, message = fake_update(
+        chat_id=-2001, chat_type="supergroup", message_id=301
+    )
+    context = fake_context(sample_db, ["Echo"])
+    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
+
+    def reply_raises(_text, _kwargs, attempt):
+        if attempt == 1:
+            # /revoke lands while the flood wait is in progress.
+            settings.disallow(-2001)
+            return RetryAfter(0)
+        return None
+
+    message._reply_raises = reply_raises
+
+    with pytest.raises(RetryAfter):
+        asyncio.run(kb_command(update, context))
+
+    # The retry re-checks the delivery gate instead of delivering blindly.
+    assert message.replies == []
+
+
+def test_kb_reports_not_found_and_does_not_claim_a_knowledge_miss(sample_db):
+    update, message = fake_update()
+    context = fake_context(sample_db, ["qqqqzzzz"])
+
+    asyncio.run(kb_command(update, context))
+
+    text = message.replies[0][0]
+    assert "词典中没有找到" in text
+    assert "知识库当前不可用" in text
+    # The knowledge base was never checked, so no combined claim is allowed.
+    assert "词典与知识库都没有找到" not in text
+    assert "知识库也没有相关条目" not in text
+
+
+def test_kb_without_a_query_replies_with_usage(sample_db):
+    update, message = fake_update()
+    context = fake_context(sample_db, [])
+
+    asyncio.run(kb_command(update, context))
+
+    assert message.replies == [(KB_USAGE_NOTICE, None)]
+
+
+def test_kb_reads_the_replied_message_when_no_argument_is_given(sample_db):
+    replied = SimpleNamespace(text="Echo", caption=None)
+    update, message = fake_update(reply_to=replied)
+    context = fake_context(sample_db, [])
+
+    asyncio.run(kb_command(update, context))
+
+    text = message.replies[0][0]
+    assert "官方收录" in text and "Echo" in text
+
+
+def test_kb_is_gated_like_the_translate_commands(sample_db):
+    # Non-admin member of a non-public group: rejected, no lookup reply.
+    update, message = fake_update(
+        chat_id=-2001, chat_type="supergroup", user_id=22, sender_chat_id=None
+    )
+    context = fake_context(sample_db, ["Echo"], member_status="member")
+
+    asyncio.run(kb_command(update, context))
+
+    assert message.replies == [(DEFAULT_GROUP_TR_REJECT_TEXT, 101)]
+
+
+def test_kb_long_query_with_unavailable_knowledge_never_claims_not_found(sample_db):
+    update, message = fake_update()
+    context = fake_context(sample_db, ["x" * 201])
+
+    asyncio.run(kb_command(update, context))
+
+    text = message.replies[0][0]
+    assert "知识库当前不可用" in text
+    for forbidden in (
+        "未收录",
+        "知识库也没有相关条目",
+        "词典与知识库都没有找到",
+    ):
+        assert forbidden not in text
+
+
+def test_kb_long_query_with_failed_knowledge_reports_failure(sample_db):
+    update, message = fake_update()
+    context = fake_context(sample_db, ["x" * 201])
+
+    class FailingKnowledgeBackend:
+        async def lookup_localized_terms(self, *_args, **_kwargs):
+            return ()
+
+        async def lookup_terms(self, *_args, **_kwargs):
+            return ()
+
+        async def query_knowledge(self, *_args, **_kwargs):
+            raise CoreBackendError("timeout")
+
+    context.application.bot_data[CORE_BACKEND_KEY] = FailingKnowledgeBackend()
+
+    asyncio.run(kb_command(update, context))
+
+    assert message.replies == [(KB_LOOKUP_UNAVAILABLE_NOTICE, None)]
+
+
+def test_kb_short_query_with_failed_knowledge_claims_only_the_dictionary(sample_db):
+    update, message = fake_update()
+    context = fake_context(sample_db, ["qqqqzzzz"])
+
+    class FailingKnowledgeBackend:
+        async def lookup_localized_terms(self, *_args, **_kwargs):
+            return ()
+
+        async def lookup_terms(self, *_args, **_kwargs):
+            return ()
+
+        async def query_knowledge(self, *_args, **_kwargs):
+            raise CoreBackendError("timeout")
+
+    context.application.bot_data[CORE_BACKEND_KEY] = FailingKnowledgeBackend()
+
+    asyncio.run(kb_command(update, context))
+
+    text = message.replies[0][0]
+    assert "词典中没有找到" in text
+    assert "知识库查询失败" in text
+    assert "词典与知识库都没有找到" not in text
+    assert "知识库也没有相关条目" not in text
+
+
+def test_kb_does_not_deliver_after_authorization_is_revoked_during_lookup(sample_db):
+    update, message = fake_update(
+        chat_id=-2001, chat_type="supergroup", message_id=201
+    )
+    context = fake_context(sample_db, ["Echo"])
+    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
+
+    class RevokingBackend:
+        async def lookup_localized_terms(self, *_args, **_kwargs):
+            return ()
+
+        async def lookup_terms(self, *_args, **_kwargs):
+            return ()
+
+        async def query_knowledge(self, *_args, **_kwargs):
+            # /revoke lands while the lookup is in flight.
+            settings.disallow(-2001)
+            return CoreKnowledgeResult(available=True)
+
+    context.application.bot_data[CORE_BACKEND_KEY] = RevokingBackend()
+
+    asyncio.run(kb_command(update, context))
+
+    assert message.replies == []
+
+
+def test_shutdown_closes_local_backend_and_its_translator_once(
+    monkeypatch, sample_db
+):
+    closed: list[str] = []
+    translator = SentenceTranslator(sample_db)
+    backend = LocalCoreBackend(TermService(sample_db), translator)
+
+    async def close_translator() -> None:
+        closed.append("translator")
+
+    monkeypatch.setattr(translator, "aclose", close_translator)
+    backend._knowledge = SimpleNamespace(close=lambda: closed.append("knowledge"))
+    application = SimpleNamespace(
+        bot_data={
+            CORE_BACKEND_KEY: backend,
+            TRANSLATOR_KEY: translator,
+            CHANNEL_REPLY_INDEX_KEY: ChannelReplyIndex(ttl_seconds=60.0),
+        }
+    )
+
+    asyncio.run(_close_translator_on_shutdown(application))
+
+    # The knowledge SQLite handle is closed, and the translator is closed once
+    # even though both the backend and the app hold it.
+    assert closed == ["knowledge", "translator"]
+
+
 # --- /status owner diagnostics ---
 
 
@@ -3523,6 +3729,42 @@ def test_status_reports_channel_reply_persistence_health_without_paths(
     assert "-2001" not in reply
     assert "4001" not in reply
     assert "5001" not in reply
+
+
+def test_status_groups_diagnostics_and_leads_with_key_numbers(sample_db):
+    update, message = fake_update(chat_id=1, chat_type="private", user_id=11)
+    context = fake_context(sample_db, [])
+    runtime = ChannelRuntime(max_active=2, max_pending=3, llm_calls_per_minute=7)
+    runtime.record("received", "update")
+    runtime.record("skipped", "queue_full")
+    runtime.record("skipped", "llm_budget")
+    runtime.record("delivery", "success")
+    context.application.bot_data[CHANNEL_RUNTIME_KEY] = runtime
+
+    asyncio.run(status_command(update, context))
+
+    reply = message.replies[0][0]
+    # Key numbers first, then three named sections in reading order.
+    assert (
+        reply.index("Key numbers:")
+        < reply.index("运行概况 / Runtime")
+        < reply.index("频道投递与跳过 / Channel delivery")
+        < reply.index("队列与存储健康 / Queue & storage")
+    )
+    assert "skipped llm_budget=1 queue_full=1" in reply
+    assert "Channel skip reasons: llm_budget=1 queue_full=1 other=0" in reply
+    # Regrouping drops no diagnostic field.
+    for label in (
+        "Core backend:",
+        "Dictionary terms:",
+        "Channel translation outcomes:",
+        "Channel reply persistence:",
+        "Channel queue persistence:",
+        "Channel queue delivery unknown:",
+        "Channel LLM call budget:",
+        "Telegram reply limit:",
+    ):
+        assert label in reply
 
 
 def test_status_reports_channel_runtime_counters_without_message_content(sample_db):
@@ -4383,7 +4625,6 @@ def test_telegram_reply_renders_outcomes_at_the_adapter_seam():
     """Wording, parse mode and the strip fallback live in bot.py, not below."""
     from wuwaterm.application import KIND_LLM, TranslationOutcome
     from wuwaterm_telegram.bot import (
-        DICT_MISS_FLAG,
         TranslationReply,
         _telegram_reply,
         _telegram_text,
@@ -4392,11 +4633,15 @@ def test_telegram_reply_renders_outcomes_at_the_adapter_seam():
     plain = _telegram_reply(TranslationOutcome(kind=KIND_LLM, text="Echo"))
     assert plain == TranslationReply("Echo")
 
+    # A dictionary miss stays an internal signal for the /kb button: the sent
+    # text is the translation alone, with no technical tail.
     flagged = _telegram_reply(
         TranslationOutcome(kind=KIND_LLM, text="Echo", dictionary_miss=True)
     )
-    assert flagged.text == f"Echo\n\n{DICT_MISS_FLAG}"
+    assert flagged.text == "Echo"
     assert flagged.parse_mode is None
+    assert flagged.dictionary_miss is True
+    assert plain.dictionary_miss is False
 
     rich = _telegram_reply(
         TranslationOutcome(kind=KIND_LLM, text="<b>Echo</b>", markup_used=True)
@@ -4411,8 +4656,8 @@ def test_telegram_reply_renders_outcomes_at_the_adapter_seam():
     assert broken.parse_mode is None
     assert "<b>" not in broken.text
 
-    # The flag is appended BEFORE validation, so a flagged rich reply that
-    # still validates keeps HTML mode.
+    # Markup validation is unchanged by a dictionary miss: a valid rich reply
+    # stays HTML, and the miss flag rides along without touching the text.
     flagged_rich = _telegram_reply(
         TranslationOutcome(
             kind=KIND_LLM,
@@ -4422,7 +4667,8 @@ def test_telegram_reply_renders_outcomes_at_the_adapter_seam():
         )
     )
     assert flagged_rich.parse_mode == "HTML"
-    assert flagged_rich.text.endswith(DICT_MISS_FLAG)
+    assert flagged_rich.text == "<b>Echo</b>"
+    assert flagged_rich.dictionary_miss is True
     assert _telegram_text(TranslationOutcome(kind=KIND_LLM, text="x")) == "x"
 
 

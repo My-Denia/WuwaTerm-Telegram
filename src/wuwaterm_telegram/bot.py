@@ -78,12 +78,15 @@ from .channel_runtime import ChannelRuntime
 from .core_backend import (
     CoreBackend,
     CoreBackendError,
+    CoreKnowledgeResult,
     CoreMeta,
     CoreModeSetting,
     DEFAULT_CORE_HTTP_TIMEOUT_SECONDS,
     DEFAULT_CORE_MODE,
     HttpCoreBackend,
     HttpReviewBackend,
+    HTTP_KNOWLEDGE_QUERY_MAX_CHARS,
+    HTTP_TERM_QUERY_MAX_CHARS,
     LocalCoreBackend,
     ResolvedCoreMode,
     redact_core_endpoint,
@@ -124,6 +127,13 @@ from .telegram_text import (
     split_telegram_text,
     telegram_text_units,
 )
+from .term_lookup import (
+    KB_LOOKUP_UNAVAILABLE_NOTICE,
+    KB_TOO_LONG_NOTICE,
+    KB_USAGE_NOTICE,
+    detect_source_lang,
+    format_kb_reply,
+)
 from .translation_input import (
     TranslationInput,
     command_body,
@@ -157,12 +167,6 @@ SENTENCE_USAGE_NOTICE = (
 DIRECTION_USAGE_NOTICE = (
     "翻译方向参数只支持一次 en 或 zh；用法：--to en / --to zh。\n"
     "Translation direction can be set once to en or zh; usage: --to en / --to zh."
-)
-# Appended to a short query that misses the dictionary. The data version
-# (pinned commit) lives in /about, never in this user-facing line.
-DICT_MISS_FLAG = (
-    "(词典外,机器直译)\n"
-    "(Not in official dictionary; machine-translated)"
 )
 # /public toggles whether non-admin members of a group can use the translate
 # commands. Default is admin-only. The /public command itself is always
@@ -244,6 +248,9 @@ HELP_TEXT = (
     "Reply to a message with just /tr or /sentence to translate it.\n"
     "私聊翻译仅 bot 主人可用 / translation in private chat is owner only\n"
     "\n"
+    "术语与知识 / Terms & knowledge\n"
+    "/kb <词条或名称> — 查官方术语（中英日韩）与相关知识，不调用模型 / look up an "
+    "official term (zh/en/ja/ko) and related knowledge, no model call\n"
     "审校 / Review\n"
     "/review（/check）— 审校一段译文和它的原文 / review a translation against its source\n"
     "1) 回复原文消息，在命令后写译文 / reply to the source, write the translation "
@@ -741,10 +748,13 @@ class TranslationReply:
     text: str
     parse_mode: str | None = None
     # Set only for an LLM-produced translation: the plain translated text (no
-    # dictionary-miss flag, no markup) and its target language. `/review` reads
-    # these; the reply that is sent is unchanged.
+    # markup) and its target language. `/review` reads these; the reply that is
+    # sent is unchanged.
     review_target: str | None = field(default=None, compare=False)
     review_direction: str | None = field(default=None, compare=False)
+    # Internal signal only: the dictionary had no entry, so the interactive
+    # reply may offer the `/kb` lookup button. Never rendered as text.
+    dictionary_miss: bool = field(default=False, compare=False)
 
 
 def _parse_translation_input(
@@ -1111,6 +1121,7 @@ def _strip_telegram_html(text: str) -> str:
 BOT_COMMANDS = (
     BotCommand("tr", "翻译 / Translate"),
     BotCommand("sentence", "整句翻译 / Sentence translation"),
+    BotCommand("kb", "术语与知识查证 / Term & knowledge lookup"),
     BotCommand("review", "审校译文 / Review translation"),
     BotCommand("help", "使用说明 / Help"),
     BotCommand("start", "开始 / Start"),
@@ -1203,7 +1214,9 @@ def create_application(
             max_concurrency=config.llm_max_concurrency,
         )
         app.bot_data[TRANSLATOR_KEY] = translator
-        core_backend = LocalCoreBackend(service, translator)
+        core_backend = LocalCoreBackend(
+            service, translator, knowledge_db_path=_local_knowledge_db_path(db_path)
+        )
         LOGGER.info("configured core backend core_mode=local")
     app.bot_data[CORE_BACKEND_KEY] = core_backend
     app.bot_data[RATE_LIMITER_KEY] = PerChatRateLimiter(config.rate_limit_per_minute)
@@ -1235,6 +1248,7 @@ def create_application(
     app.bot_data[CHAT_SETTINGS_KEY] = chat_settings
     app.add_handler(CommandHandler(["tr", "term"], term_command, block=False))
     app.add_handler(CommandHandler(["sentence", "sent"], sentence_command, block=False))
+    app.add_handler(CommandHandler("kb", kb_command, block=False))
     review_backend = (
         HttpReviewBackend(core_backend)
         if isinstance(core_backend, HttpCoreBackend)
@@ -1357,12 +1371,16 @@ async def _close_translator_on_shutdown(application: Application) -> None:
         except Exception as exc:  # noqa: BLE001 - continue remaining cleanup
             _record_error(exc)
         backend = bot_data.get(CORE_BACKEND_KEY)
-        if isinstance(backend, HttpCoreBackend):
+        translator = bot_data.get(TRANSLATOR_KEY)
+        if isinstance(backend, (HttpCoreBackend, LocalCoreBackend)):
             try:
                 await backend.aclose()
+                # The local backend closes its own translator; do not close the
+                # same object twice below.
+                if isinstance(backend, LocalCoreBackend) and translator is backend.translator:
+                    translator = None
             except Exception as exc:  # noqa: BLE001 - continue remaining cleanup
                 _record_error(exc)
-        translator = bot_data.get(TRANSLATOR_KEY)
         if isinstance(translator, SentenceTranslator):
             try:
                 await translator.aclose()
@@ -1416,6 +1434,23 @@ def _channel_reply_index_path(config: BotConfig, db_path: str | Path) -> Path:
         explicit_path=config.channel_reply_index_path,
         label="channel reply index",
     )
+
+
+def _local_knowledge_db_path(db_path: str | Path) -> Path | None:
+    """Companion ``knowledge.db`` for embedded local mode.
+
+    Mirrors Core's own default: the file beside ``terms.db``, read only when it
+    exists and revision-matched. ``WUWATERM_KNOWLEDGE_DB_PATH`` overrides the
+    location, and an empty/off/none/disabled value keeps dictionary-only mode.
+    A named path that is missing degrades safely inside the knowledge runtime.
+    """
+    raw = os.getenv("WUWATERM_KNOWLEDGE_DB_PATH")
+    if raw is None:
+        return Path(db_path).with_name("knowledge.db")
+    value = raw.strip()
+    if value.lower() in ("", "off", "none", "disabled"):
+        return None
+    return Path(value)
 
 
 def _state_file_path(
@@ -1541,6 +1576,100 @@ async def sentence_command(
     await _translation_command(update, context, usage_notice=SENTENCE_USAGE_NOTICE)
 
 
+async def kb_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Look one term up in the official dictionary and the knowledge base.
+
+    Same authorization gate as the translate commands, but no model call and
+    no translation rate-limit token: this is a read-only Core lookup.
+    """
+    message = update.effective_message
+    if not message:
+        return
+    actor = await _translation_actor_or_reject(update, context)
+    if actor is None:
+        return
+    query = " ".join(context.args).strip() if context.args else ""
+    if not query:
+        replied = getattr(message, "reply_to_message", None)
+        query = (
+            getattr(replied, "text", None)
+            or getattr(replied, "caption", None)
+            or ""
+        ).strip()
+    if not query:
+        await reply_to_user(update, KB_USAGE_NOTICE)
+        return
+    await _send_kb_lookup(update, context, query)
+
+
+async def _send_kb_lookup(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, query: str
+) -> None:
+    """Query the backend bounded and answer with one escaped HTML reply."""
+    query = " ".join(query.split())
+    if not query:
+        await reply_to_user(update, KB_USAGE_NOTICE)
+        return
+    if len(query) > HTTP_KNOWLEDGE_QUERY_MAX_CHARS:
+        await reply_to_user(update, KB_TOO_LONG_NOTICE)
+        return
+    backend = context.application.bot_data.get(CORE_BACKEND_KEY)
+    if backend is None:
+        await reply_to_user(update, KB_LOOKUP_UNAVAILABLE_NOTICE)
+        return
+    localized = ()
+    terms = ()
+    terms_checked = len(query) <= HTTP_TERM_QUERY_MAX_CHARS
+    terms_failed = False
+    if terms_checked:
+        try:
+            localized = await backend.lookup_localized_terms(
+                query, source_lang=detect_source_lang(query)
+            )
+        except CoreBackendError as exc:
+            # Localized surfaces are an enhancement; zh/en lookup still runs.
+            LOGGER.info("kb localized lookup failed code=%s", exc.code)
+            localized = ()
+        try:
+            terms = await backend.lookup_terms(query)
+        except CoreBackendError as exc:
+            LOGGER.info("kb term lookup failed code=%s", exc.code)
+            terms_failed = True
+    knowledge: CoreKnowledgeResult | None
+    try:
+        knowledge = await backend.query_knowledge(query, top_k=3)
+    except CoreBackendError as exc:
+        LOGGER.info("kb knowledge lookup failed code=%s", exc.code)
+        knowledge = None
+    # A slow backend or a flood-wait can outlive a /revoke or /public off:
+    # re-check silently before delivering anything after the lookups.
+    if not await _passes_delivery_gate(update, context):
+        LOGGER.info(
+            "kb reply skipped: authorization changed before delivery chat=%s",
+            redact_id(chat_id_for(update)),
+        )
+        return
+    if knowledge is None and (terms_failed or not terms_checked):
+        # Nothing was checked that could justify a result, so say the lookup
+        # failed rather than implying the term is absent.
+        await reply_to_user(update, KB_LOOKUP_UNAVAILABLE_NOTICE)
+        return
+    text, parse_mode = format_kb_reply(
+        query,
+        localized=localized,
+        terms=terms,
+        knowledge=knowledge,
+        terms_checked=terms_checked,
+        terms_failed=terms_failed,
+    )
+    await reply_to_user(
+        update,
+        text,
+        parse_mode=parse_mode,
+        retry_gate=lambda: _passes_delivery_gate(update, context),
+    )
+
+
 async def _translation_command(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -1595,6 +1724,7 @@ async def _translation_command(
         source=request.text,
         target=translated.review_target,
         direction=translated.review_direction,
+        dictionary_miss=translated.dictionary_miss,
     )
     sent = await reply_to_user(
         update,
@@ -2392,7 +2522,18 @@ def _status_text(
     channel_outcomes = ",".join(
         f"{key}={value}" for key, value in channel_snapshot.outcomes.items()
     ) or "none"
-    queue_lines = ""
+    skipped = {
+        key.split(":", 1)[1]: value
+        for key, value in channel_snapshot.outcomes.items()
+        if key.startswith("skipped:")
+    }
+    skipped_llm_budget = skipped.get("llm_budget", 0)
+    skipped_queue_full = skipped.get("queue_full", 0)
+    skipped_other = sum(
+        count
+        for reason, count in skipped.items()
+        if reason not in ("llm_budget", "queue_full")
+    )
     if channel_queue is not None:
         qstats = channel_queue.stats()
         queue_persist = "on" if qstats.persistence_enabled else "off"
@@ -2407,6 +2548,8 @@ def _status_text(
             or "none"
         )
         unknown_full = "yes" if qstats.unknown_full else "no"
+        queue_unknown = f"{qstats.delivery_unknown}/{qstats.unknown_cap}"
+        queue_failed = qstats.failed
         queue_lines = (
             f"Channel queue persistence: {queue_persist}\n"
             f"Channel queue persistence health: {queue_persist_health}\n"
@@ -2415,15 +2558,17 @@ def _status_text(
             f"Channel queue translating: {qstats.translating}\n"
             f"Channel queue delivering: {qstats.delivering}\n"
             f"Channel queue completed: {qstats.completed}\n"
-            f"Channel queue delivery unknown: {qstats.delivery_unknown}/{qstats.unknown_cap}\n"
+            f"Channel queue delivery unknown: {queue_unknown}\n"
             f"Channel queue delivery unknown full: {unknown_full}\n"
             f"Channel queue delivery unknown reasons: {unknown_reasons}\n"
             f"Channel queue dropped unknown cap: {qstats.dropped_unknown_cap}\n"
             f"Channel queue dropped persistence locked: {qstats.dropped_persistence_locked}\n"
-            f"Channel queue failed: {qstats.failed}\n"
-            f"Channel queue expired: {qstats.expired}\n"
+            f"Channel queue failed: {queue_failed}\n"
+            f"Channel queue expired: {qstats.expired}"
         )
     else:
+        queue_unknown = f"0/{config.channel_queue_unknown_max_size}"
+        queue_failed = 0
         queue_lines = (
             "Channel queue persistence: off\n"
             "Channel queue persistence health: not configured\n"
@@ -2432,36 +2577,21 @@ def _status_text(
             "Channel queue translating: 0\n"
             "Channel queue delivering: 0\n"
             "Channel queue completed: 0\n"
-            f"Channel queue delivery unknown: 0/{config.channel_queue_unknown_max_size}\n"
+            f"Channel queue delivery unknown: {queue_unknown}\n"
             "Channel queue delivery unknown full: no\n"
             "Channel queue delivery unknown reasons: none\n"
             "Channel queue dropped unknown cap: 0\n"
             "Channel queue dropped persistence locked: 0\n"
             "Channel queue failed: 0\n"
-            "Channel queue expired: 0\n"
+            "Channel queue expired: 0"
         )
-    return (
-        "wuwaterm /status\n"
+    runtime_lines = (
         f"Core backend: {backend_kind}\n"
         f"{remote_lines}"
         f"Dictionary terms: {term_count}\n"
         f"Data profile: {profile}\n"
         f"Data commit: {short_commit}\n"
         f"LLM configured: {llm}\n"
-        f"Channel autotranslate: {channel_auto}\n"
-        f"Tracked channel posts: {tracked_channel_posts}\n"
-        f"Channel reply persistence: {reply_index_persistence}\n"
-        f"Channel reply load failures: {reply_index.load_failure_count()}\n"
-        f"Channel reply last load: {_reply_index_last_load_status(reply_index)}\n"
-        f"Channel reply save failures: {reply_index.save_failure_count()}\n"
-        f"Channel reply last save: {_reply_index_last_save_status(reply_index)}\n"
-        f"Channel translation active: {channel_snapshot.active}\n"
-        f"Channel translation pending: {channel_snapshot.pending}\n"
-        f"Channel translation high-water: {channel_snapshot.high_water}\n"
-        f"Channel translation outcomes: {channel_outcomes}\n"
-        f"{queue_lines}"
-        f"Channel pending cap: {config.channel_max_pending}\n"
-        f"Channel LLM call budget: {config.channel_llm_calls_per_minute}/min\n"
         f"Authorized chats: {settings.allowed_count()}\n"
         f"Public chats: {settings.public_count()}\n"
         f"Rate limit: {config.rate_limit_per_minute}/min per chat\n"
@@ -2469,6 +2599,43 @@ def _status_text(
         f"Trusted/channel text limit: {config.channel_text_limit}\n"
         f"Trusted/channel caption limit: {config.channel_caption_limit}\n"
         f"Telegram reply limit: {TELEGRAM_TEXT_MESSAGE_LIMIT}"
+    )
+    delivery_lines = (
+        f"Channel autotranslate: {channel_auto}\n"
+        f"Tracked channel posts: {tracked_channel_posts}\n"
+        f"Channel translation active: {channel_snapshot.active}\n"
+        f"Channel translation pending: {channel_snapshot.pending}\n"
+        f"Channel translation high-water: {channel_snapshot.high_water}\n"
+        f"Channel translation outcomes: {channel_outcomes}\n"
+        f"Channel skip reasons: llm_budget={skipped_llm_budget} "
+        f"queue_full={skipped_queue_full} other={skipped_other}\n"
+        f"Channel reply persistence: {reply_index_persistence}\n"
+        f"Channel reply load failures: {reply_index.load_failure_count()}\n"
+        f"Channel reply last load: {_reply_index_last_load_status(reply_index)}\n"
+        f"Channel reply save failures: {reply_index.save_failure_count()}\n"
+        f"Channel reply last save: {_reply_index_last_save_status(reply_index)}"
+    )
+    storage_lines = (
+        f"{queue_lines}\n"
+        f"Channel pending cap: {config.channel_max_pending}\n"
+        f"Channel LLM call budget: {config.channel_llm_calls_per_minute}/min"
+    )
+    return (
+        "wuwaterm /status\n"
+        f"Key numbers: active {channel_snapshot.active} · "
+        f"pending {channel_snapshot.pending} · "
+        f"unknown deliveries {queue_unknown} · "
+        f"skipped llm_budget={skipped_llm_budget} queue_full={skipped_queue_full} · "
+        f"queue failed {queue_failed}\n"
+        "\n"
+        "运行概况 / Runtime\n"
+        f"{runtime_lines}\n"
+        "\n"
+        "频道投递与跳过 / Channel delivery\n"
+        f"{delivery_lines}\n"
+        "\n"
+        "队列与存储健康 / Queue & storage\n"
+        f"{storage_lines}"
     )
 
 
@@ -2495,11 +2662,10 @@ def _reply_index_last_save_status(reply_index: ChannelReplyIndex) -> str:
 def _telegram_text(outcome: TranslationOutcome) -> str:
     """Telegram wording for a protocol-neutral outcome.
 
-    The bilingual dictionary-miss flag is Telegram's published wording, so the
-    application layer only reports the boolean and the flag text stays here.
+    The reply is the translation alone: a dictionary miss is an internal
+    signal (it offers the ``/kb`` lookup button) and never a technical tail on
+    text the user wants to read or forward.
     """
-    if outcome.dictionary_miss:
-        return f"{outcome.text}\n\n{DICT_MISS_FLAG}"
     return outcome.text
 
 
@@ -2515,15 +2681,23 @@ def _telegram_reply(outcome: TranslationOutcome) -> TranslationReply:
     if outcome.markup_used:
         if _validate_telegram_html(text):
             return TranslationReply(
-                text, "HTML", review_target=review_target, review_direction=review_direction
+                text,
+                "HTML",
+                review_target=review_target,
+                review_direction=review_direction,
+                dictionary_miss=outcome.dictionary_miss,
             )
         return TranslationReply(
             _strip_telegram_html(text),
             review_target=review_target,
             review_direction=review_direction,
+            dictionary_miss=outcome.dictionary_miss,
         )
     return TranslationReply(
-        text, review_target=review_target, review_direction=review_direction
+        text,
+        review_target=review_target,
+        review_direction=review_direction,
+        dictionary_miss=outcome.dictionary_miss,
     )
 
 
