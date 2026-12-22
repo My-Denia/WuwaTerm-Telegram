@@ -3495,9 +3495,40 @@ def test_kb_lists_official_term_and_reports_knowledge_unavailable(sample_db):
     assert reply_target is None  # no quote in private chat
     assert "官方收录" in text
     assert "声骸" in text and "Echo" in text
-    assert "知识库当前不可用" in text
+    assert "知识库不可用，以上仅为词典结果。" in text
     assert "未收录" not in text
     assert message.reply_kwargs[0]["parse_mode"] == "HTML"
+
+
+def test_kb_without_knowledge_inspect_uses_the_dictionary_reply(
+    monkeypatch, sample_db
+):
+    from wuwaterm_telegram import core_backend
+
+    monkeypatch.setattr(core_backend, "_local_knowledge_inspect", lambda: None)
+    update, message = fake_update()
+    context = fake_context(sample_db, ["Echo"])
+
+    asyncio.run(kb_command(update, context))
+
+    text = message.replies[0][0]
+    assert "官方收录" in text and "声骸" in text and "Echo" in text
+    assert "知识库当前不可用" in text
+    # The inspect-only heading is not used on the dictionary reply.
+    assert "知识库暂不可用 Knowledge base unavailable" not in text
+
+
+def test_kb_keeps_prefix_candidates_when_the_knowledge_base_is_unavailable(
+    sample_db,
+):
+    update, message = fake_update()
+    context = fake_context(sample_db, ["声"])
+
+    asyncio.run(kb_command(update, context))
+
+    text = message.replies[0][0]
+    assert "声骸" in text
+    assert "知识库当前不可用" in text
 
 
 def test_kb_flood_wait_retry_rechecks_authorization(sample_db):

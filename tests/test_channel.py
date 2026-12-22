@@ -499,18 +499,19 @@ class FloodingFakeMessage(FakeMessage):
 
 
 @pytest.mark.parametrize("recovers", [True, False])
-def test_channel_scale_loss_uses_bounded_recovery(monkeypatch, sample_db, recovers):
+def test_channel_tag_loss_uses_bounded_recovery(monkeypatch, sample_db, recovers):
     from wuwaterm_telegram.channel import _handle_channel_post, execute_queued_channel_task
     from wuwaterm_telegram.channel_queue import ChannelTaskQueue
     from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
 
     calls = []
-    bad = "活动吸引了5名游客。"
-    good = "活动吸引了500万名游客。"
+    # Dropping a paired inline tag is a defect Core 0.33.0 still corrects.
+    bad = "她出现在洞穴里。"
+    good = "<b>今汐</b>出现在洞穴里。"
     answers = iter([bad, bad, good if recovers else bad])
     enable_mock_llm(monkeypatch, calls, lambda _text, _locks: next(answers))
     update, message = channel_update(
-        text="The event attracted 5 million visitors.", text_html=""
+        text="<b>Jinhsi</b> appears in the cave.", text_html=""
     )
     context = make_context(sample_db)
     app = context.application

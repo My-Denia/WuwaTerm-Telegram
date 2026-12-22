@@ -2549,7 +2549,11 @@ def test_http_inspect_rejects_a_malformed_field_instead_of_coercing_it(mutation)
     assert caught.value.code == "invalid_response"
 
 
-def test_local_inspect_falls_back_when_core_lacks_the_module(sample_db):
+def test_local_inspect_falls_back_when_core_lacks_the_module(monkeypatch, sample_db):
+    from wuwaterm_telegram import core_backend
+
+    monkeypatch.setattr(core_backend, "_local_knowledge_inspect", lambda: None)
+
     async def exercise():
         service = TermService(sample_db)
         translator = SentenceTranslator(sample_db)
@@ -2559,8 +2563,8 @@ def test_local_inspect_falls_back_when_core_lacks_the_module(sample_db):
         finally:
             await backend.aclose()
 
-    # The pinned Core line has no wuwaterm.knowledge_inspect: /kb keeps the
-    # dictionary lookup unchanged instead of failing.
+    # A Core without wuwaterm.knowledge_inspect keeps the dictionary lookup
+    # unchanged instead of failing.
     assert asyncio.run(exercise()) is None
 
 
