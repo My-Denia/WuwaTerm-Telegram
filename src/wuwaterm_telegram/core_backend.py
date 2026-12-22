@@ -103,6 +103,8 @@ DEFAULT_CAPABILITY_RETRY_COOLDOWN_SECONDS = 15.0
 DEFAULT_CORE_HTTP_TIMEOUT_SECONDS = 45.0
 DEFAULT_CORE_HEALTH_TIMEOUT_SECONDS = 5.0
 HTTP_TERM_QUERY_MAX_CHARS = 200
+# The two error codes a term query treats as "nothing usable to look up".
+_TERM_QUERY_ERROR_CODES = frozenset({"invalid_request", "input_too_long"})
 # Same ceiling as Core's TERM_MATCH_LIMIT for /v1/terms and /v1/terms/localized.
 HTTP_TERM_MATCH_LIMIT = 5
 # Same ceilings as Core's knowledge query body.
@@ -1389,7 +1391,7 @@ class HttpCoreBackend:
                 query, execution_budget=execution_budget
             )
         except CoreBackendError as exc:
-            if exc.code in {"invalid_request", "input_too_long"}:
+            if exc.code in _TERM_QUERY_ERROR_CODES:
                 return None
             raise
         for item in matches:
@@ -1406,7 +1408,7 @@ class HttpCoreBackend:
         try:
             return await self._lookup_terms(query)
         except CoreBackendError as exc:
-            if exc.code in {"invalid_request", "input_too_long"}:
+            if exc.code in _TERM_QUERY_ERROR_CODES:
                 return []
             raise
 
