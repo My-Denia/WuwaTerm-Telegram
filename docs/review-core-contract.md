@@ -1,6 +1,6 @@
 # Core contract: channel auto-translation, `/tr`, and `/review`
 
-This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (minimum `>=0.32.2,<1.0`; pinned to Core `0.32.5`, commit `bfb32a75`, ADR 0018, 0019, and 0022, `docs/segmentation-v1.md`, `contracts/semantic-review-v1/`). Runtime startup checks the semantic version range plus runtime capability probing (`core_compat.py`) instead of rejecting newer compatible `0.x` Core releases; local mode also accepts the terms database schema Core `0.32.5` writes (`3`) and the legacy schema `2` it still serves for Chinese/English lookups. Service-consumption mode (`core_backend.py`, `HttpCoreBackend`) negotiates optional capabilities via `GET /v1/capabilities` without modifying `GET /v1/meta`'s exact-key contract.
+This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (minimum `>=0.32.2,<1.0`; pinned to Core `0.33.0`, commit `87446af8`, ADR 0018, 0019, and 0022, `docs/segmentation-v1.md`, `contracts/semantic-review-v1/`). Runtime startup checks the semantic version range plus runtime capability probing (`core_compat.py`) instead of rejecting newer compatible `0.x` Core releases; local mode also accepts the terms database schema Core `0.33.0` writes (`3`) and the legacy schema `2` it still serves for Chinese/English lookups. Service-consumption mode (`core_backend.py`, `HttpCoreBackend`) negotiates optional capabilities via `GET /v1/capabilities` without modifying `GET /v1/meta`'s exact-key contract.
 
 ## What the adapter uses
 
@@ -37,7 +37,7 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (minim
   `review-v2` share the same matcher helper. v11 adds the opt-in
   `ambiguous-mention-v1` `review-v2` feature on top: a one-character resonator
   name the matcher could not settle but whose surrounding source gives enough
-  evidence comes back as a `not_evaluated` finding. Core `0.32.5` `review-v2`
+  evidence comes back as a `not_evaluated` finding. Core `0.33.0` `review-v2`
   also recognizes native `zh-Hant` surfaces on both source and target sides
   with canonical `(zh, en)` candidates, keeping the existing longest-match,
   multi-sense and ordinary-word exclusions (a Traditional spelling shared by
@@ -52,14 +52,22 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (minim
   slot across HTML-to-plain fallback, timeout fallback, and paragraph repair),
   so opt-in `WUWATERM_TRANSLATION_THINKING_EN_ZH=auto` cannot trigger a 3-call
   blowup; from Core `0.24.0` both directions default to thinking `disabled`
-  (`G4`, unchanged in `0.32.5`), so `auto` is opt-in only. Core `0.32.0`
+  (`G4`, unchanged in `0.33.0`), so `auto` is opt-in only. Core `0.32.0`
   fixed the G4 translation policy: official `en->zh` terms are always soft
   references and the deterministic post-verify repair always judges the
   request's own term evidence; the `WUWATERM_TRANSLATION_EN_ZH_SOFT_ALL=off`
   and `WUWATERM_TRANSLATION_POST_VERIFY_REPAIR=off` rollback switches and the
   retired `en_zh_soft_all` / `post_verify_repair` constructor arguments are
   removed.
-- Translation and review term references (Core `0.32.5`): Core applies
+- Long interactive translations (`bot.py`, `_LongTextProgress`): when a `/tr`
+  input segments into two or more pieces, one placeholder is sent on the
+  first segment and edited at most once every 1.5 s, then deleted when the
+  answer arrives (edited to an interrupted/completed note if deletion fails).
+  The total comes from the same segmentation the active backend uses, and
+  every Telegram call is best-effort: a flood wait, a failed edit or a
+  revoked authorization drops only that update, logged by `error_type`, and
+  never touches the translation.
+- Translation and review term references (Core `0.33.0`): Core applies
   official references per occurrence from local sentence and clause context,
   rejects a corrective retry that overwrites a preserved out-of-domain name or
   adds an official translation for it, and keeps mixed-context review
@@ -82,6 +90,33 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (minim
   budget in prose-translation knowledge retrieval for additional validated,
   unambiguous standalone official names while retaining as much original gloss
   context as fits (`My-Denia/WuwaTerm#660`).
+- Term and knowledge lookup (`term_lookup.py`, both backends): `/kb` answers
+  from `lookup_terms`, `lookup_localized_terms`,
+  `lookup_localized_term_candidates`, `query_domain_knowledge` and
+  `inspect_knowledge` with no model call. HTTP mode uses `/v1/terms`,
+  `/v1/terms/localized` and `/v1/knowledge/query` (a 404 means the older Core
+  has no knowledge route), and `/v1/knowledge/inspect` when Core advertises
+  `knowledge-inspect-v1`; local mode calls the pinned Core runtime and
+  advertises `knowledge-inspect-v1` only when `wuwaterm.knowledge_inspect`
+  exists. Local mode reads the companion `knowledge.db` beside `terms.db`
+  (`WUWATERM_KNOWLEDGE_DB_PATH` overrides). A missing capability, an
+  unavailable knowledge base, a failed lookup and a query too long for the
+  term endpoint are each reported as what they are, never as "not found"
+  (`未收录`). One field-reader protocol maps both the local Core dataclass and
+  the published inspect JSON into the same bounded DTO; the wire reader
+  rejects a wrong field type as `invalid_response` instead of coercing it,
+  and the DTO keeps only the fields the reply renders (localized surfaces,
+  ranked candidates, dossiers, senses, phrases, relations, examples and
+  provenance). The reply distinguishes official-confirmed,
+  retrieval-candidate and unrecorded-model provenance and is assembled under
+  a UTF-16 budget.
+- HTTP upstream errors (`core_backend.py`): `_extract_error_code` propagates a
+  response code only when it is one of Core's published
+  `TRANSLATION_ERROR_CODES` or a fixed standard HTTP/service code
+  (`not_found`, `method_not_allowed`, `conflict`, `upstream_rate_limited`,
+  `dictionary_unavailable`, `service_unavailable`, `timeout`). Any other
+  upstream string is dropped in favour of the status-derived code, so an
+  arbitrary server value is never echoed to the user or logged.
 - Linked-channel posts (`channel.py`): `channel_post_handler` aligns an outer
   `OperationExecutionBudget` with `ChannelRuntime.reserve(...)` (`allow_plain_fallback`
   gated on `len(plain) <= LLM_INPUT_CHAR_LIMIT` for short posts, and at most one
@@ -110,7 +145,7 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (minim
   `<tg-time unix="..." format="...">` (validated Bot API 10.0 format tokens),
   and normalizes PTB 22.8's `<pre><code class="{language}">` to Telegram Bot
   API's `<pre><code class="language-{language}">` on input and delivery.
-- Both embedded and HTTP translation use the local Core 0.32.5 helper
+- Both embedded and HTTP translation use the local Core 0.33.0 helper
   `strip_telegram_wrapper_noise(value, preserve_source=True)` on plain text.
   It removes screenshot markers and tidies whitespace at the removal sites,
   preserving full-width spelling, punctuation and unrelated blank lines.
@@ -139,6 +174,18 @@ Telegram `0.6.0` moves the pin to Core `0.13.0`: the adapter owns the wrapper
 cleanup and the marker patterns are the narrower 0.13.0 ones (above), and
 automatic direction follows Core's new rule. No environment variable the bot
 reads changed.
+
+Telegram `0.17.0` moves the pin to Core `0.33.0`. `/tr` replies carry only the
+translation, and a dictionary miss offers a bounded `/kb` button on the same
+30-minute in-memory record as `/review`; `/kb` serves official surfaces,
+ranked candidates and related domain knowledge; `/status` groups its
+diagnostics under runtime, channel delivery, and queue and storage while
+keeping every existing field. Long interactive translations show throttled
+segment progress, and HTTP error codes are allowlisted before propagation.
+The declared runtime range stays `wuwaterm>=0.32.2,<1.0`: Core `0.33.0` keeps
+the `/v1` HTTP contract backward compatible, and an older Core without
+knowledge inspect still answers from the dictionary while reporting the
+knowledge base as unavailable.
 
 ## Not done
 
