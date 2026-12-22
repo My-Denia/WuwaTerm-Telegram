@@ -681,9 +681,9 @@ class LocalCoreBackend:
     ) -> CoreKnowledgeInspect | None:
         """Inspect one surface through the installed Core's inspect module.
 
-        Returns None when this Core predates ``knowledge-inspect-v1`` (the
-        pinned 0.32.x line has no ``wuwaterm.knowledge_inspect``), so the
-        caller keeps the dictionary lookup unchanged.
+        Returns None when this Core predates ``knowledge-inspect-v1`` (no
+        ``wuwaterm.knowledge_inspect`` module), so the caller keeps the
+        dictionary lookup unchanged.
         """
         query = query.strip()
         if not query or len(query) > HTTP_TERM_QUERY_MAX_CHARS:

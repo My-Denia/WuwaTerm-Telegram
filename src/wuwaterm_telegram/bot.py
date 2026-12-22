@@ -1623,6 +1623,9 @@ async def _send_kb_lookup(
     parse_mode: str | None = None
     terms_checked = len(query) <= HTTP_TERM_QUERY_MAX_CHARS
     inspect_lookup = getattr(backend, "inspect_knowledge", None)
+    # The inspect answer already established that no knowledge base is
+    # available: keep the dictionary fallback and do not ask again.
+    knowledge_unavailable = False
     if terms_checked and callable(inspect_lookup):
         inspect = None
         try:
@@ -1632,7 +1635,23 @@ async def _send_kb_lookup(
             # endpoints below still answer exactly as they did before.
             LOGGER.info("kb inspect lookup failed code=%s", exc.code)
         if inspect is not None:
-            text, parse_mode = format_inspect_reply(query, inspect)
+            empty_unavailable = (
+                inspect.official is None
+                and inspect.knowledge_status == "unavailable"
+                and not (
+                    inspect.dossiers
+                    or inspect.senses
+                    or inspect.phrases
+                    or inspect.relations
+                    or inspect.examples
+                )
+            )
+            if empty_unavailable:
+                # The inspect reply would say only that the base is missing,
+                # hiding the dictionary's prefix and fuzzy candidates.
+                knowledge_unavailable = True
+            else:
+                text, parse_mode = format_inspect_reply(query, inspect)
     if text is None:
         localized = ()
         terms = ()
@@ -1652,11 +1671,14 @@ async def _send_kb_lookup(
                 LOGGER.info("kb term lookup failed code=%s", exc.code)
                 terms_failed = True
         knowledge: CoreKnowledgeResult | None
-        try:
-            knowledge = await backend.query_knowledge(query, top_k=3)
-        except CoreBackendError as exc:
-            LOGGER.info("kb knowledge lookup failed code=%s", exc.code)
-            knowledge = None
+        if knowledge_unavailable:
+            knowledge = CoreKnowledgeResult(available=False)
+        else:
+            try:
+                knowledge = await backend.query_knowledge(query, top_k=3)
+            except CoreBackendError as exc:
+                LOGGER.info("kb knowledge lookup failed code=%s", exc.code)
+                knowledge = None
         if knowledge is None and (terms_failed or not terms_checked):
             # Nothing was checked that could justify a result, so say the
             # lookup failed rather than implying the term is absent.
