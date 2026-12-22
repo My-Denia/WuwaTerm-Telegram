@@ -227,6 +227,12 @@ def probe_local_core_capabilities() -> frozenset[str]:
             caps.add("protected-text-context-v1")
     except (AttributeError, TypeError, ValueError):
         pass
+    try:
+        inspect_module = import_module("wuwaterm.knowledge_inspect")
+        if hasattr(inspect_module, "inspect_knowledge"):
+            caps.add("knowledge-inspect-v1")
+    except ImportError:
+        pass
     return frozenset(caps)
 
 

@@ -52,6 +52,7 @@ from wuwaterm.application import (
 )
 from wuwaterm.logging_utils import redact_id, safe_error_type, safe_text_len
 from wuwaterm.normalize import normalize_prose_text
+from wuwaterm.segmentation import SEGMENT_LIMIT, segment_text
 
 from .channel import (
     channel_post_handler,
@@ -132,6 +133,7 @@ from .term_lookup import (
     KB_TOO_LONG_NOTICE,
     KB_USAGE_NOTICE,
     detect_source_lang,
+    format_inspect_reply,
     format_kb_reply,
 )
 from .translation_input import (
@@ -1621,6 +1623,31 @@ async def _send_kb_lookup(
     terms = ()
     terms_checked = len(query) <= HTTP_TERM_QUERY_MAX_CHARS
     terms_failed = False
+    inspect_lookup = getattr(backend, "inspect_knowledge", None)
+    if terms_checked and callable(inspect_lookup):
+        inspect = None
+        try:
+            inspect = await inspect_lookup(query, limit=2)
+        except CoreBackendError as exc:
+            # An inspect failure is not a lookup failure: the dictionary
+            # endpoints below still answer exactly as they did before.
+            LOGGER.info("kb inspect lookup failed code=%s", exc.code)
+        if inspect is not None:
+            if not await _passes_delivery_gate(update, context):
+                LOGGER.info(
+                    "kb reply skipped: authorization changed before delivery "
+                    "chat=%s",
+                    redact_id(chat_id_for(update)),
+                )
+                return
+            text, parse_mode = format_inspect_reply(query, inspect)
+            await reply_to_user(
+                update,
+                text,
+                parse_mode=parse_mode,
+                retry_gate=lambda: _passes_delivery_gate(update, context),
+            )
+            return
     if terms_checked:
         try:
             localized = await backend.lookup_localized_terms(
@@ -1670,6 +1697,154 @@ async def _send_kb_lookup(
     )
 
 
+_LONG_TEXT_PROGRESS_MIN_INTERVAL_SECONDS = 1.5
+
+
+def _long_text_segment_total(text: str, *, http: bool) -> int:
+    """Segments the backend will translate, or 0 for one short call.
+
+    Mirrors the segmentation each path already uses: ``HttpCoreBackend``
+    slices with the cross-end ``SEGMENT_LIMIT``, while the embedded pipeline
+    slices with its own long-text window. A missing helper on an older Core
+    returns 0, which only means no progress message.
+    """
+    if len(text) <= LLM_INPUT_CHAR_LIMIT:
+        return 0
+    if http:
+        return len(segment_text(text, limit=SEGMENT_LIMIT))
+    try:
+        from wuwaterm.application import resolve_translation_segment_limit
+    except ImportError:  # pragma: no cover - old Core without a long window
+        return 0
+    return len(segment_text(text, limit=resolve_translation_segment_limit()))
+
+
+class _LongTextProgress:
+    """Best-effort in-place progress for a multi-segment interactive translation.
+
+    One placeholder is sent on the first segment and edited at most once per
+    interval. Every Telegram call is optional: a flood wait, a failed edit or a
+    revoked authorization drops that update and never touches the translation
+    itself. ``finish`` removes the placeholder so no "translating" message
+    outlives the answer; one segment sends nothing at all.
+    """
+
+    def __init__(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        *,
+        clock=time.monotonic,
+    ) -> None:
+        self._update = update
+        self._context = context
+        self._clock = clock
+        self._total = 0
+        self._started = 0
+        self._message_id: int | None = None
+        self._last_update_at: float | None = None
+
+    def expect(self, total: int) -> None:
+        self._total = max(0, int(total))
+
+    @property
+    def _enabled(self) -> bool:
+        chat = self._update.effective_chat
+        return (
+            self._total >= 2
+            and chat is not None
+            and chat.type in {"private", "group", "supergroup"}
+        )
+
+    def _text(self, index: int) -> str:
+        return f"正在翻译长文（{index}/{self._total} 段）…"
+
+    async def before_llm_call(self) -> None:
+        """Per-segment guard: send once, then edit within the throttle."""
+        if not self._enabled:
+            return
+        self._started += 1
+        index = min(self._started, self._total)
+        if self._message_id is None:
+            await self._send(index)
+            return
+        now = self._clock()
+        if (
+            self._last_update_at is not None
+            and now - self._last_update_at
+            < _LONG_TEXT_PROGRESS_MIN_INTERVAL_SECONDS
+        ):
+            return
+        await self._edit(index)
+
+    async def _send(self, index: int) -> None:
+        chat_id = chat_id_for(self._update)
+        if chat_id is None:
+            return
+        if not await _passes_delivery_gate(self._update, self._context):
+            return
+        self._last_update_at = self._clock()
+        try:
+            sent = await self._context.bot.send_message(
+                chat_id=chat_id, text=self._text(index)
+            )
+        except TelegramError as exc:
+            LOGGER.info(
+                "long-text progress send skipped error_type=%s",
+                safe_error_type(exc),
+            )
+            return
+        self._message_id = getattr(sent, "message_id", None)
+
+    async def _edit(self, index: int) -> None:
+        message_id = self._message_id
+        chat_id = chat_id_for(self._update)
+        if message_id is None or chat_id is None:
+            return
+        if not await _passes_delivery_gate(self._update, self._context):
+            return
+        self._last_update_at = self._clock()
+        try:
+            await self._context.bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=self._text(index),
+            )
+        except TelegramError as exc:
+            LOGGER.info(
+                "long-text progress edit skipped error_type=%s",
+                safe_error_type(exc),
+            )
+
+    async def finish(self, *, failed: bool = False) -> None:
+        """Delete the placeholder; a failed delete is replaced, never left."""
+        message_id, self._message_id = self._message_id, None
+        chat_id = chat_id_for(self._update)
+        if message_id is None or chat_id is None:
+            return
+        try:
+            await self._context.bot.delete_message(
+                chat_id=chat_id, message_id=message_id
+            )
+            return
+        except TelegramError as exc:
+            LOGGER.info(
+                "long-text progress delete skipped error_type=%s",
+                safe_error_type(exc),
+            )
+        try:
+            await self._context.bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text="（翻译中断）" if failed else "（翻译完成）",
+            )
+        except TelegramError as exc:
+            LOGGER.info(
+                "long-text progress final edit skipped error_type=%s",
+                safe_error_type(exc),
+            )
+
+
 async def _translation_command(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -1697,19 +1872,31 @@ async def _translation_command(
     config: BotConfig = context.application.bot_data[CONFIG_KEY]
     core_backend = context.application.bot_data.get(CORE_BACKEND_KEY)
     input_limit = _translation_input_limit(config, request, actor)
-    if isinstance(core_backend, HttpCoreBackend):
-        translated = await _http_translation_reply(
-            core_backend, request, input_limit=input_limit
-        )
-    else:
-        service: TermService = context.application.bot_data[SERVICE_KEY]
-        translator: SentenceTranslator = context.application.bot_data[TRANSLATOR_KEY]
-        translated = await telegram_translation_reply(
-            service,
-            translator,
-            request,
-            input_limit=input_limit,
-        )
+    progress = _LongTextProgress(update, context)
+    try:
+        if isinstance(core_backend, HttpCoreBackend):
+            translated = await _http_translation_reply(
+                core_backend, request, input_limit=input_limit, progress=progress
+            )
+        else:
+            service: TermService = context.application.bot_data[SERVICE_KEY]
+            translator: SentenceTranslator = context.application.bot_data[TRANSLATOR_KEY]
+            translated = await telegram_translation_reply(
+                service,
+                translator,
+                request,
+                input_limit=input_limit,
+                progress=progress,
+            )
+    except BaseException:
+        # Cleanup is best-effort and must never mask the original error
+        # (including a cancellation, where the next await may cancel again).
+        try:
+            await progress.finish(failed=True)
+        except BaseException:
+            LOGGER.info("long-text progress cleanup failed")
+        raise
+    await progress.finish()
     if not await _passes_delivery_gate(update, context):
         LOGGER.info(
             "translation reply skipped: authorization changed before delivery "
@@ -2745,6 +2932,7 @@ async def _http_translation_reply(
     request: TranslationRequest,
     *,
     input_limit: int = LLM_INPUT_CHAR_LIMIT,
+    progress: _LongTextProgress | None = None,
 ) -> TranslationReply:
     """Serve `/tr` and `/sentence` via an independent Core HTTP service."""
     prepared = strip_telegram_wrapper_noise(request.text, preserve_source=True)
@@ -2792,9 +2980,14 @@ async def _http_translation_reply(
         if len(prepared) > LLM_INPUT_CHAR_LIMIT
         else request.forced_to_chinese
     )
+    if progress is not None:
+        progress.expect(_long_text_segment_total(prepared, http=True))
     outcome = await backend.translate_text(
         prepared,
         to_chinese=resolved_direction,
+        before_llm_call=(
+            progress.before_llm_call if progress is not None else None
+        ),
     )
     return _telegram_reply(outcome)
 
@@ -2805,6 +2998,7 @@ async def telegram_translation_reply(
     request: TranslationRequest,
     *,
     input_limit: int = LLM_INPUT_CHAR_LIMIT,
+    progress: _LongTextProgress | None = None,
 ) -> TranslationReply:
     """Run the shared pipeline with the Telegram markup hook."""
     # The wrapper is stripped from the plain text Core reads for the dictionary
@@ -2817,6 +3011,8 @@ async def telegram_translation_reply(
     prepared = strip_telegram_wrapper_noise(request.text, preserve_source=True)
     if not prepared.strip():
         return TranslationReply(EMPTY_INPUT_MESSAGE)
+    if progress is not None:
+        progress.expect(_long_text_segment_total(prepared, http=False))
     outcome = await translate_request_async(
         service,
         translator,
@@ -2827,6 +3023,9 @@ async def telegram_translation_reply(
         ),
         input_limit=input_limit,
         markup_translator=_telegram_markup_translator(translator),
+        before_llm_call=(
+            progress.before_llm_call if progress is not None else None
+        ),
         offload=asyncio.to_thread,
     )
     return _telegram_reply(outcome)

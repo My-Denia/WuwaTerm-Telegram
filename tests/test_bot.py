@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import os
 import re
@@ -169,6 +170,10 @@ class FakeBot:
         self.overrides = dict(overrides or {})
         self.member_calls: list[tuple[int, int]] = []
         self.sent_messages: list[tuple[int, str]] = []
+        self.edits: list[tuple[int, int, str]] = []
+        self.deleted: list[tuple[int, int]] = []
+        self.edit_raises = False
+        self.delete_raises = False
         self.left_chats: list[int] = []
 
     async def get_chat_member(self, chat_id: int, user_id: int):
@@ -181,6 +186,18 @@ class FakeBot:
     async def send_message(self, chat_id: int, text: str, **kwargs):
         self.sent_messages.append((chat_id, text))
         return SimpleNamespace(message_id=999)
+
+    async def edit_message_text(self, chat_id: int, message_id: int, text: str, **kwargs):
+        if self.edit_raises:
+            raise TelegramError("edit failed")
+        self.edits.append((chat_id, message_id, text))
+        return SimpleNamespace(message_id=message_id)
+
+    async def delete_message(self, chat_id: int, message_id: int):
+        if self.delete_raises:
+            raise TelegramError("delete failed")
+        self.deleted.append((chat_id, message_id))
+        return True
 
     async def leave_chat(self, chat_id: int):
         self.left_chats.append(chat_id)
@@ -5246,3 +5263,258 @@ def test_t2_status_unknown_reset_corrupt_owner_only(sample_db, tmp_path):
     asyncio.run(status_command(upd_own, ctx_own))
     assert queue.is_persistence_corrupt() is False
     assert "已备份原损坏队列文件并重置队列" in msg_own.replies[0][0]
+
+
+# --- /kb knowledge-inspect-v1 consumption ---
+
+
+class InspectBackend:
+    """A backend that answers inspect and records any legacy lookup."""
+
+    def __init__(
+        self,
+        inspect_result=None,
+        *,
+        raises: Exception | None = None,
+        legacy_terms=(),
+    ):
+        self.inspect_result = inspect_result
+        self.raises = raises
+        self.legacy_terms = tuple(legacy_terms)
+        self.legacy_calls: list[str] = []
+
+    async def inspect_knowledge(self, _query, *, limit=2):
+        if self.raises is not None:
+            raise self.raises
+        return self.inspect_result
+
+    async def lookup_localized_terms(self, *_args, **_kwargs):
+        self.legacy_calls.append("localized")
+        return ()
+
+    async def lookup_terms(self, *_args, **_kwargs):
+        self.legacy_calls.append("terms")
+        return list(self.legacy_terms)
+
+    async def query_knowledge(self, *_args, **_kwargs):
+        self.legacy_calls.append("knowledge")
+        return CoreKnowledgeResult(available=True)
+
+
+def test_kb_prefers_knowledge_inspect_when_the_core_supports_it(sample_db):
+    from wuwaterm_telegram.core_backend import CoreKnowledgeInspect, CoreLocalizedTerm
+
+    update, message = fake_update()
+    context = fake_context(sample_db, ["声骸"])
+    backend = InspectBackend(
+        CoreKnowledgeInspect(
+            surface="声骸",
+            provenance="official_confirmed",
+            provenance_reason="Exact match in official terms dictionary.",
+            knowledge_status="available",
+            official=CoreLocalizedTerm(
+                zh="声骸", en="Echo", ja="音骸", ko="성해", category="term"
+            ),
+            examples_available=True,
+        )
+    )
+    context.application.bot_data[CORE_BACKEND_KEY] = backend
+
+    asyncio.run(kb_command(update, context))
+
+    text = message.replies[0][0]
+    assert "官方收录" in text and "四语" in text
+    assert "日 音骸" in text and "韩 성해" in text
+    # The inspect answer replaced the three legacy endpoints entirely.
+    assert backend.legacy_calls == []
+
+
+def test_kb_falls_back_to_the_dictionary_when_inspect_fails(sample_db):
+    from wuwaterm_telegram.core_backend import CoreTermMatch
+
+    update, message = fake_update()
+    context = fake_context(sample_db, ["Echo"])
+    backend = InspectBackend(
+        raises=CoreBackendError("timeout"),
+        legacy_terms=(CoreTermMatch(zh="声骸", en="Echo", reason="exact"),),
+    )
+    context.application.bot_data[CORE_BACKEND_KEY] = backend
+
+    asyncio.run(kb_command(update, context))
+
+    text = message.replies[0][0]
+    assert "官方收录" in text and "Echo" in text
+    assert backend.legacy_calls == ["localized", "terms", "knowledge"]
+
+
+# --- long-text progress ---
+
+
+def _http_translation_backend(requests: list[dict]):
+    from wuwaterm_telegram.core_backend import HttpCoreBackend
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/meta":
+            return httpx.Response(
+                200,
+                json={
+                    "service_version": "0.32.5",
+                    "api_version": "v1",
+                    "llm_configured": True,
+                },
+            )
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(
+                200,
+                json={"api_version": "v1", "capabilities": [], "request_id": "r"},
+            )
+        assert request.url.path == "/v1/translations"
+        body = json.loads(request.content)
+        requests.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "kind": "llm",
+                "text": f"译文{len(requests)}",
+                "direction": body.get("to", "en"),
+            },
+        )
+
+    return HttpCoreBackend(
+        "http://127.0.0.1:8000", transport=httpx.MockTransport(handler)
+    )
+
+
+def test_long_http_translation_sends_progress_and_cleans_it_up(sample_db):
+    requests: list[dict] = []
+    context = fake_context(sample_db, ["A" * 2500])
+    context.application.bot_data[CORE_BACKEND_KEY] = _http_translation_backend(
+        requests
+    )
+    update, message = fake_update(chat_id=1, chat_type="private", message_id=710)
+
+    asyncio.run(term_command(update, context))
+
+    # 2500 chars is two 1800-char HTTP segments.
+    assert len(requests) == 2
+    assert context.bot.sent_messages == [(1, "正在翻译长文（1/2 段）…")]
+    assert context.bot.deleted == [(1, 999)]
+    assert len(message.replies) == 1
+
+
+def test_single_segment_translation_sends_no_progress_message(sample_db):
+    requests: list[dict] = []
+    context = fake_context(sample_db, ["hello"])
+    context.application.bot_data[CORE_BACKEND_KEY] = _http_translation_backend(
+        requests
+    )
+    update, message = fake_update(chat_id=1, chat_type="private", message_id=711)
+
+    asyncio.run(term_command(update, context))
+
+    assert len(requests) == 1
+    assert context.bot.sent_messages == []
+    assert context.bot.edits == [] and context.bot.deleted == []
+    assert len(message.replies) == 1
+
+
+def test_progress_edit_failure_does_not_block_the_translation(monkeypatch, sample_db):
+    from wuwaterm_telegram import bot as bot_module
+
+    monkeypatch.setattr(bot_module, "_LONG_TEXT_PROGRESS_MIN_INTERVAL_SECONDS", 0.0)
+    requests: list[dict] = []
+    context = fake_context(sample_db, ["A" * 2500])
+    context.application.bot_data[CORE_BACKEND_KEY] = _http_translation_backend(
+        requests
+    )
+    context.bot.edit_raises = True
+    update, message = fake_update(chat_id=1, chat_type="private", message_id=712)
+
+    asyncio.run(term_command(update, context))
+
+    assert context.bot.edits == []  # every edit failed
+    assert context.bot.deleted == [(1, 999)]
+    assert len(message.replies) == 1  # the translation still arrived
+
+
+def test_progress_throttles_edits_and_finishes_with_one_delete(sample_db):
+    from wuwaterm_telegram.bot import _LongTextProgress
+
+    now = [0.0]
+    update, _message = fake_update()
+    context = fake_context(sample_db, [])
+    progress = _LongTextProgress(update, context, clock=lambda: now[0])
+    progress.expect(3)
+
+    async def run():
+        await progress.before_llm_call()  # sends 1/3
+        now[0] = 0.5
+        await progress.before_llm_call()  # throttled
+        now[0] = 2.0
+        await progress.before_llm_call()  # edits 3/3
+        await progress.finish()
+
+    asyncio.run(run())
+
+    assert context.bot.sent_messages == [(1, "正在翻译长文（1/3 段）…")]
+    assert context.bot.edits == [(1, 999, "正在翻译长文（3/3 段）…")]
+    assert context.bot.deleted == [(1, 999)]
+
+
+def test_progress_is_silent_for_one_segment(sample_db):
+    from wuwaterm_telegram.bot import _LongTextProgress
+
+    update, _message = fake_update()
+    context = fake_context(sample_db, [])
+    progress = _LongTextProgress(update, context)
+    progress.expect(1)
+
+    asyncio.run(progress.before_llm_call())
+    asyncio.run(progress.finish())
+
+    assert context.bot.sent_messages == []
+    assert context.bot.edits == [] and context.bot.deleted == []
+
+
+def test_progress_stops_updating_after_authorization_is_revoked(sample_db):
+    from wuwaterm_telegram.bot import _LongTextProgress
+
+    now = [0.0]
+    update, _message = fake_update(
+        chat_id=-2001, chat_type="supergroup", user_id=22
+    )
+    context = fake_context(sample_db, [], member_status="member")
+    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
+    settings.set_public(-2001, True)
+    progress = _LongTextProgress(update, context, clock=lambda: now[0])
+    progress.expect(3)
+
+    async def run():
+        await progress.before_llm_call()  # authorized: sends 1/3
+        settings.disallow(-2001)  # /revoke lands mid-translation
+        now[0] = 5.0
+        await progress.before_llm_call()  # no edit after revocation
+        await progress.finish()
+
+    asyncio.run(run())
+
+    assert context.bot.sent_messages == [(-2001, "正在翻译长文（1/3 段）…")]
+    assert context.bot.edits == []
+    assert context.bot.deleted == [(-2001, 999)]
+
+
+def test_progress_replaces_the_placeholder_when_delete_fails(sample_db):
+    from wuwaterm_telegram.bot import _LongTextProgress
+
+    update, _message = fake_update()
+    context = fake_context(sample_db, [])
+    context.bot.delete_raises = True
+    progress = _LongTextProgress(update, context)
+    progress.expect(2)
+
+    asyncio.run(progress.before_llm_call())
+    asyncio.run(progress.finish())
+
+    # No "translating" orphan survives a failed delete.
+    assert context.bot.deleted == []
+    assert context.bot.edits == [(1, 999, "（翻译完成）")]
