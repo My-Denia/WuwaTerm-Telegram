@@ -39,6 +39,7 @@ from wuwaterm.application import (
     LocalizedTermsUnavailableError,
     OperationExecutionBudget,
     SentenceTranslator,
+    TRANSLATION_ERROR_CODES,
     TRANSLATION_UNAVAILABLE_NOTICE,
     TermService,
     TranslationContext,
@@ -829,17 +830,36 @@ def _serialize_translation_context(
     return payload
 
 
+# Allowlist of upstream Core API error codes safe to propagate and log.
+# Reuses Core's published contract codes as the single source of truth, plus
+# fixed standard HTTP/service codes that proxies or newer Core builds may emit.
+_ALLOWED_UPSTREAM_ERROR_CODES = TRANSLATION_ERROR_CODES | frozenset(
+    {
+        "not_found",
+        "method_not_allowed",
+        "conflict",
+        "upstream_rate_limited",
+        "dictionary_unavailable",
+        "service_unavailable",
+        "timeout",
+    }
+)
+
+
 def _extract_error_code(response: httpx.Response) -> str:
+    raw_code: object = None
     try:
         data = response.json()
         if isinstance(data, dict):
             err = data.get("error")
-            if isinstance(err, dict) and isinstance(err.get("code"), str):
-                return err["code"]
-            if isinstance(data.get("code"), str):
-                return data["code"]
+            if isinstance(err, dict) and "code" in err:
+                raw_code = err.get("code")
+            else:
+                raw_code = data.get("code")
     except ValueError:
         pass
+    if isinstance(raw_code, str) and raw_code in _ALLOWED_UPSTREAM_ERROR_CODES:
+        return raw_code
     if response.status_code == 401:
         return "unauthorized"
     if response.status_code == 403:
