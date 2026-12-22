@@ -1595,7 +1595,7 @@ def test_delivery_gate_skip_logs_redacted_ids(monkeypatch, caplog, sample_db):
 
 def test_command_menu_lists_every_canonical_command():
     names = [command.command for command in BOT_COMMANDS]
-    assert names == ["tr", "sentence", "review", "help", "start", "about", "status", "public", "grant", "revoke"]
+    assert names == ["tr", "sentence", "kb", "review", "help", "start", "about", "status", "public", "grant", "revoke"]
     assert all(command.description.strip() and len(command.description) <= 256 for command in BOT_COMMANDS)
 
 
@@ -2969,14 +2969,7 @@ def test_formatted_reply_without_llm_uses_plain_fallback(monkeypatch, sample_db)
 
     asyncio.run(term_command(update, context))
 
-    assert message.replies == [
-        (
-            "不存在词条\n\n"
-            "(词典外,机器直译)\n"
-            "(Not in official dictionary; machine-translated)",
-            None,
-        )
-    ]
+    assert message.replies == [("不存在词条", None)]
     assert message.reply_kwargs == [{"do_quote": False}]
 
 
