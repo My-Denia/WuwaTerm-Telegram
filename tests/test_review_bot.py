@@ -347,7 +347,7 @@ def test_translation_reply_carries_the_plain_text_for_llm_results_only():
 
     llm = _telegram_reply(TranslationOutcome(kind=KIND_LLM, text="Hello", dictionary_miss=True))
     assert llm.review_target == "Hello" and llm.review_direction == "en"
-    assert "词典外" in llm.text  # the flag stays in the sent text, not in the review text
+    assert llm.text == "Hello"  # a dictionary miss never leaks into the sent text
     exact = _telegram_reply(TranslationOutcome(kind=KIND_EXACT, text="Echo"))
     assert exact.review_target is None
 
@@ -387,6 +387,64 @@ def test_tr_command_adds_the_review_button_to_a_model_translation_only(monkeypat
     asyncio.run(term_command(exact_update, exact_context))
     assert all("reply_markup" not in kw for kw in exact_message.reply_kwargs)
     assert text.startswith("Jinhsi says hello")
+
+
+def test_dictionary_miss_offers_a_bounded_kb_button_instead_of_a_text_tail(
+    monkeypatch, sample_db
+):
+    from test_bot import enable_mock_llm, fake_context, fake_update
+    from wuwaterm_telegram.bot import term_command
+
+    calls = []
+    enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: "Unlisted term")
+    store = ReviewJobStore()
+    context = fake_context(sample_db, ["不存在词条"])
+    context.application.bot_data[REVIEW_STORE_KEY] = store
+    context.application.bot_data[REVIEW_BACKEND_KEY] = FakeBackend(semantic=False)
+    update, message = fake_update()
+
+    asyncio.run(term_command(update, context))
+
+    # The translation is clean; the miss becomes one quiet button on the same
+    # time-limited record /review already uses.
+    assert message.replies[0][0] == "Unlisted term"
+    markup = message.reply_kwargs[-1]["reply_markup"]
+    assert [row[0].text for row in markup.inline_keyboard] == ["查词条"]
+    record_id = markup.inline_keyboard[0][0].callback_data.split(":")[1]
+    record = store.get_translation(1, record_id)
+    assert record is not None and record.source == "不存在词条"
+
+
+def test_kb_button_callback_looks_up_the_stored_source(monkeypatch, sample_db):
+    from test_bot import enable_mock_llm, fake_context, fake_update
+    from wuwaterm_telegram.bot import term_command
+
+    calls = []
+    enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: "Unlisted term")
+    context = fake_context(sample_db, ["不存在词条"])
+    store = ReviewJobStore()
+    context.application.bot_data[REVIEW_STORE_KEY] = store
+    context.application.bot_data[REVIEW_BACKEND_KEY] = FakeBackend(semantic=False)
+    update, message = fake_update()
+    asyncio.run(term_command(update, context))
+    record_id = message.reply_kwargs[-1]["reply_markup"].inline_keyboard[0][0]
+    record_id = record_id.callback_data.split(":")[1]
+
+    result = Msg(500, "Unlisted term")
+    query = Query(f"rv:{record_id}:k", result)
+    callback_update = SimpleNamespace(
+        effective_message=result,
+        effective_chat=SimpleNamespace(id=1, type="private"),
+        effective_user=SimpleNamespace(id=OWNER),
+        callback_query=query,
+    )
+
+    asyncio.run(review_bot.review_callback(callback_update, context))
+
+    assert query.answers == [(None, False)]
+    text, kwargs = result.sent[0]
+    assert "未收录" in text and "知识库当前不可用" in text
+    assert kwargs["parse_mode"] == "HTML"
 
 
 def test_a_review_that_stopped_early_can_be_run_again(tmp_path):

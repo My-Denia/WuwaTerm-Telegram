@@ -3,7 +3,8 @@
 Supports two execution modes behind one clean contract:
 - ``HttpCoreBackend`` (service consumption mode): talks to an independently
   deployed WuwaTerm Core HTTP API (``/v1/meta``, ``/v1/capabilities``,
-  ``/v1/dictionary``, ``/v1/terms``, ``/v1/translations``, ``/v1/reviews``,
+  ``/v1/dictionary``, ``/v1/terms``, ``/v1/terms/localized``,
+  ``/v1/knowledge/query``, ``/v1/translations``, ``/v1/reviews``,
   ``/v1/semantic-reviews``, ``/v1/structure-checks``) with runtime capability
   negotiation and safe degradation when optional capabilities are absent.
 - ``LocalCoreBackend`` (embedded compatibility mode): calls the in-process
@@ -16,6 +17,7 @@ import asyncio
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import logging
+from pathlib import Path
 import re
 import time
 from typing import Any, Awaitable, Callable, Iterator, Literal, Mapping, Protocol, Sequence, TypeVar
@@ -30,6 +32,9 @@ from wuwaterm.application import (
     KIND_LLM,
     LLM_INPUT_CHAR_LIMIT,
     LLMTranslationError,
+    KnowledgeRuntime,
+    KnowledgeUnavailableError,
+    LocalizedTermsUnavailableError,
     OperationExecutionBudget,
     SentenceTranslator,
     TRANSLATION_UNAVAILABLE_NOTICE,
@@ -37,7 +42,12 @@ from wuwaterm.application import (
     TranslationContext,
     TranslationJob,
     TranslationOutcome,
+    build_knowledge_runtime,
     llm_configured,
+    lookup_localized_term_candidates,
+    lookup_localized_terms,
+    lookup_terms,
+    query_domain_knowledge,
     translate_request_async,
 )
 from wuwaterm.normalize import normalize_prose_text
@@ -93,6 +103,11 @@ DEFAULT_CAPABILITY_RETRY_COOLDOWN_SECONDS = 15.0
 DEFAULT_CORE_HTTP_TIMEOUT_SECONDS = 45.0
 DEFAULT_CORE_HEALTH_TIMEOUT_SECONDS = 5.0
 HTTP_TERM_QUERY_MAX_CHARS = 200
+# Same ceiling as Core's TERM_MATCH_LIMIT for /v1/terms and /v1/terms/localized.
+HTTP_TERM_MATCH_LIMIT = 5
+# Same ceilings as Core's knowledge query body.
+HTTP_KNOWLEDGE_QUERY_MAX_CHARS = 500
+HTTP_KNOWLEDGE_MAX_TOP_K = 10
 
 CoreModeSetting = Literal["auto", "http", "local"]
 ResolvedCoreMode = Literal["http", "local"]
@@ -276,6 +291,71 @@ class CoreTermMatch:
     zh: str
     en: str
     reason: str = ""
+    category: str = ""
+
+
+@dataclass(frozen=True)
+class CoreLocalizedTerm:
+    """One cross-language dictionary entry with every official surface it has.
+
+    ``ja``/``ko`` are None when the source does not localize that term.
+    ``match_kind`` is ``exact``, ``prefix`` or ``contains``.
+    """
+
+    zh: str
+    en: str
+    ja: str | None = None
+    ko: str | None = None
+    category: str = ""
+    match_kind: str = "exact"
+
+
+@dataclass(frozen=True)
+class CoreKnowledgeContext:
+    """One bounded bilingual context excerpt attached to a knowledge hit."""
+
+    kind: str
+    zh: str
+    en: str
+    truncated: bool = False
+
+
+@dataclass(frozen=True)
+class CoreKnowledgeRelation:
+    """One directed 1-hop relation attached to a knowledge hit."""
+
+    relation_type: str
+    direction: str
+    zh: str
+    en: str
+
+
+@dataclass(frozen=True)
+class CoreKnowledgeHit:
+    """Read-only domain knowledge evidence; never a mandatory term lock."""
+
+    zh: str
+    en: str
+    entity_type: str
+    trust_tier: str
+    context_gloss: str
+    source_file: str
+    contexts: tuple[CoreKnowledgeContext, ...] = ()
+    relations: tuple[CoreKnowledgeRelation, ...] = ()
+
+
+@dataclass(frozen=True)
+class CoreKnowledgeResult:
+    """Domain knowledge retrieval answer.
+
+    ``available`` is False when the service has no knowledge capability (an
+    older Core, or no revision-matched companion database). An unavailable
+    knowledge base is never reported as "nothing found".
+    """
+
+    available: bool
+    hits: tuple[CoreKnowledgeHit, ...] = ()
+    abstained: bool = False
 
 
 @dataclass(frozen=True)
@@ -299,6 +379,21 @@ class CoreBackend(Protocol):
     async def lookup_exact(
         self, query: str, *, to_chinese: bool = False
     ) -> str | None: ...
+
+    async def lookup_terms(self, query: str) -> list[CoreTermMatch]: ...
+
+    async def lookup_localized_terms(
+        self,
+        query: str,
+        *,
+        source_lang: str,
+        match: str = "candidates",
+        limit: int = HTTP_TERM_MATCH_LIMIT,
+    ) -> list[CoreLocalizedTerm]: ...
+
+    async def query_knowledge(
+        self, query: str, *, top_k: int = 3
+    ) -> CoreKnowledgeResult: ...
 
     async def translate_text(
         self,
@@ -349,10 +444,17 @@ class LocalCoreBackend:
         self,
         service: TermService,
         translator: SentenceTranslator,
+        *,
+        knowledge_db_path: str | Path | None = None,
     ) -> None:
         self._service = service
         self._translator = translator
         self._review = LiveReviewBackend(service, translator)
+        self._knowledge: KnowledgeRuntime | None = (
+            build_knowledge_runtime(knowledge_db_path)
+            if knowledge_db_path is not None
+            else None
+        )
 
     @property
     def backend_kind(self) -> Literal["http", "local"]:
@@ -382,6 +484,83 @@ class LocalCoreBackend:
             official = result.best.entry.zh if to_chinese else result.best.entry.en
             return official or None
         return None
+
+    async def lookup_terms(self, query: str) -> list[CoreTermMatch]:
+        matches = await asyncio.to_thread(lookup_terms, self._service, query)
+        return [
+            CoreTermMatch(
+                zh=item.zh,
+                en=item.en,
+                reason=item.reason,
+                category=item.category,
+            )
+            for item in matches
+        ]
+
+    async def lookup_localized_terms(
+        self,
+        query: str,
+        *,
+        source_lang: str,
+        match: str = "candidates",
+        limit: int = HTTP_TERM_MATCH_LIMIT,
+    ) -> list[CoreLocalizedTerm]:
+        bounded = max(1, min(int(limit), HTTP_TERM_MATCH_LIMIT))
+        try:
+            if match == "candidates":
+                entries = await asyncio.to_thread(
+                    lookup_localized_term_candidates,
+                    self._service,
+                    query,
+                    source_lang=source_lang,  # type: ignore[arg-type]
+                    limit=bounded,
+                )
+            else:
+                entries = await asyncio.to_thread(
+                    lookup_localized_terms,
+                    self._service,
+                    query,
+                    source_lang=source_lang,  # type: ignore[arg-type]
+                    limit=bounded,
+                )
+        except LocalizedTermsUnavailableError:
+            # The mounted dictionary carries no readable localization table:
+            # zh/en term lookup still answers, so this is not "no such term".
+            return []
+        return [
+            CoreLocalizedTerm(
+                zh=entry.zh,
+                en=entry.en,
+                ja=entry.ja,
+                ko=entry.ko,
+                category=entry.category,
+                match_kind=getattr(entry, "match_kind", "exact"),
+            )
+            for entry in entries
+        ]
+
+    async def query_knowledge(
+        self, query: str, *, top_k: int = 3
+    ) -> CoreKnowledgeResult:
+        if not query.strip():
+            return CoreKnowledgeResult(available=True, abstained=True)
+        if self._knowledge is None:
+            return CoreKnowledgeResult(available=False)
+        try:
+            result = await asyncio.to_thread(
+                query_domain_knowledge,
+                self._service,
+                self._knowledge,
+                query,
+                top_k=max(1, min(int(top_k), HTTP_KNOWLEDGE_MAX_TOP_K)),
+            )
+        except KnowledgeUnavailableError:
+            return CoreKnowledgeResult(available=False)
+        return CoreKnowledgeResult(
+            available=True,
+            hits=tuple(_knowledge_hit_from_core(hit) for hit in result.hits),
+            abstained=bool(result.abstained),
+        )
 
     async def translate_text(
         self,
@@ -467,6 +646,9 @@ class LocalCoreBackend:
         )
 
     async def aclose(self) -> None:
+        if self._knowledge is not None:
+            self._knowledge.close()
+            self._knowledge = None
         await self._translator.aclose()
 
 
@@ -522,6 +704,79 @@ def _extract_error_code(response: httpx.Response) -> str:
     if response.status_code >= 500:
         return "llm_unavailable"
     return "invalid_request"
+
+
+def _optional_surface(value: object) -> str | None:
+    """A localized surface, kept None when the source does not localize it."""
+    if not isinstance(value, str):
+        return None
+    return value or None
+
+
+def _knowledge_hit_from_core(hit: object) -> CoreKnowledgeHit:
+    """Map one Core ``KnowledgeQueryHit`` without importing its private types."""
+    contexts = tuple(
+        CoreKnowledgeContext(
+            kind=str(getattr(item, "context_kind", "")),
+            zh=str(getattr(item, "zh_text", "")),
+            en=str(getattr(item, "en_text", "")),
+            truncated=bool(getattr(item, "truncated", False)),
+        )
+        for item in getattr(hit, "contexts", ()) or ()
+    )
+    relations = tuple(
+        CoreKnowledgeRelation(
+            relation_type=str(getattr(item, "relation_type", "")),
+            direction=str(getattr(item, "direction", "")),
+            zh=str(getattr(item, "related_zh", "")),
+            en=str(getattr(item, "related_en", "")),
+        )
+        for item in getattr(hit, "relations", ()) or ()
+    )
+    return CoreKnowledgeHit(
+        zh=str(getattr(hit, "zh", "")),
+        en=str(getattr(hit, "en", "")),
+        entity_type=str(getattr(hit, "entity_type", "")),
+        trust_tier=str(getattr(hit, "trust_tier", "")),
+        context_gloss=str(getattr(hit, "context_gloss", "")),
+        source_file=str(getattr(hit, "source_file", "")),
+        contexts=contexts,
+        relations=relations,
+    )
+
+
+def _knowledge_hit_from_wire(item: Mapping[str, Any]) -> CoreKnowledgeHit:
+    """Map one ``/v1/knowledge/query`` hit from its published JSON shape."""
+    contexts = tuple(
+        CoreKnowledgeContext(
+            kind=str(entry.get("context_kind", "")),
+            zh=str(entry.get("zh_text", "")),
+            en=str(entry.get("en_text", "")),
+            truncated=bool(entry.get("truncated", False)),
+        )
+        for entry in item.get("contexts") or ()
+        if isinstance(entry, Mapping)
+    )
+    relations = tuple(
+        CoreKnowledgeRelation(
+            relation_type=str(entry.get("relation_type", "")),
+            direction=str(entry.get("direction", "")),
+            zh=str(entry.get("related_zh", "")),
+            en=str(entry.get("related_en", "")),
+        )
+        for entry in item.get("relations") or ()
+        if isinstance(entry, Mapping)
+    )
+    return CoreKnowledgeHit(
+        zh=str(item.get("zh", "")),
+        en=str(item.get("en", "")),
+        entity_type=str(item.get("entity_type", "")),
+        trust_tier=str(item.get("trust_tier", "")),
+        context_gloss=str(item.get("context_gloss", "")),
+        source_file=str(item.get("source_file", "")),
+        contexts=contexts,
+        relations=relations,
+    )
 
 
 _T = TypeVar("_T")
@@ -1106,6 +1361,7 @@ class HttpCoreBackend:
                 zh=str(item.get("zh", "")),
                 en=str(item.get("en", "")),
                 reason=str(item.get("reason", "")),
+                category=str(item.get("category", "")),
             )
             for item in matches
             if isinstance(item, Mapping)
@@ -1142,6 +1398,126 @@ class HttpCoreBackend:
                 if official:
                     return official
         return None
+
+    async def lookup_terms(self, query: str) -> list[CoreTermMatch]:
+        query = query.strip()
+        if not query or len(query) > HTTP_TERM_QUERY_MAX_CHARS:
+            return []
+        try:
+            return await self._lookup_terms(query)
+        except CoreBackendError as exc:
+            if exc.code in {"invalid_request", "input_too_long"}:
+                return []
+            raise
+
+    async def lookup_localized_terms(
+        self,
+        query: str,
+        *,
+        source_lang: str,
+        match: str = "candidates",
+        limit: int = HTTP_TERM_MATCH_LIMIT,
+    ) -> list[CoreLocalizedTerm]:
+        query = query.strip()
+        if not query or len(query) > HTTP_TERM_QUERY_MAX_CHARS:
+            return []
+        params = {
+            "q": query,
+            "source_lang": source_lang,
+            "limit": max(1, min(int(limit), HTTP_TERM_MATCH_LIMIT)),
+            "match": "candidates" if match == "candidates" else "exact",
+        }
+        try:
+            resp = await self._client.get(
+                "/v1/terms/localized", params=params, timeout=self._timeout_seconds
+            )
+        except httpx.TimeoutException as exc:
+            raise CoreBackendError("timeout") from exc
+        except httpx.HTTPError as exc:
+            raise CoreBackendError("llm_unavailable") from exc
+        if resp.status_code == 404:
+            # Core without the localized endpoint: zh/en term lookup still runs.
+            return []
+        if resp.status_code != 200:
+            code = _extract_error_code(resp)
+            if code in {
+                "localized_terms_unavailable",
+                "invalid_request",
+                "input_too_long",
+            }:
+                return []
+            raise CoreBackendError(code)
+        try:
+            body = resp.json()
+        except ValueError as exc:
+            raise CoreBackendError("invalid_response") from exc
+        raw_matches = body.get("matches") if isinstance(body, Mapping) else None
+        if not isinstance(raw_matches, list):
+            raise CoreBackendError("invalid_response")
+        terms: list[CoreLocalizedTerm] = []
+        for item in raw_matches:
+            if not isinstance(item, Mapping):
+                continue
+            terms.append(
+                CoreLocalizedTerm(
+                    zh=str(item.get("zh", "")),
+                    en=str(item.get("en", "")),
+                    ja=_optional_surface(item.get("ja")),
+                    ko=_optional_surface(item.get("ko")),
+                    category=str(item.get("category", "")),
+                    match_kind=str(item.get("match_kind", "exact")),
+                )
+            )
+        return terms
+
+    async def query_knowledge(
+        self, query: str, *, top_k: int = 3
+    ) -> CoreKnowledgeResult:
+        query = query.strip()
+        if not query:
+            return CoreKnowledgeResult(available=True, abstained=True)
+        body = {
+            "query": query,
+            "top_k": max(1, min(int(top_k), HTTP_KNOWLEDGE_MAX_TOP_K)),
+            "mode": "lexical",
+        }
+        try:
+            resp = await self._client.post(
+                "/v1/knowledge/query", json=body, timeout=self._timeout_seconds
+            )
+        except httpx.TimeoutException as exc:
+            raise CoreBackendError("timeout") from exc
+        except httpx.HTTPError as exc:
+            raise CoreBackendError("llm_unavailable") from exc
+        if resp.status_code == 404:
+            # Older Core has no knowledge route at all.
+            return CoreKnowledgeResult(available=False)
+        if resp.status_code != 200:
+            code = _extract_error_code(resp)
+            if code == "knowledge_unavailable":
+                return CoreKnowledgeResult(available=False)
+            raise CoreBackendError(code)
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise CoreBackendError("invalid_response") from exc
+        if not isinstance(data, Mapping):
+            raise CoreBackendError("invalid_response")
+        raw_hits = data.get("hits")
+        hits = (
+            tuple(
+                _knowledge_hit_from_wire(item)
+                for item in raw_hits
+                if isinstance(item, Mapping)
+            )
+            if isinstance(raw_hits, list)
+            else ()
+        )
+        return CoreKnowledgeResult(
+            available=True,
+            hits=hits,
+            abstained=bool(data.get("abstained", False)),
+        )
 
     async def llm_available(
         self,
