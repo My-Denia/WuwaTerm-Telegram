@@ -13,7 +13,10 @@ import re
 from typing import Sequence
 
 from .core_backend import (
+    CoreInspectDossier,
+    CoreInspectSense,
     CoreKnowledgeHit,
+    CoreKnowledgeInspect,
     CoreKnowledgeResult,
     CoreLocalizedTerm,
     CoreTermMatch,
@@ -46,6 +49,13 @@ _MAX_CANDIDATES = 5
 _MAX_KNOWLEDGE_HITS = 3
 _MAX_CONTEXTS = 1
 _MAX_RELATIONS = 2
+_MAX_INSPECT_DOSSIERS = 2
+_MAX_INSPECT_DOSSIER_RELATIONS = 2
+_MAX_INSPECT_SENSES = 3
+_MAX_INSPECT_PHRASES = 3
+_MAX_INSPECT_RELATIONS = 4
+_SUMMARY_UNITS = 150
+_EXAMPLE_UNITS = 140
 # Room kept free below the hard Telegram limit for separator accounting.
 _MESSAGE_MARGIN = 64
 
@@ -349,6 +359,181 @@ def _empty_sections(
             ],
         )
     ]
+
+
+_INSPECT_TITLES = {
+    "official_confirmed": "官方收录 Official",
+    "retrieval_candidate": "检索候选 Retrieval candidate",
+    "unrecorded_model": "未收录 Not recorded",
+}
+_INSPECT_UNAVAILABLE_TITLE = "知识库暂不可用 Knowledge base unavailable"
+
+
+def _inspect_title(inspect: CoreKnowledgeInspect) -> str:
+    """The four-state heading; an unavailable base is never "not recorded"."""
+    title = _INSPECT_TITLES.get(inspect.provenance or "")
+    if title is not None:
+        return title
+    if inspect.knowledge_status == "unavailable":
+        return _INSPECT_UNAVAILABLE_TITLE
+    if inspect.provenance:
+        # A client-overlaid state this adapter does not produce (for example
+        # ``user_confirmed``): never claim it is unrecorded.
+        return "知识库 Knowledge"
+    return _INSPECT_TITLES["unrecorded_model"]
+
+
+def _inspect_dossier_lines(dossier: CoreInspectDossier) -> list[str]:
+    head = f"• <b>{_clip(dossier.zh or dossier.en, _SURFACE_UNITS)}</b>"
+    other = _clip(dossier.en or dossier.zh, _SURFACE_UNITS)
+    if other:
+        head += f" / {other}"
+    if dossier.entity_type:
+        head += f" · <code>{_clip(dossier.entity_type, 30)}</code>"
+    if dossier.field_role:
+        head += f" · <code>{_clip(dossier.field_role, 30)}</code>"
+    lines = [head]
+    if dossier.summary.strip():
+        lines.append(f"  摘要: {_clip(dossier.summary, _SUMMARY_UNITS)}")
+    for relation in dossier.relations[:_MAX_INSPECT_DOSSIER_RELATIONS]:
+        label = relation.label_zh or relation.label_en or relation.target
+        if (
+            relation.label_zh
+            and relation.label_en
+            and relation.label_en != relation.label_zh
+        ):
+            label = f"{relation.label_zh} / {relation.label_en}"
+        lines.append(
+            f"  关联: <code>{_clip(relation.relation_type, 30)}</code>"
+            f" → {_clip(label, _SURFACE_UNITS)}"
+        )
+    return lines
+
+
+def _inspect_sense_line(sense: CoreInspectSense) -> str:
+    notes: list[str] = []
+    if sense.is_multi_translation:
+        notes.append("多译")
+    if sense.is_multi_role:
+        notes.append("多角色")
+    suffix = f" · {'/'.join(notes)}" if notes else ""
+    count = f" · ×{sense.occurrence_count}" if sense.occurrence_count else ""
+    return (
+        f"• {_clip(sense.surface, _SURFACE_UNITS)} →"
+        f" {_clip(sense.en_norm, _SURFACE_UNITS)}"
+        f" · <code>{_clip(sense.field_role, 30)}</code>{count}{suffix}"
+    )
+
+
+def format_inspect_reply(
+    query: str, inspect: CoreKnowledgeInspect
+) -> tuple[str, str]:
+    """Build one bounded ``/kb`` answer from a ``knowledge-inspect-v1`` result.
+
+    The four-state heading is always shown. ``knowledge_status``
+    ``unavailable`` is stated as such and never as "not recorded", and a
+    ``corpus_free`` base says it has no bilingual examples instead of
+    implying the term is absent. The assembled reply reuses the same
+    UTF-16 budget and escaping as the dictionary reply.
+    """
+    header = (
+        f"wuwaterm /kb\n查询 Query: <b>{_query_snippet(query)}</b>"
+        f"\n\n<b>{_inspect_title(inspect)}</b>"
+    )
+    sections: list[tuple[str, list[str]]] = []
+    if inspect.official is not None:
+        official_lines = _official_lines((inspect.official,), ())
+        if official_lines:
+            sections.append(("<b>官方术语 Official terms</b>", official_lines))
+    if inspect.dossiers:
+        sections.append(
+            (
+                "<b>档案 Dossiers</b>",
+                [
+                    line
+                    for dossier in inspect.dossiers[:_MAX_INSPECT_DOSSIERS]
+                    for line in _inspect_dossier_lines(dossier)
+                ],
+            )
+        )
+    if inspect.senses:
+        sections.append(
+            (
+                "<b>多义项 Senses</b>",
+                [
+                    _inspect_sense_line(sense)
+                    for sense in inspect.senses[:_MAX_INSPECT_SENSES]
+                ],
+            )
+        )
+    if inspect.phrases:
+        sections.append(
+            (
+                "<b>固定短语 Phrases</b>",
+                [
+                    f"• {_clip(phrase.phrase_zh, _SURFACE_UNITS)}"
+                    f" ⇄ {_clip(phrase.phrase_en, _SURFACE_UNITS)}"
+                    + (f" · 支持 {phrase.support}" if phrase.support else "")
+                    for phrase in inspect.phrases[:_MAX_INSPECT_PHRASES]
+                ],
+            )
+        )
+    if inspect.relations:
+        sections.append(
+            (
+                "<b>关系 Relations</b>",
+                [
+                    f"• <code>{_clip(relation.relation_type, 30)}</code>"
+                    f" {'→' if relation.direction == 'outgoing' else '←'}"
+                    f" {_clip(relation.related_zh or relation.related_en, _SURFACE_UNITS)}"
+                    f" / {_clip(relation.related_en or relation.related_zh, _SURFACE_UNITS)}"
+                    for relation in inspect.relations[:_MAX_INSPECT_RELATIONS]
+                ],
+            )
+        )
+    if inspect.examples:
+        sections.append(
+            (
+                "<b>双语例句 Examples</b>",
+                [
+                    f"• {_clip(example.zh, _EXAMPLE_UNITS)}"
+                    f"\n  {_clip(example.en, _EXAMPLE_UNITS)}"
+                    for example in inspect.examples
+                ],
+            )
+        )
+
+    tail_lines: list[str] = []
+    if inspect.knowledge_status == "unavailable":
+        if inspect.official is not None:
+            tail_lines.extend(
+                [
+                    "知识库不可用，以上仅为词典结果。",
+                    "Knowledge base unavailable; dictionary results only.",
+                ]
+            )
+        else:
+            tail_lines.extend(
+                [
+                    "知识库不可用（未启用、缺失或版本不匹配）。",
+                    "Knowledge base unavailable (not enabled, missing or mismatched).",
+                ]
+            )
+    elif inspect.knowledge_status == "corpus_free" and not inspect.examples_available:
+        tail_lines.extend(
+            [
+                "知识库已加载，但没有可用的双语例句。",
+                "Knowledge base loaded, but no bilingual examples are available.",
+            ]
+        )
+    if inspect.truncated:
+        tail_lines.extend(
+            [
+                "内容较多，已省略部分条目。",
+                "Some entries were omitted to fit one message.",
+            ]
+        )
+    return _assemble(header, sections, "\n".join(tail_lines)), "HTML"
 
 
 def _assemble(
