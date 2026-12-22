@@ -2185,3 +2185,255 @@ def test_local_backend_term_lookup_and_knowledge_availability(sample_db):
     assert localized == []
     # No companion knowledge.db was configured for this embedded backend.
     assert knowledge.available is False
+
+
+# --- knowledge-inspect-v1 (POST /v1/knowledge/inspect) ---
+
+
+def _inspect_wire_payload() -> dict:
+    return {
+        "request_id": "req-inspect-1",
+        "surface": "声骸",
+        "provenance": "official_confirmed",
+        "provenance_reason": "Exact match in official terms dictionary.",
+        "knowledge_status": "available",
+        "knowledge_revision": "a" * 64,
+        "official": {
+            "zh": "声骸",
+            "en": "Echo",
+            "ja": "音骸",
+            "ko": "성해",
+            "category": "term",
+            "dictionary": {
+                "revision": "b" * 64,
+                "schema_version": "3",
+                "source_commit": None,
+                "source_game_version": "3.7",
+            },
+        },
+        "dossiers": [
+            {
+                "card_id": "c1",
+                "entity_id": "e1",
+                "entity_type": "monster",
+                "field_role": "name",
+                "zh": "声骸",
+                "zh_hant": "聲骸",
+                "en": "Echo",
+                "pronoun": "",
+                "summary": "残留于世界的战斗记忆。",
+                "relations": [
+                    {
+                        "relation_type": "belongs_to",
+                        "target": "e2",
+                        "label_zh": "溯回",
+                        "label_en": "Remnant",
+                    }
+                ],
+            }
+        ],
+        "senses": [
+            {
+                "surface": "声骸",
+                "en_norm": "Echo",
+                "field_role": "name",
+                "key_family": "k",
+                "occurrence_count": 12,
+                "is_multi_translation": True,
+                "is_multi_role": False,
+            }
+        ],
+        "phrases": [
+            {
+                "phrase_zh": "声骸强化",
+                "phrase_en": "Echo Enhancement",
+                "support": 3,
+                "dice": 0.5,
+                "pmi": 2.0,
+            }
+        ],
+        "relations": [
+            {
+                "relation_type": "member_of",
+                "direction": "outgoing",
+                "related_entity_id": "e3",
+                "related_zh": "瑝珑",
+                "related_en": "Huanglong",
+                "source_file": "f.json",
+            }
+        ],
+        "examples": [
+            {
+                "text_key": "t1",
+                "zh": "这片声骸很强。",
+                "en": "This Echo is strong.",
+                "match_kind": "exact",
+                "dialogue": None,
+            }
+        ],
+        "examples_available": True,
+        "truncated": False,
+        "truncated_reason": None,
+    }
+
+
+def test_http_inspect_negotiates_capability_maps_the_body_and_falls_back_on_404():
+    from wuwaterm_telegram.core_backend import CAP_KNOWLEDGE_INSPECT
+
+    responses = iter(
+        [
+            httpx.Response(200, json=_inspect_wire_payload()),
+            httpx.Response(404, json={"error": {"code": "not_found"}}),
+        ]
+    )
+    bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/meta":
+            return httpx.Response(200, json=_meta_payload())
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(
+                200,
+                json={
+                    "api_version": "v1",
+                    "capabilities": [CAP_KNOWLEDGE_INSPECT],
+                    "request_id": "req-cap-inspect",
+                },
+            )
+        assert request.url.path == "/v1/knowledge/inspect"
+        assert request.method == "POST"
+        bodies.append(json.loads(request.content))
+        return next(responses)
+
+    async def exercise():
+        backend = HttpCoreBackend(
+            "http://127.0.0.1:8000", transport=httpx.MockTransport(handler)
+        )
+        try:
+            matched = await backend.inspect_knowledge("声骸", limit=2)
+            old_core = await backend.inspect_knowledge("声骸", limit=2)
+        finally:
+            await backend.aclose()
+        return matched, old_core
+
+    matched, old_core = asyncio.run(exercise())
+
+    assert bodies[0] == {"surface": "声骸", "include_examples": True, "limit": 2}
+    assert matched is not None
+    assert matched.provenance == "official_confirmed"
+    assert matched.knowledge_status == "available"
+    assert matched.official is not None
+    assert (matched.official.zh, matched.official.en) == ("声骸", "Echo")
+    assert matched.official.ja == "音骸" and matched.official.ko == "성해"
+    assert matched.dossiers[0].summary == "残留于世界的战斗记忆。"
+    assert matched.dossiers[0].relations[0].label_zh == "溯回"
+    assert matched.senses[0].occurrence_count == 12
+    assert matched.phrases[0].phrase_en == "Echo Enhancement"
+    assert matched.relations[0].related_zh == "瑝珑"
+    assert matched.examples[0].zh == "这片声骸很强。"
+    assert matched.examples_available is True
+    assert matched.truncated is False
+    # An old Core without the route is a fallback, not an empty answer.
+    assert old_core is None
+
+
+def test_http_inspect_without_the_capability_never_posts():
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/v1/meta":
+            return httpx.Response(200, json=_meta_payload())
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(
+                200,
+                json={"api_version": "v1", "capabilities": [], "request_id": "r"},
+            )
+        raise AssertionError(f"unexpected request: {request.url}")
+
+    async def exercise():
+        backend = HttpCoreBackend(
+            "http://127.0.0.1:8000", transport=httpx.MockTransport(handler)
+        )
+        try:
+            return await backend.inspect_knowledge("声骸")
+        finally:
+            await backend.aclose()
+
+    assert asyncio.run(exercise()) is None
+    assert "/v1/knowledge/inspect" not in paths
+
+
+def test_local_inspect_uses_the_core_module_when_present(monkeypatch, sample_db):
+    from types import SimpleNamespace
+
+    from wuwaterm_telegram import core_backend
+
+    calls: list[tuple] = []
+
+    def fake_inspect(service, knowledge, surface, **kwargs):
+        calls.append((surface, knowledge, kwargs))
+        return SimpleNamespace(
+            surface=surface,
+            provenance="retrieval_candidate",
+            provenance_reason="Matched in companion knowledge base.",
+            knowledge_status="corpus_free",
+            official=None,
+            dossiers=(
+                SimpleNamespace(
+                    entity_type="resonator",
+                    field_role="name",
+                    zh="今汐",
+                    en="Jinhsi",
+                    summary="今州的令尹。",
+                    relations=(
+                        SimpleNamespace(
+                            relation_type="member_of",
+                            target="e2",
+                            label_zh="瑝珑",
+                            label_en="Huanglong",
+                        ),
+                    ),
+                ),
+            ),
+            senses=(),
+            phrases=(),
+            relations=(),
+            examples=(),
+            examples_available=False,
+        )
+
+    monkeypatch.setattr(core_backend, "_local_knowledge_inspect", lambda: fake_inspect)
+
+    async def exercise():
+        service = TermService(sample_db)
+        translator = SentenceTranslator(sample_db)
+        backend = LocalCoreBackend(service, translator)
+        try:
+            return await backend.inspect_knowledge("今汐", include_examples=False)
+        finally:
+            await backend.aclose()
+
+    result = asyncio.run(exercise())
+
+    assert result is not None
+    assert result.provenance == "retrieval_candidate"
+    assert result.knowledge_status == "corpus_free"
+    assert result.dossiers[0].relations[0].label_en == "Huanglong"
+    assert calls[0][0] == "今汐"
+    assert calls[0][2]["include_examples"] is False
+
+
+def test_local_inspect_falls_back_when_core_lacks_the_module(sample_db):
+    async def exercise():
+        service = TermService(sample_db)
+        translator = SentenceTranslator(sample_db)
+        backend = LocalCoreBackend(service, translator)
+        try:
+            return await backend.inspect_knowledge("声骸")
+        finally:
+            await backend.aclose()
+
+    # The pinned Core line has no wuwaterm.knowledge_inspect: /kb keeps the
+    # dictionary lookup unchanged instead of failing.
+    assert asyncio.run(exercise()) is None

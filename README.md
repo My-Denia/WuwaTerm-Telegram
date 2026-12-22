@@ -22,11 +22,11 @@ When the bot is authorized in a linked discussion group (`WUWATERM_CHANNEL_AUTOT
 
 | Command | What it does |
 | --- | --- |
-| `/tr [--to en\|zh] <text>` | Dictionary-first translation. Replying to a message with `/tr` translates that message. |
+| `/tr [--to en\|zh] <text>` | Dictionary-first translation. Replying to a message with `/tr` translates that message. Multi-segment long text shows one throttled progress message, edited in place and removed before the answer. |
 | `/term` | Same as `/tr`. |
 | `/sentence [--to en\|zh] <sentence>` | Whole-sentence input; same pipeline as `/tr`. Replying with `/sentence` translates that message. |
 | `/sent` | Same as `/sentence`. |
-| `/kb <term or name>` | Term and knowledge lookup with no model call: official Chinese/English/Japanese/Korean surfaces and category, ranked candidates, and related knowledge-base entries with their source and relations. Replying to a message with `/kb` looks up that message's text. |
+| `/kb <term or name>` | Term and knowledge lookup with no model call: official Chinese/English/Japanese/Korean surfaces and category, ranked candidates, and related knowledge-base entries with their source and relations. When Core offers `knowledge-inspect-v1` it answers with a four-state result (official, retrieval candidate, not recorded, knowledge base unavailable), dossier summaries, senses, phrases, relations and bilingual examples; an older Core keeps the dictionary answer. Replying to a message with `/kb` looks up that message's text. |
 | `/review` (alias `/check`) | Reviews a translation against its source; see [Reviewing a translation](#reviewing-a-translation). `/review last` returns to the previous result. |
 | `/about` | Dictionary source, pinned commit, term count, rate limit and whether a model is configured. |
 | `/status` | Owner-only runtime status (including sanitized channel queue, unknown delivery counts/reasons, and Core backend stats). Other callers get no reply. `/status unknown [list\|resend\|discard]` lets the owner (or an authorized group admin for their own group) inspect and explicitly dispose of `delivery_unknown` records. |

@@ -286,3 +286,196 @@ def test_assembly_drops_overflowing_lines_and_keeps_the_status_line():
     assert "status tail" in text
     assert "x" * 1500 in text
     assert "z" * 1500 not in text
+
+
+# --- knowledge-inspect-v1 rendering ---
+
+
+def _inspect(**overrides):
+    from wuwaterm_telegram.core_backend import CoreKnowledgeInspect
+
+    fields = dict(
+        surface="声骸",
+        provenance="official_confirmed",
+        provenance_reason="Exact match in official terms dictionary.",
+        knowledge_status="available",
+    )
+    fields.update(overrides)
+    return CoreKnowledgeInspect(**fields)
+
+
+def test_inspect_official_entry_renders_title_four_languages_and_details():
+    from wuwaterm_telegram.core_backend import (
+        CoreInspectDossier,
+        CoreInspectDossierRelation,
+        CoreInspectExample,
+        CoreInspectPhrase,
+        CoreInspectRelation,
+        CoreInspectSense,
+        CoreLocalizedTerm,
+    )
+    from wuwaterm_telegram.term_lookup import format_inspect_reply
+
+    inspect = _inspect(
+        official=CoreLocalizedTerm(
+            zh="声骸", en="Echo", ja="音骸", ko="성해", category="term"
+        ),
+        dossiers=(
+            CoreInspectDossier(
+                entity_type="monster",
+                field_role="name",
+                zh="声骸",
+                en="Echo",
+                summary="残留于世界的战斗记忆。",
+                relations=(
+                    CoreInspectDossierRelation(
+                        relation_type="belongs_to",
+                        target="e1",
+                        label_zh="溯回",
+                        label_en="Remnant",
+                    ),
+                ),
+            ),
+        ),
+        senses=(
+            CoreInspectSense(
+                surface="声骸",
+                en_norm="Echo",
+                field_role="name",
+                occurrence_count=12,
+                is_multi_translation=True,
+            ),
+        ),
+        phrases=(CoreInspectPhrase("声骸强化", "Echo Enhancement", 3),),
+        relations=(
+            CoreInspectRelation("member_of", "outgoing", "瑝珑", "Huanglong"),
+        ),
+        examples=(CoreInspectExample("这片声骸很强。", "This Echo is strong.", "exact"),),
+        examples_available=True,
+    )
+
+    text, mode = format_inspect_reply("声骸", inspect)
+
+    assert mode == "HTML"
+    assert "官方收录" in text
+    assert "四语" in text and "日 音骸" in text and "韩 성해" in text
+    assert "档案 Dossiers" in text and "残留于世界的战斗记忆。" in text
+    assert "belongs_to" in text and "溯回 / Remnant" in text
+    assert "多义项 Senses" in text and "×12" in text and "多译" in text
+    assert "固定短语 Phrases" in text and "声骸强化" in text
+    assert "关系 Relations" in text and "瑝珑 / Huanglong" in text
+    assert "双语例句 Examples" in text
+    assert "这片声骸很强。" in text and "This Echo is strong." in text
+    assert validate_telegram_html(text)
+
+
+def test_inspect_corpus_free_says_examples_are_missing_not_term_absent():
+    from wuwaterm_telegram.core_backend import CoreLocalizedTerm
+    from wuwaterm_telegram.term_lookup import format_inspect_reply
+
+    text, _ = format_inspect_reply(
+        "声骸",
+        _inspect(
+            provenance="unrecorded_model",
+            knowledge_status="corpus_free",
+            official=CoreLocalizedTerm(zh="声骸", en="Echo"),
+        ),
+    )
+
+    assert "没有可用的双语例句" in text
+    assert "未收录" in text  # Core said the term is unrecorded
+    assert validate_telegram_html(text)
+
+
+def test_inspect_unavailable_is_never_rendered_as_not_recorded():
+    from wuwaterm_telegram.term_lookup import format_inspect_reply
+
+    text, _ = format_inspect_reply(
+        "qqqqzzzz",
+        _inspect(provenance=None, knowledge_status="unavailable"),
+    )
+
+    assert "知识库暂不可用" in text
+    assert "未收录" not in text
+    assert "知识库不可用" in text
+
+
+def test_inspect_retrieval_candidate_title():
+    from wuwaterm_telegram.term_lookup import format_inspect_reply
+
+    text, _ = format_inspect_reply(
+        "今汐", _inspect(provenance="retrieval_candidate")
+    )
+
+    assert "检索候选" in text
+    assert "未收录" not in text
+
+
+def test_inspect_truncated_notes_omission():
+    from wuwaterm_telegram.term_lookup import format_inspect_reply
+
+    text, _ = format_inspect_reply("声骸", _inspect(truncated=True))
+
+    assert "已省略部分条目" in text
+
+
+def test_inspect_sections_are_escaped_and_budgeted_under_one_message():
+    from wuwaterm_telegram.core_backend import (
+        CoreInspectDossier,
+        CoreInspectDossierRelation,
+        CoreInspectExample,
+        CoreInspectPhrase,
+        CoreInspectRelation,
+        CoreInspectSense,
+        CoreLocalizedTerm,
+    )
+    from wuwaterm_telegram.term_lookup import format_inspect_reply
+
+    long_text = "很长的一行" * 200
+    inspect = _inspect(
+        official=CoreLocalizedTerm(
+            zh="官方<0> & 声骸", en="Official <0> & Echo", category="<b>term</b>"
+        ),
+        dossiers=tuple(
+            CoreInspectDossier(
+                entity_type="<type>&x",
+                field_role="<role>",
+                zh="实体<i> & 名",
+                en="Entity <i> & Name",
+                summary=long_text,
+                relations=(
+                    CoreInspectDossierRelation(
+                        relation_type="<rel>", target="t", label_zh="<lz>", label_en="<le>"
+                    ),
+                ),
+            )
+            for i in range(4)
+        ),
+        senses=tuple(
+            CoreInspectSense(
+                surface="<s>", en_norm="<e>", field_role="<f>", occurrence_count=1
+            )
+            for _ in range(4)
+        ),
+        phrases=tuple(
+            CoreInspectPhrase(f"<p{i}>", f"<q{i}>", 1) for i in range(4)
+        ),
+        relations=tuple(
+            CoreInspectRelation("<r>", "incoming", "<z>", "<en>") for _ in range(6)
+        ),
+        examples=tuple(
+            CoreInspectExample(long_text, long_text, "<kind>") for _ in range(4)
+        ),
+        examples_available=True,
+        truncated=True,
+    )
+
+    text, _ = format_inspect_reply("<b>声骸</b>", inspect)
+
+    assert "<script>" not in text
+    assert "<type>" not in text and "&lt;type&gt;&amp;x" in text
+    assert "<b>term</b>" not in text and "&lt;b&gt;term&lt;/b&gt;" in text
+    assert "<b>声骸</b>" not in text  # even the query is escaped
+    assert validate_telegram_html(text)
+    assert telegram_text_units(text) <= TELEGRAM_TEXT_MESSAGE_LIMIT
+    assert "官方收录" in text and "已省略部分条目" in text

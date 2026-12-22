@@ -4,7 +4,8 @@ Supports two execution modes behind one clean contract:
 - ``HttpCoreBackend`` (service consumption mode): talks to an independently
   deployed WuwaTerm Core HTTP API (``/v1/meta``, ``/v1/capabilities``,
   ``/v1/dictionary``, ``/v1/terms``, ``/v1/terms/localized``,
-  ``/v1/knowledge/query``, ``/v1/translations``, ``/v1/reviews``,
+  ``/v1/knowledge/query``, ``/v1/knowledge/inspect``, ``/v1/translations``,
+  ``/v1/reviews``,
   ``/v1/semantic-reviews``, ``/v1/structure-checks``) with runtime capability
   negotiation and safe degradation when optional capabilities are absent.
 - ``LocalCoreBackend`` (embedded compatibility mode): calls the in-process
@@ -16,6 +17,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from importlib import import_module
 import logging
 from pathlib import Path
 import re
@@ -97,6 +99,7 @@ CAP_PROTECTED_TRANSLATION = "protected-translation-v1"
 CAP_DICTIONARY_FALLBACK = "dictionary-fallback-v1"
 CAP_KNOWLEDGE_RETRIEVAL = "knowledge-retrieval-v1"
 CAP_HYBRID_RAG = "hybrid-rag-v1"
+CAP_KNOWLEDGE_INSPECT = "knowledge-inspect-v1"
 
 DEFAULT_CAPABILITY_CACHE_TTL_SECONDS = 60.0
 DEFAULT_CAPABILITY_RETRY_COOLDOWN_SECONDS = 15.0
@@ -110,6 +113,9 @@ HTTP_TERM_MATCH_LIMIT = 5
 # Same ceilings as Core's knowledge query body.
 HTTP_KNOWLEDGE_QUERY_MAX_CHARS = 500
 HTTP_KNOWLEDGE_MAX_TOP_K = 10
+# Same ceilings as Core's knowledge inspect body (surface, examples).
+HTTP_KNOWLEDGE_INSPECT_MAX_EXAMPLES = 5
+HTTP_KNOWLEDGE_INSPECT_DEFAULT_EXAMPLES = 2
 
 CoreModeSetting = Literal["auto", "http", "local"]
 ResolvedCoreMode = Literal["http", "local"]
@@ -361,6 +367,93 @@ class CoreKnowledgeResult:
 
 
 @dataclass(frozen=True)
+class CoreInspectDossierRelation:
+    """One typed relation stored on one dossier card."""
+
+    relation_type: str
+    target: str
+    label_zh: str
+    label_en: str
+
+
+@dataclass(frozen=True)
+class CoreInspectDossier:
+    """One bounded entity dossier card from the companion knowledge base."""
+
+    entity_type: str
+    field_role: str
+    zh: str
+    en: str
+    summary: str
+    relations: tuple[CoreInspectDossierRelation, ...] = ()
+
+
+@dataclass(frozen=True)
+class CoreInspectSense:
+    """One disambiguation sense of the inspected surface."""
+
+    surface: str
+    en_norm: str
+    field_role: str
+    occurrence_count: int = 0
+    is_multi_translation: bool = False
+    is_multi_role: bool = False
+
+
+@dataclass(frozen=True)
+class CoreInspectPhrase:
+    """One verified compound phrase pair."""
+
+    phrase_zh: str
+    phrase_en: str
+    support: int = 0
+
+
+@dataclass(frozen=True)
+class CoreInspectRelation:
+    """One directed 1-hop relation of the inspected entity."""
+
+    relation_type: str
+    direction: str
+    related_zh: str
+    related_en: str
+
+
+@dataclass(frozen=True)
+class CoreInspectExample:
+    """One official bilingual example sentence."""
+
+    zh: str
+    en: str
+    match_kind: str = ""
+
+
+@dataclass(frozen=True)
+class CoreKnowledgeInspect:
+    """Zero-LLM contextual inspection answer for one surface.
+
+    ``provenance`` is ``official_confirmed``, ``retrieval_candidate`` or
+    ``unrecorded_model``, or None when no official match exists and the
+    companion knowledge base is unavailable. ``knowledge_status`` says
+    whether that base is ``available``, ``corpus_free`` or ``unavailable``;
+    an unavailable base is never rendered as "not recorded".
+    """
+
+    surface: str
+    provenance: str | None
+    provenance_reason: str
+    knowledge_status: str
+    official: CoreLocalizedTerm | None = None
+    dossiers: tuple[CoreInspectDossier, ...] = ()
+    senses: tuple[CoreInspectSense, ...] = ()
+    phrases: tuple[CoreInspectPhrase, ...] = ()
+    relations: tuple[CoreInspectRelation, ...] = ()
+    examples: tuple[CoreInspectExample, ...] = ()
+    examples_available: bool = False
+    truncated: bool = False
+
+
+@dataclass(frozen=True)
 class CoreStructureSegmentResult:
     index: int
     rule_ids: tuple[str, ...]
@@ -396,6 +489,16 @@ class CoreBackend(Protocol):
     async def query_knowledge(
         self, query: str, *, top_k: int = 3
     ) -> CoreKnowledgeResult: ...
+
+    async def inspect_knowledge(
+        self,
+        query: str,
+        *,
+        direction: str | None = None,
+        context_excerpt: str | None = None,
+        include_examples: bool = True,
+        limit: int = HTTP_KNOWLEDGE_INSPECT_DEFAULT_EXAMPLES,
+    ) -> CoreKnowledgeInspect | None: ...
 
     async def translate_text(
         self,
@@ -568,6 +671,43 @@ class LocalCoreBackend:
             hits=tuple(_knowledge_hit_from_core(hit) for hit in result.hits),
             abstained=bool(result.abstained),
         )
+
+    async def inspect_knowledge(
+        self,
+        query: str,
+        *,
+        direction: str | None = None,
+        context_excerpt: str | None = None,
+        include_examples: bool = True,
+        limit: int = HTTP_KNOWLEDGE_INSPECT_DEFAULT_EXAMPLES,
+    ) -> CoreKnowledgeInspect | None:
+        """Inspect one surface through the installed Core's inspect module.
+
+        Returns None when this Core predates ``knowledge-inspect-v1`` (the
+        pinned 0.32.x line has no ``wuwaterm.knowledge_inspect``), so the
+        caller keeps the dictionary lookup unchanged.
+        """
+        query = query.strip()
+        if not query or len(query) > HTTP_TERM_QUERY_MAX_CHARS:
+            return None
+        inspect = _local_knowledge_inspect()
+        if inspect is None:
+            return None
+        try:
+            result = await asyncio.to_thread(
+                inspect,
+                self._service,
+                self._knowledge,
+                query,
+                direction=direction if direction in (None, "en", "zh") else None,
+                context_excerpt=context_excerpt,
+                include_examples=bool(include_examples),
+                limit=max(1, min(int(limit), HTTP_KNOWLEDGE_INSPECT_MAX_EXAMPLES)),
+            )
+        except (TypeError, ValueError):
+            # An older inspect signature or an input Core rejects: fall back.
+            return None
+        return _inspect_from_core(result)
 
     async def translate_text(
         self,
@@ -783,6 +923,195 @@ def _knowledge_hit_from_wire(item: Mapping[str, Any]) -> CoreKnowledgeHit:
         source_file=str(item.get("source_file", "")),
         contexts=contexts,
         relations=relations,
+    )
+
+
+def _local_knowledge_inspect() -> Callable[..., object] | None:
+    """The installed Core's zero-LLM inspect entry point, when it has one."""
+    try:
+        module = import_module("wuwaterm.knowledge_inspect")
+    except ImportError:
+        return None
+    inspect = getattr(module, "inspect_knowledge", None)
+    return inspect if callable(inspect) else None
+
+
+def _inspect_official(
+    zh: object, en: object, ja: object, ko: object, category: object
+) -> CoreLocalizedTerm | None:
+    zh_text = str(zh or "")
+    en_text = str(en or "")
+    if not (zh_text or en_text):
+        return None
+    return CoreLocalizedTerm(
+        zh=zh_text,
+        en=en_text,
+        ja=_optional_surface(ja),
+        ko=_optional_surface(ko),
+        category=str(category or ""),
+    )
+
+
+def _inspect_from_core(result: object) -> CoreKnowledgeInspect:
+    """Map Core's ``KnowledgeInspectResult`` without importing its types."""
+    official_raw = getattr(result, "official", None)
+    official = None
+    if official_raw is not None:
+        official = _inspect_official(
+            getattr(official_raw, "zh", ""),
+            getattr(official_raw, "en", ""),
+            getattr(official_raw, "ja", None),
+            getattr(official_raw, "ko", None),
+            getattr(official_raw, "category", ""),
+        )
+    return CoreKnowledgeInspect(
+        surface=str(getattr(result, "surface", "")),
+        provenance=_optional_surface(getattr(result, "provenance", None)),
+        provenance_reason=str(getattr(result, "provenance_reason", "")),
+        knowledge_status=str(getattr(result, "knowledge_status", "unavailable")),
+        official=official,
+        dossiers=tuple(
+            CoreInspectDossier(
+                entity_type=str(getattr(item, "entity_type", "")),
+                field_role=str(getattr(item, "field_role", "")),
+                zh=str(getattr(item, "zh", "")),
+                en=str(getattr(item, "en", "")),
+                summary=str(getattr(item, "summary", "")),
+                relations=tuple(
+                    CoreInspectDossierRelation(
+                        relation_type=str(getattr(rel, "relation_type", "")),
+                        target=str(getattr(rel, "target", "")),
+                        label_zh=str(getattr(rel, "label_zh", "")),
+                        label_en=str(getattr(rel, "label_en", "")),
+                    )
+                    for rel in getattr(item, "relations", ()) or ()
+                ),
+            )
+            for item in getattr(result, "dossiers", ()) or ()
+        ),
+        senses=tuple(
+            CoreInspectSense(
+                surface=str(getattr(item, "surface", "")),
+                en_norm=str(getattr(item, "en_norm", "")),
+                field_role=str(getattr(item, "field_role", "")),
+                occurrence_count=int(getattr(item, "occurrence_count", 0) or 0),
+                is_multi_translation=bool(
+                    getattr(item, "is_multi_translation", False)
+                ),
+                is_multi_role=bool(getattr(item, "is_multi_role", False)),
+            )
+            for item in getattr(result, "senses", ()) or ()
+        ),
+        phrases=tuple(
+            CoreInspectPhrase(
+                phrase_zh=str(getattr(item, "phrase_zh", "")),
+                phrase_en=str(getattr(item, "phrase_en", "")),
+                support=int(getattr(item, "support", 0) or 0),
+            )
+            for item in getattr(result, "phrases", ()) or ()
+        ),
+        relations=tuple(
+            CoreInspectRelation(
+                relation_type=str(getattr(item, "relation_type", "")),
+                direction=str(getattr(item, "direction", "")),
+                related_zh=str(getattr(item, "related_zh", "")),
+                related_en=str(getattr(item, "related_en", "")),
+            )
+            for item in getattr(result, "relations", ()) or ()
+        ),
+        examples=tuple(
+            CoreInspectExample(
+                zh=str(getattr(item, "zh", "")),
+                en=str(getattr(item, "en", "")),
+                match_kind=str(getattr(item, "match_kind", "")),
+            )
+            for item in getattr(result, "examples", ()) or ()
+        ),
+        examples_available=bool(getattr(result, "examples_available", False)),
+    )
+
+
+def _inspect_from_wire(data: Mapping[str, Any]) -> CoreKnowledgeInspect:
+    """Map one ``/v1/knowledge/inspect`` body from its published JSON shape."""
+    official_raw = data.get("official")
+    official = None
+    if isinstance(official_raw, Mapping):
+        official = _inspect_official(
+            official_raw.get("zh"),
+            official_raw.get("en"),
+            official_raw.get("ja"),
+            official_raw.get("ko"),
+            official_raw.get("category"),
+        )
+    return CoreKnowledgeInspect(
+        surface=str(data.get("surface", "")),
+        provenance=_optional_surface(data.get("provenance")),
+        provenance_reason=str(data.get("provenance_reason", "")),
+        knowledge_status=str(data.get("knowledge_status", "unavailable")),
+        official=official,
+        dossiers=tuple(
+            CoreInspectDossier(
+                entity_type=str(entry.get("entity_type", "")),
+                field_role=str(entry.get("field_role", "")),
+                zh=str(entry.get("zh", "")),
+                en=str(entry.get("en", "")),
+                summary=str(entry.get("summary", "")),
+                relations=tuple(
+                    CoreInspectDossierRelation(
+                        relation_type=str(rel.get("relation_type", "")),
+                        target=str(rel.get("target", "")),
+                        label_zh=str(rel.get("label_zh", "")),
+                        label_en=str(rel.get("label_en", "")),
+                    )
+                    for rel in entry.get("relations") or ()
+                    if isinstance(rel, Mapping)
+                ),
+            )
+            for entry in data.get("dossiers") or ()
+            if isinstance(entry, Mapping)
+        ),
+        senses=tuple(
+            CoreInspectSense(
+                surface=str(entry.get("surface", "")),
+                en_norm=str(entry.get("en_norm", "")),
+                field_role=str(entry.get("field_role", "")),
+                occurrence_count=int(entry.get("occurrence_count") or 0),
+                is_multi_translation=bool(entry.get("is_multi_translation", False)),
+                is_multi_role=bool(entry.get("is_multi_role", False)),
+            )
+            for entry in data.get("senses") or ()
+            if isinstance(entry, Mapping)
+        ),
+        phrases=tuple(
+            CoreInspectPhrase(
+                phrase_zh=str(entry.get("phrase_zh", "")),
+                phrase_en=str(entry.get("phrase_en", "")),
+                support=int(entry.get("support") or 0),
+            )
+            for entry in data.get("phrases") or ()
+            if isinstance(entry, Mapping)
+        ),
+        relations=tuple(
+            CoreInspectRelation(
+                relation_type=str(entry.get("relation_type", "")),
+                direction=str(entry.get("direction", "")),
+                related_zh=str(entry.get("related_zh", "")),
+                related_en=str(entry.get("related_en", "")),
+            )
+            for entry in data.get("relations") or ()
+            if isinstance(entry, Mapping)
+        ),
+        examples=tuple(
+            CoreInspectExample(
+                zh=str(entry.get("zh", "")),
+                en=str(entry.get("en", "")),
+                match_kind=str(entry.get("match_kind", "")),
+            )
+            for entry in data.get("examples") or ()
+            if isinstance(entry, Mapping)
+        ),
+        examples_available=bool(data.get("examples_available", False)),
+        truncated=bool(data.get("truncated", False)),
     )
 
 
@@ -1525,6 +1854,64 @@ class HttpCoreBackend:
             hits=hits,
             abstained=bool(data.get("abstained", False)),
         )
+
+    async def inspect_knowledge(
+        self,
+        query: str,
+        *,
+        direction: str | None = None,
+        context_excerpt: str | None = None,
+        include_examples: bool = True,
+        limit: int = HTTP_KNOWLEDGE_INSPECT_DEFAULT_EXAMPLES,
+    ) -> CoreKnowledgeInspect | None:
+        """Zero-LLM inspection via ``knowledge-inspect-v1``, or None to fall back.
+
+        None means this Core cannot answer the question (no capability, no
+        route, or an input it rejects); the caller keeps the dictionary
+        lookup unchanged. A knowledge base that is merely unavailable still
+        answers 200 with ``knowledge_status="unavailable"``, which is kept
+        and never rendered as "not recorded".
+        """
+        query = query.strip()
+        if not query or len(query) > HTTP_TERM_QUERY_MAX_CHARS:
+            return None
+        try:
+            meta = await self.probe_capabilities()
+        except CoreBackendError:
+            return None
+        if CAP_KNOWLEDGE_INSPECT not in meta.capabilities:
+            return None
+        body: dict[str, Any] = {
+            "surface": query,
+            "include_examples": bool(include_examples),
+            "limit": max(1, min(int(limit), HTTP_KNOWLEDGE_INSPECT_MAX_EXAMPLES)),
+        }
+        if direction in {"en", "zh"}:
+            body["direction"] = direction
+        if context_excerpt:
+            body["context_excerpt"] = context_excerpt[:400]
+        try:
+            resp = await self._client.post(
+                "/v1/knowledge/inspect", json=body, timeout=self._timeout_seconds
+            )
+        except httpx.TimeoutException as exc:
+            raise CoreBackendError("timeout") from exc
+        except httpx.HTTPError as exc:
+            raise CoreBackendError("llm_unavailable") from exc
+        if resp.status_code == 404:
+            return None
+        if resp.status_code != 200:
+            code = _extract_error_code(resp)
+            if code in {"invalid_request", "input_too_long", "knowledge_unavailable"}:
+                return None
+            raise CoreBackendError(code)
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise CoreBackendError("invalid_response") from exc
+        if not isinstance(data, Mapping):
+            raise CoreBackendError("invalid_response")
+        return _inspect_from_wire(data)
 
     async def llm_available(
         self,
