@@ -2437,3 +2437,77 @@ def test_local_inspect_falls_back_when_core_lacks_the_module(sample_db):
     # The pinned Core line has no wuwaterm.knowledge_inspect: /kb keeps the
     # dictionary lookup unchanged instead of failing.
     assert asyncio.run(exercise()) is None
+
+
+def test_extract_error_code_allowlists_known_codes_and_sanitizes_unknown():
+    from wuwaterm_telegram.core_backend import _extract_error_code
+
+    # Known Core contract codes and fixed standard codes pass through unchanged.
+    for code in (
+        "unauthorized",
+        "forbidden",
+        "rate_limited",
+        "payload_too_large",
+        "invalid_request",
+        "input_too_long",
+        "llm_unavailable",
+        "llm_budget_exhausted",
+        "knowledge_unavailable",
+        "localized_terms_unavailable",
+        "internal",
+        "not_found",
+        "method_not_allowed",
+        "conflict",
+        "upstream_rate_limited",
+        "dictionary_unavailable",
+        "service_unavailable",
+        "timeout",
+    ):
+        nested = httpx.Response(400, json={"error": {"code": code}})
+        top_level = httpx.Response(400, json={"code": code})
+        assert _extract_error_code(nested) == code
+        assert _extract_error_code(top_level) == code
+
+    # Arbitrary or sensitive upstream error codes fall back to status-based codes.
+    status_fallbacks = (
+        (401, "unauthorized"),
+        (403, "forbidden"),
+        (429, "rate_limited"),
+        (422, "input_too_long"),
+        (500, "llm_unavailable"),
+        (503, "llm_unavailable"),
+        (400, "invalid_request"),
+        (404, "invalid_request"),
+    )
+    for status, expected in status_fallbacks:
+        for body in (
+            {"error": {"code": "secret/path/user input"}},
+            {"code": "https://internal.example/?token=placeholder"},
+            {"error": {"code": ""}},
+            {"error": {"code": "secret/path"}, "code": "unauthorized"},
+        ):
+            assert _extract_error_code(httpx.Response(status, json=body)) == expected
+        assert _extract_error_code(httpx.Response(status, text="not json")) == expected
+
+
+def test_http_backend_error_does_not_propagate_unlisted_upstream_code():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            502,
+            json={"error": {"code": "secret/path/user input"}},
+        )
+
+    async def exercise():
+        backend = HttpCoreBackend(
+            "http://127.0.0.1:8000", transport=httpx.MockTransport(handler)
+        )
+        try:
+            with pytest.raises(CoreBackendError) as caught:
+                await backend.query_knowledge("声骸")
+            return caught.value
+        finally:
+            await backend.aclose()
+
+    exc = asyncio.run(exercise())
+    assert exc.code == "llm_unavailable"
+    assert "secret" not in str(exc)
