@@ -3221,7 +3221,7 @@ def test_tr_inline_formatted_text_uses_html_pipeline(monkeypatch, sample_db):
 def test_tr_inline_command_hands_core_the_raw_text(monkeypatch, sample_db):
     captured = []
 
-    async def capture(_service, _translator, request, *, input_limit):
+    async def capture(_service, _translator, request, *, input_limit, progress=None):
         captured.append(request)
         return TranslationReply(text="translated")
 
