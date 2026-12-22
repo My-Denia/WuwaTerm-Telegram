@@ -443,7 +443,7 @@ def test_kb_button_callback_looks_up_the_stored_source(monkeypatch, sample_db):
 
     assert query.answers == [(None, False)]
     text, kwargs = result.sent[0]
-    assert "未收录" in text and "知识库当前不可用" in text
+    assert "词典中没有找到" in text and "知识库当前不可用" in text
     assert kwargs["parse_mode"] == "HTML"
 
 

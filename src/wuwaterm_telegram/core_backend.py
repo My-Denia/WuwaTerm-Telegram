@@ -462,6 +462,11 @@ class LocalCoreBackend:
     def backend_kind(self) -> Literal["http", "local"]:
         return "local"
 
+    @property
+    def translator(self) -> SentenceTranslator:
+        """The translator this backend closes in ``aclose`` (shared with the app)."""
+        return self._translator
+
     async def probe_capabilities(self, *, force: bool = False) -> CoreMeta:
         del force
         meta = self._service.metadata()

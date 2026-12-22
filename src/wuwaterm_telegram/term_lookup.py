@@ -18,7 +18,10 @@ from .core_backend import (
     CoreLocalizedTerm,
     CoreTermMatch,
 )
-from .telegram_text import telegram_text_units
+from .telegram_text import (
+    TELEGRAM_TEXT_MESSAGE_LIMIT,
+    telegram_text_units,
+)
 
 KB_USAGE_NOTICE = (
     "用法：/kb <词条或名称>（也可回复一条消息）\n"
@@ -37,11 +40,14 @@ _ELLIPSIS = "…"
 _GLOSS_UNITS = 160
 _EXCERPT_UNITS = 120
 _SURFACE_UNITS = 80
+_REASON_UNITS = 30
 _MAX_OFFICIAL = 5
 _MAX_CANDIDATES = 5
 _MAX_KNOWLEDGE_HITS = 3
 _MAX_CONTEXTS = 1
 _MAX_RELATIONS = 2
+# Room kept free below the hard Telegram limit for separator accounting.
+_MESSAGE_MARGIN = 64
 
 _KANA_RE = re.compile(r"[\u3040-\u30ff\u31f0-\u31ff]")
 _HANGUL_RE = re.compile(r"[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]")
@@ -170,7 +176,9 @@ def _candidate_lines(
         if key in seen:
             continue
         seen.add(key)
-        kind = _REASON_LABELS.get(item.match_kind, item.match_kind)
+        kind = _clip(
+            _REASON_LABELS.get(item.match_kind, item.match_kind), _REASON_UNITS
+        )
         category = f" · <code>{_clip(item.category, 40)}</code>" if item.category else ""
         lines.append(
             f"• {_clip(item.zh or item.en, _SURFACE_UNITS)}"
@@ -185,7 +193,7 @@ def _candidate_lines(
         if key in seen:
             continue
         seen.add(key)
-        kind = _REASON_LABELS.get(item.reason, item.reason or "相近")
+        kind = _clip(_REASON_LABELS.get(item.reason, item.reason or "相近"), _REASON_UNITS)
         category = f" · <code>{_clip(item.category, 40)}</code>" if item.category else ""
         lines.append(
             f"• {_clip(item.zh or item.en, _SURFACE_UNITS)}"
@@ -210,7 +218,7 @@ def _knowledge_lines(hit: CoreKnowledgeHit) -> list[str]:
     for context in hit.contexts[:_MAX_CONTEXTS]:
         zh = _clip(context.zh, _EXCERPT_UNITS)
         en = _clip(context.en, _EXCERPT_UNITS)
-        pair = f"{zh} / {en}" if en and en != zh else zh
+        pair = f"{zh} / {en}" if zh and en and en != zh else (zh or en)
         if pair:
             suffix = "（截断）" if context.truncated else ""
             lines.append(f"  背景: {pair}{suffix}")
@@ -237,9 +245,10 @@ def format_kb_reply(
 
     ``knowledge=None`` means the knowledge query itself failed (Core
     unreachable); ``knowledge.available=False`` means this Core has no
-    knowledge capability. Neither is ever rendered as "未收录". The same
-    holds for a failed term lookup (``terms_failed``) and for a query too long
-    for the term endpoint (``terms_checked=False``).
+    knowledge capability. Neither is ever rendered as "未收录", and neither is
+    a failed term lookup (``terms_failed``) or a query too long for the term
+    endpoint (``terms_checked=False``). The assembled reply is truncated by a
+    UTF-16 budget, so the capped input can never overflow one Telegram message.
     """
     official = _official_lines(localized, terms)
     official_pairs = {
@@ -250,50 +259,121 @@ def format_kb_reply(
     candidates = _candidate_lines(localized, terms, official_pairs)
     knowledge_hits = list(knowledge.hits[:_MAX_KNOWLEDGE_HITS]) if knowledge else []
 
-    parts = [f"wuwaterm /kb\n查询 Query: <b>{_query_snippet(query)}</b>"]
+    header = f"wuwaterm /kb\n查询 Query: <b>{_query_snippet(query)}</b>"
 
-    if official:
-        parts.append("<b>官方收录 Official terms</b>\n" + "\n".join(official))
-    if candidates:
-        parts.append("<b>检索候选 Candidates</b>\n" + "\n".join(candidates))
-    if knowledge_hits:
-        parts.append(
-            "<b>相关知识 Knowledge</b>\n"
-            + "\n".join(
-                line
-                for hit in knowledge_hits
-                for line in _knowledge_lines(hit)
-            )
-        )
-    if not official and not candidates and not knowledge_hits:
-        if not terms_checked:
-            parts.append(
-                "<b>未收录 Not found</b>\n"
-                "查询超过 200 字，未查词典；知识库也没有相关条目。\n"
-                "Over 200 characters, so the dictionary was not queried; "
-                "the knowledge base has no related entry either."
-            )
-        elif terms_failed:
-            parts.append(
-                "<b>查询失败 Lookup failed</b>\n"
-                "词典查询失败，请稍后再试（这不代表该词条不存在）。\n"
-                "Dictionary lookup failed; this does not mean the term is absent."
-            )
-        else:
-            parts.append(
-                "<b>未收录 Not found</b>\n"
-                f"词典与知识库都没有找到「{_query_snippet(query)}」。\n"
-                "No dictionary or knowledge entry matched this query."
-            )
-
+    # The knowledge status line is always the last block, so its size is
+    # reserved before any section is placed.
     if knowledge is None:
-        parts.append("知识库查询失败，请稍后再试。\nKnowledge lookup failed; try again.")
+        tail = "知识库查询失败，请稍后再试。\nKnowledge lookup failed; try again."
     elif not knowledge.available:
-        parts.append(
+        tail = (
             "知识库当前不可用（旧版 Core 或未启用知识库），以上仅为词典结果。\n"
             "Knowledge base unavailable on this Core; dictionary results only."
         )
     elif not knowledge_hits and (official or candidates):
-        parts.append("知识库已查询，无相关条目。\nKnowledge base checked: no related entry.")
+        tail = "知识库已查询，无相关条目。\nKnowledge base checked: no related entry."
+    else:
+        tail = ""
 
-    return "\n\n".join(parts), "HTML"
+    sections: list[tuple[str, list[str]]] = []
+    if official:
+        sections.append(("<b>官方收录 Official terms</b>", official))
+    if candidates:
+        sections.append(("<b>检索候选 Candidates</b>", candidates))
+    if knowledge_hits:
+        sections.append(
+            (
+                "<b>相关知识 Knowledge</b>",
+                [line for hit in knowledge_hits for line in _knowledge_lines(hit)],
+            )
+        )
+    if not official and not candidates and not knowledge_hits:
+        sections.extend(_empty_sections(query, knowledge, terms_checked, terms_failed))
+
+    return _assemble(header, sections, tail), "HTML"
+
+
+def _empty_sections(
+    query: str,
+    knowledge: CoreKnowledgeResult | None,
+    terms_checked: bool,
+    terms_failed: bool,
+) -> list[tuple[str, list[str]]]:
+    """State exactly what was checked when nothing matched.
+
+    A lookup that did not run (or failed) is never reported as "not found".
+    """
+    snippet = _query_snippet(query)
+    if not terms_checked:
+        if knowledge is None or not knowledge.available:
+            # The knowledge status line says it; claiming a result here would
+            # contradict it.
+            return []
+        return [
+            (
+                "<b>知识库未找到 Not found in knowledge base</b>",
+                [
+                    "查询超过 200 字，未查词典。",
+                    "Over 200 characters, so the dictionary was not queried.",
+                ],
+            )
+        ]
+    if terms_failed:
+        return [
+            (
+                "<b>查询失败 Lookup failed</b>",
+                [
+                    "词典查询失败，请稍后再试（这不代表该词条不存在）。",
+                    "Dictionary lookup failed; this does not mean the term is absent.",
+                ],
+            )
+        ]
+    if knowledge is None or not knowledge.available:
+        # Dictionary-only claim: the knowledge base was never checked, so
+        # "not found" may only speak about the dictionary.
+        return [
+            (
+                "<b>词典查询 Dictionary</b>",
+                [
+                    f"词典中没有找到「{snippet}」。",
+                    "No dictionary entry matched this query.",
+                ],
+            )
+        ]
+    return [
+        (
+            "<b>未收录 Not found</b>",
+            [
+                f"词典与知识库都没有找到「{snippet}」。",
+                "No dictionary or knowledge entry matched this query.",
+            ],
+        )
+    ]
+
+
+def _assemble(
+    header: str, sections: list[tuple[str, list[str]]], tail: str
+) -> str:
+    """Join header, sections and tail under the Telegram UTF-16 limit.
+
+    Lines are added while the running reply plus the reserved tail fits;
+    an overflowing line ends its section and all later sections are skipped.
+    """
+    parts = [header]
+    used = telegram_text_units(header)
+    budget = TELEGRAM_TEXT_MESSAGE_LIMIT - _MESSAGE_MARGIN - telegram_text_units(tail)
+    for title, lines in sections:
+        kept: list[str] = []
+        for line in lines:
+            block = title + "\n" + "\n".join(kept + [line])
+            cost = telegram_text_units(block) + 2  # "\n\n" separator
+            if used + cost > budget:
+                break
+            kept.append(line)
+        if not kept:
+            break
+        parts.append(title + "\n" + "\n".join(kept))
+        used += telegram_text_units(parts[-1]) + 2
+    if tail:
+        parts.append(tail)
+    return "\n\n".join(parts)

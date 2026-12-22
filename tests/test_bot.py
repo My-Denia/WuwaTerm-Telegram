@@ -35,6 +35,7 @@ from wuwaterm_telegram.bot import (
     BOT_COMMANDS,
     HELP_TEXT,
     KB_USAGE_NOTICE,
+    KB_LOOKUP_UNAVAILABLE_NOTICE,
     LLM_INPUT_CHAR_LIMIT,
     PUBLIC_DISABLED_NOTICE,
     PUBLIC_ENABLED_NOTICE,
@@ -78,6 +79,7 @@ from wuwaterm_telegram.bot import (
     term_command,
     telegram_translation_reply,
     _inline_translation_html,
+    _close_translator_on_shutdown,
     _log_update_error,
     _parse_translation_input,
     _publish_commands,
@@ -86,7 +88,11 @@ from wuwaterm_telegram.bot import (
 )
 from wuwaterm.llm_transport import llm_error_from_response
 from wuwaterm.lookup import TermService
-from wuwaterm_telegram.core_backend import LocalCoreBackend
+from wuwaterm_telegram.core_backend import (
+    CoreBackendError,
+    CoreKnowledgeResult,
+    LocalCoreBackend,
+)
 from wuwaterm_telegram.channel_runtime import ChannelRuntime
 from wuwaterm.sentence import (
     BUDGET_EXHAUSTED_NOTICE,
@@ -3477,6 +3483,29 @@ def test_kb_lists_official_term_and_reports_knowledge_unavailable(sample_db):
     assert message.reply_kwargs[0]["parse_mode"] == "HTML"
 
 
+def test_kb_flood_wait_retry_rechecks_authorization(sample_db):
+    update, message = fake_update(
+        chat_id=-2001, chat_type="supergroup", message_id=301
+    )
+    context = fake_context(sample_db, ["Echo"])
+    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
+
+    def reply_raises(_text, _kwargs, attempt):
+        if attempt == 1:
+            # /revoke lands while the flood wait is in progress.
+            settings.disallow(-2001)
+            return RetryAfter(0)
+        return None
+
+    message._reply_raises = reply_raises
+
+    with pytest.raises(RetryAfter):
+        asyncio.run(kb_command(update, context))
+
+    # The retry re-checks the delivery gate instead of delivering blindly.
+    assert message.replies == []
+
+
 def test_kb_reports_not_found_and_does_not_claim_a_knowledge_miss(sample_db):
     update, message = fake_update()
     context = fake_context(sample_db, ["qqqqzzzz"])
@@ -3484,8 +3513,11 @@ def test_kb_reports_not_found_and_does_not_claim_a_knowledge_miss(sample_db):
     asyncio.run(kb_command(update, context))
 
     text = message.replies[0][0]
-    assert "未收录" in text
+    assert "词典中没有找到" in text
     assert "知识库当前不可用" in text
+    # The knowledge base was never checked, so no combined claim is allowed.
+    assert "词典与知识库都没有找到" not in text
+    assert "知识库也没有相关条目" not in text
 
 
 def test_kb_without_a_query_replies_with_usage(sample_db):
@@ -3518,6 +3550,121 @@ def test_kb_is_gated_like_the_translate_commands(sample_db):
     asyncio.run(kb_command(update, context))
 
     assert message.replies == [(DEFAULT_GROUP_TR_REJECT_TEXT, 101)]
+
+
+def test_kb_long_query_with_unavailable_knowledge_never_claims_not_found(sample_db):
+    update, message = fake_update()
+    context = fake_context(sample_db, ["x" * 201])
+
+    asyncio.run(kb_command(update, context))
+
+    text = message.replies[0][0]
+    assert "知识库当前不可用" in text
+    for forbidden in (
+        "未收录",
+        "知识库也没有相关条目",
+        "词典与知识库都没有找到",
+    ):
+        assert forbidden not in text
+
+
+def test_kb_long_query_with_failed_knowledge_reports_failure(sample_db):
+    update, message = fake_update()
+    context = fake_context(sample_db, ["x" * 201])
+
+    class FailingKnowledgeBackend:
+        async def lookup_localized_terms(self, *_args, **_kwargs):
+            return ()
+
+        async def lookup_terms(self, *_args, **_kwargs):
+            return ()
+
+        async def query_knowledge(self, *_args, **_kwargs):
+            raise CoreBackendError("timeout")
+
+    context.application.bot_data[CORE_BACKEND_KEY] = FailingKnowledgeBackend()
+
+    asyncio.run(kb_command(update, context))
+
+    assert message.replies == [(KB_LOOKUP_UNAVAILABLE_NOTICE, None)]
+
+
+def test_kb_short_query_with_failed_knowledge_claims_only_the_dictionary(sample_db):
+    update, message = fake_update()
+    context = fake_context(sample_db, ["qqqqzzzz"])
+
+    class FailingKnowledgeBackend:
+        async def lookup_localized_terms(self, *_args, **_kwargs):
+            return ()
+
+        async def lookup_terms(self, *_args, **_kwargs):
+            return ()
+
+        async def query_knowledge(self, *_args, **_kwargs):
+            raise CoreBackendError("timeout")
+
+    context.application.bot_data[CORE_BACKEND_KEY] = FailingKnowledgeBackend()
+
+    asyncio.run(kb_command(update, context))
+
+    text = message.replies[0][0]
+    assert "词典中没有找到" in text
+    assert "知识库查询失败" in text
+    assert "词典与知识库都没有找到" not in text
+    assert "知识库也没有相关条目" not in text
+
+
+def test_kb_does_not_deliver_after_authorization_is_revoked_during_lookup(sample_db):
+    update, message = fake_update(
+        chat_id=-2001, chat_type="supergroup", message_id=201
+    )
+    context = fake_context(sample_db, ["Echo"])
+    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
+
+    class RevokingBackend:
+        async def lookup_localized_terms(self, *_args, **_kwargs):
+            return ()
+
+        async def lookup_terms(self, *_args, **_kwargs):
+            return ()
+
+        async def query_knowledge(self, *_args, **_kwargs):
+            # /revoke lands while the lookup is in flight.
+            settings.disallow(-2001)
+            return CoreKnowledgeResult(available=True)
+
+    context.application.bot_data[CORE_BACKEND_KEY] = RevokingBackend()
+
+    asyncio.run(kb_command(update, context))
+
+    assert message.replies == []
+
+
+def test_shutdown_closes_local_backend_and_its_translator_once(
+    monkeypatch, sample_db
+):
+    closed: list[str] = []
+    translator = SentenceTranslator(sample_db)
+    backend = LocalCoreBackend(TermService(sample_db), translator)
+
+    async def close_translator() -> None:
+        closed.append("translator")
+
+    monkeypatch.setattr(translator, "aclose", close_translator)
+    backend._knowledge = SimpleNamespace(close=lambda: closed.append("knowledge"))
+    application = SimpleNamespace(
+        bot_data={
+            CORE_BACKEND_KEY: backend,
+            TRANSLATOR_KEY: translator,
+            CHANNEL_REPLY_INDEX_KEY: ChannelReplyIndex(ttl_seconds=60.0),
+        }
+    )
+
+    asyncio.run(_close_translator_on_shutdown(application))
+
+    # The knowledge SQLite handle is closed, and the translator is closed once
+    # even though both the backend and the app hold it.
+    assert closed == ["knowledge", "translator"]
 
 
 # --- /status owner diagnostics ---

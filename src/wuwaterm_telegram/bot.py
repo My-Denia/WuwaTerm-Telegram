@@ -1371,12 +1371,16 @@ async def _close_translator_on_shutdown(application: Application) -> None:
         except Exception as exc:  # noqa: BLE001 - continue remaining cleanup
             _record_error(exc)
         backend = bot_data.get(CORE_BACKEND_KEY)
-        if isinstance(backend, HttpCoreBackend):
+        translator = bot_data.get(TRANSLATOR_KEY)
+        if isinstance(backend, (HttpCoreBackend, LocalCoreBackend)):
             try:
                 await backend.aclose()
+                # The local backend closes its own translator; do not close the
+                # same object twice below.
+                if isinstance(backend, LocalCoreBackend) and translator is backend.translator:
+                    translator = None
             except Exception as exc:  # noqa: BLE001 - continue remaining cleanup
                 _record_error(exc)
-        translator = bot_data.get(TRANSLATOR_KEY)
         if isinstance(translator, SentenceTranslator):
             try:
                 await translator.aclose()
@@ -1637,7 +1641,17 @@ async def _send_kb_lookup(
     except CoreBackendError as exc:
         LOGGER.info("kb knowledge lookup failed code=%s", exc.code)
         knowledge = None
-    if terms_failed and knowledge is None:
+    # A slow backend or a flood-wait can outlive a /revoke or /public off:
+    # re-check silently before delivering anything after the lookups.
+    if not await _passes_delivery_gate(update, context):
+        LOGGER.info(
+            "kb reply skipped: authorization changed before delivery chat=%s",
+            redact_id(chat_id_for(update)),
+        )
+        return
+    if knowledge is None and (terms_failed or not terms_checked):
+        # Nothing was checked that could justify a result, so say the lookup
+        # failed rather than implying the term is absent.
         await reply_to_user(update, KB_LOOKUP_UNAVAILABLE_NOTICE)
         return
     text, parse_mode = format_kb_reply(
@@ -1648,7 +1662,12 @@ async def _send_kb_lookup(
         terms_checked=terms_checked,
         terms_failed=terms_failed,
     )
-    await reply_to_user(update, text, parse_mode=parse_mode)
+    await reply_to_user(
+        update,
+        text,
+        parse_mode=parse_mode,
+        retry_gate=lambda: _passes_delivery_gate(update, context),
+    )
 
 
 async def _translation_command(

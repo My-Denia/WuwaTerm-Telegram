@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from wuwaterm_telegram.core_backend import (
     CoreKnowledgeContext,
     CoreKnowledgeHit,
@@ -149,32 +151,93 @@ def test_over_long_query_says_the_dictionary_was_not_queried():
         terms_checked=False,
     )
     assert "未查词典" in text
-    assert "未收录" in text  # for the knowledge base, which was queried
+    assert "知识库未找到" in text
+    assert "未收录" not in text  # the dictionary was never asked
 
 
-def test_dynamic_text_is_escaped_and_the_reply_stays_under_the_limit():
-    long_text = "很长" * 400
+@pytest.mark.parametrize(
+    "terms_checked, knowledge, expected, forbidden",
+    [
+        # Dictionary checked fine, knowledge failed: claim only the dictionary.
+        (
+            True,
+            None,
+            ("词典中没有找到", "知识库查询失败"),
+            ("未收录", "词典与知识库都没有找到", "知识库也没有相关条目"),
+        ),
+        # Dictionary checked fine, knowledge unavailable: same claim.
+        (
+            True,
+            CoreKnowledgeResult(available=False),
+            ("词典中没有找到", "知识库当前不可用"),
+            ("未收录", "词典与知识库都没有找到", "知识库也没有相关条目"),
+        ),
+        # Dictionary skipped (>200 chars), knowledge failed: no "not found".
+        (
+            False,
+            None,
+            ("知识库查询失败",),
+            ("未收录", "知识库也没有相关条目", "词典与知识库都没有找到"),
+        ),
+        # Dictionary skipped, knowledge unavailable: no "not found" either.
+        (
+            False,
+            CoreKnowledgeResult(available=False),
+            ("知识库当前不可用",),
+            ("未收录", "知识库也没有相关条目", "词典与知识库都没有找到"),
+        ),
+    ],
+)
+def test_empty_result_states_exactly_what_was_checked(
+    terms_checked, knowledge, expected, forbidden
+):
+    text, _ = format_kb_reply(
+        "qqqqzzzz",
+        knowledge=knowledge,
+        terms_checked=terms_checked,
+    )
+    for fragment in expected:
+        assert fragment in text
+    for fragment in forbidden:
+        assert fragment not in text
+
+
+def test_full_sections_are_escaped_and_budgeted_under_one_message():
+    long_text = "很长的一行" * 200
     text, _ = format_kb_reply(
         "<b>Echo</b>",
-        localized=(
+        localized=tuple(
             CoreLocalizedTerm(
-                zh="<script>alert(1)</script>",
-                en="Ampersand & <Echo>",
+                zh=f"官方<{i}> & 声骸",
+                en=f"Official <{i}> & Echo",
                 ja="音骸",
                 ko="성해",
                 category="<b>term</b>",
-            ),
+            )
+            for i in range(5)
+        )
+        + tuple(
+            CoreLocalizedTerm(
+                zh=f"候选<{i}> & 残响",
+                en=f"Candidate <{i}> & Echoing",
+                category="term",
+                match_kind="<bad>&x",
+            )
+            for i in range(5)
         ),
-        terms=(
-            CoreTermMatch(zh="候选<一>", en="Candidate & One", reason="fuzzy"),
+        terms=tuple(
+            CoreTermMatch(
+                zh=f"近似<{i}> & 词", en=f"Near <{i}> & Word", reason="<bad>&y"
+            )
+            for i in range(5)
         ),
         knowledge=CoreKnowledgeResult(
             available=True,
             hits=tuple(
                 CoreKnowledgeHit(
-                    zh=f"实体{i}",
-                    en=f"Entity {i}",
-                    entity_type="type",
+                    zh=f"实体<{i}> & 名",
+                    en=f"Entity <{i}> & Name",
+                    entity_type="<type>&x",
                     trust_tier="official",
                     context_gloss=long_text,
                     source_file="f.json",
@@ -185,7 +248,10 @@ def test_dynamic_text_is_escaped_and_the_reply_stays_under_the_limit():
                     ),
                     relations=(
                         CoreKnowledgeRelation(
-                            relation_type="r", direction="incoming", zh=long_text, en=long_text
+                            relation_type="r",
+                            direction="incoming",
+                            zh=long_text,
+                            en=long_text,
                         ),
                     ),
                 )
@@ -195,8 +261,28 @@ def test_dynamic_text_is_escaped_and_the_reply_stays_under_the_limit():
     )
 
     assert "<script>" not in text
-    assert "&lt;script&gt;" in text
     assert "&amp;" in text
+    assert "<type>" not in text and "&lt;type&gt;&amp;x" in text
+    assert "<bad>" not in text and "&lt;bad&gt;&amp;x" in text
+    assert "<b>term</b>" not in text and "&lt;b&gt;term&lt;/b&gt;" in text
     assert "<b>Echo</b>" not in text  # even the query is escaped
     assert validate_telegram_html(text)
     assert telegram_text_units(text) <= TELEGRAM_TEXT_MESSAGE_LIMIT
+    # All three sections were present before the budget cut anything.
+    assert "官方收录" in text and "检索候选" in text and "相关知识" in text
+
+
+def test_assembly_drops_overflowing_lines_and_keeps_the_status_line():
+    from wuwaterm_telegram.term_lookup import _assemble
+
+    text = _assemble(
+        "header",
+        [("<b>Section</b>", ["x" * 1500, "y" * 1500, "z" * 1500])],
+        "status tail",
+    )
+
+    assert telegram_text_units(text) <= TELEGRAM_TEXT_MESSAGE_LIMIT
+    assert validate_telegram_html(text)
+    assert "status tail" in text
+    assert "x" * 1500 in text
+    assert "z" * 1500 not in text
