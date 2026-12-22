@@ -2277,6 +2277,99 @@ def _inspect_wire_payload() -> dict:
     }
 
 
+def _inspect_semantic_sample() -> dict:
+    """One minimal payload with a value in every field the adapter maps."""
+    return {
+        "provenance": "retrieval_candidate",
+        "knowledge_status": "corpus_free",
+        "official": {
+            "zh": "今汐",
+            "en": "Jinhsi",
+            "ja": "今汐",
+            "ko": None,
+            "category": "resonator",
+        },
+        "dossiers": [
+            {
+                "entity_type": "resonator",
+                "field_role": "name",
+                "zh": "今汐",
+                "en": "Jinhsi",
+                "summary": "今州的令尹。",
+                "relations": [
+                    {
+                        "relation_type": "member_of",
+                        "target": "e2",
+                        "label_zh": "瑝珑",
+                        "label_en": "Huanglong",
+                    }
+                ],
+            }
+        ],
+        "senses": [
+            {
+                "surface": "今汐",
+                "en_norm": "Jinhsi",
+                "field_role": "name",
+                "occurrence_count": 7,
+                "is_multi_translation": True,
+                "is_multi_role": False,
+            }
+        ],
+        "phrases": [
+            {"phrase_zh": "今汐的剑", "phrase_en": "Jinhsi's blade", "support": 2}
+        ],
+        "relations": [
+            {
+                "relation_type": "member_of",
+                "direction": "outgoing",
+                "related_zh": "瑝珑",
+                "related_en": "Huanglong",
+            }
+        ],
+        "examples": [{"zh": "今汐来了。", "en": "Jinhsi arrived."}],
+        "examples_available": True,
+        "truncated": True,
+    }
+
+
+def _as_namespace(value):
+    """The same sample as Core dataclass-shaped objects, not dicts."""
+    from types import SimpleNamespace
+
+    if isinstance(value, dict):
+        return SimpleNamespace(
+            **{key: _as_namespace(item) for key, item in value.items()}
+        )
+    if isinstance(value, list):
+        return tuple(_as_namespace(item) for item in value)
+    return value
+
+
+def _inspect_http_backend(payload: dict) -> HttpCoreBackend:
+    """An HTTP backend whose inspect route answers with ``payload``."""
+    from wuwaterm_telegram.core_backend import CAP_KNOWLEDGE_INSPECT
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/meta":
+            return httpx.Response(200, json=_meta_payload())
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(
+                200,
+                json={
+                    "api_version": "v1",
+                    "capabilities": [CAP_KNOWLEDGE_INSPECT],
+                    "request_id": "r",
+                },
+            )
+        assert request.url.path == "/v1/knowledge/inspect"
+        return httpx.Response(200, json=payload)
+
+    return HttpCoreBackend(
+        "http://127.0.0.1:8000", transport=httpx.MockTransport(handler)
+    )
+
+
 def test_http_inspect_negotiates_capability_maps_the_body_and_falls_back_on_404():
     from wuwaterm_telegram.core_backend import CAP_KNOWLEDGE_INSPECT
 
@@ -2365,43 +2458,13 @@ def test_http_inspect_without_the_capability_never_posts():
 
 
 def test_local_inspect_uses_the_core_module_when_present(monkeypatch, sample_db):
-    from types import SimpleNamespace
-
     from wuwaterm_telegram import core_backend
 
     calls: list[tuple] = []
 
     def fake_inspect(service, knowledge, surface, **kwargs):
-        calls.append((surface, knowledge, kwargs))
-        return SimpleNamespace(
-            surface=surface,
-            provenance="retrieval_candidate",
-            provenance_reason="Matched in companion knowledge base.",
-            knowledge_status="corpus_free",
-            official=None,
-            dossiers=(
-                SimpleNamespace(
-                    entity_type="resonator",
-                    field_role="name",
-                    zh="今汐",
-                    en="Jinhsi",
-                    summary="今州的令尹。",
-                    relations=(
-                        SimpleNamespace(
-                            relation_type="member_of",
-                            target="e2",
-                            label_zh="瑝珑",
-                            label_en="Huanglong",
-                        ),
-                    ),
-                ),
-            ),
-            senses=(),
-            phrases=(),
-            relations=(),
-            examples=(),
-            examples_available=False,
-        )
+        calls.append((surface, kwargs))
+        return _as_namespace(_inspect_semantic_sample())
 
     monkeypatch.setattr(core_backend, "_local_knowledge_inspect", lambda: fake_inspect)
 
@@ -2420,8 +2483,70 @@ def test_local_inspect_uses_the_core_module_when_present(monkeypatch, sample_db)
     assert result.provenance == "retrieval_candidate"
     assert result.knowledge_status == "corpus_free"
     assert result.dossiers[0].relations[0].label_en == "Huanglong"
+    assert result.senses[0].occurrence_count == 7
+    assert result.truncated is True
     assert calls[0][0] == "今汐"
-    assert calls[0][2]["include_examples"] is False
+    assert calls[0][1]["include_examples"] is False
+
+
+def test_http_inspect_maps_the_same_sample_as_the_local_module(monkeypatch, sample_db):
+    from wuwaterm_telegram import core_backend
+
+    monkeypatch.setattr(
+        core_backend,
+        "_local_knowledge_inspect",
+        lambda: lambda *args, **kwargs: _as_namespace(_inspect_semantic_sample()),
+    )
+
+    async def exercise():
+        service = TermService(sample_db)
+        translator = SentenceTranslator(sample_db)
+        local = LocalCoreBackend(service, translator)
+        remote = _inspect_http_backend(_inspect_semantic_sample())
+        try:
+            return (
+                await local.inspect_knowledge("今汐"),
+                await remote.inspect_knowledge("今汐"),
+            )
+        finally:
+            await local.aclose()
+            await remote.aclose()
+
+    local_result, http_result = asyncio.run(exercise())
+
+    assert local_result is not None
+    assert local_result == http_result
+    assert http_result.official is not None and http_result.official.en == "Jinhsi"
+    assert http_result.examples[0].zh == "今汐来了。"
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        {"provenance": {"not": "a string"}},
+        {"knowledge_status": ["available"]},
+        {"examples_available": "false"},
+        {"truncated": 0},
+        {"official": "not-an-object"},
+        {"dossiers": "not-a-list"},
+        {"phrases": ["not-an-object"]},
+        {"senses": [{"occurrence_count": "7"}]},
+        {"senses": [{"is_multi_translation": 1}]},
+        {"dossiers": [{"relations": ["not-an-object"]}]},
+    ],
+)
+def test_http_inspect_rejects_a_malformed_field_instead_of_coercing_it(mutation):
+    backend = _inspect_http_backend({**_inspect_semantic_sample(), **mutation})
+
+    async def exercise():
+        try:
+            await backend.inspect_knowledge("今汐")
+        finally:
+            await backend.aclose()
+
+    with pytest.raises(CoreBackendError) as caught:
+        asyncio.run(exercise())
+    assert caught.value.code == "invalid_response"
 
 
 def test_local_inspect_falls_back_when_core_lacks_the_module(sample_db):
