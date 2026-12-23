@@ -445,7 +445,7 @@ class BotConfig:
         raw_core_mode = os.getenv("WUWATERM_CORE_MODE", "").strip() or DEFAULT_CORE_MODE
         raw_core_api_url = os.getenv("WUWATERM_CORE_API_URL", "").strip() or None
         try:
-            core_mode, _resolved, core_api_url = resolve_core_mode(
+            core_mode, core_api_url = resolve_core_mode(
                 raw_core_mode, raw_core_api_url
             )
         except ValueError as exc:
@@ -1104,7 +1104,7 @@ def create_application(
     health_enabled = poll_health.enabled()
     config = config or BotConfig.from_env()
     try:
-        _, _, core_url = resolve_core_mode(config.core_mode, config.core_api_url)
+        _, core_url = resolve_core_mode(config.core_mode, config.core_api_url)
     except ValueError as exc:
         raise BotConfigError(str(exc)) from None
     if chat_settings is None:

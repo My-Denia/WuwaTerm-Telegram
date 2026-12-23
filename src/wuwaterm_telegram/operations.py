@@ -379,7 +379,7 @@ def health(
         else (os.getenv("WUWATERM_CORE_API_TOKEN", "").strip() or None)
     )
     try:
-        _setting, _, normalized_url = resolve_core_mode(raw_mode, raw_url)
+        _, normalized_url = resolve_core_mode(raw_mode, raw_url)
     except ValueError as exc:
         raise OperationsError(str(exc)) from None
 

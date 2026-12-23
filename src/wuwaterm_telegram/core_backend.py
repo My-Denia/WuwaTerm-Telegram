@@ -90,7 +90,6 @@ HTTP_KNOWLEDGE_INSPECT_MAX_EXAMPLES = 5
 HTTP_KNOWLEDGE_INSPECT_DEFAULT_EXAMPLES = 2
 
 CoreModeSetting = Literal["auto", "http"]
-ResolvedCoreMode = Literal["http"]
 DEFAULT_CORE_MODE: CoreModeSetting = "auto"
 VALID_CORE_MODES: frozenset[str] = frozenset({"auto", "http"})
 
@@ -113,11 +112,13 @@ def redact_core_endpoint(url: str) -> str:
 def resolve_core_mode(
     mode: str | None,
     api_url: str | None,
-) -> tuple[CoreModeSetting, ResolvedCoreMode, str]:
+) -> tuple[CoreModeSetting, str]:
     """Validate and resolve ``WUWATERM_CORE_MODE`` + ``WUWATERM_CORE_API_URL`` fail-closed."""
     raw_mode = (mode or "").strip().lower() or DEFAULT_CORE_MODE
     if raw_mode not in VALID_CORE_MODES:
-        raise ValueError("WUWATERM_CORE_MODE must be one of: auto or http. Set WUWATERM_CORE_MODE=http and WUWATERM_CORE_API_URL to the Core endpoint")
+        raise ValueError(
+            "Set WUWATERM_CORE_MODE=http and WUWATERM_CORE_API_URL to the Core endpoint"
+        )
     normalized_mode: CoreModeSetting = raw_mode  # type: ignore[assignment]
 
     normalized_url = (api_url or "").strip() or None
@@ -136,7 +137,7 @@ def resolve_core_mode(
 
     if normalized_url is None:
         raise ValueError("Set WUWATERM_CORE_API_URL to the Core HTTP endpoint")
-    return normalized_mode, "http", normalized_url
+    return normalized_mode, normalized_url
 
 
 class CoreBackendError(RuntimeError):
@@ -155,8 +156,7 @@ def probe_http_core_health(
     transport: httpx.BaseTransport | None = None,
 ) -> dict[str, object]:
     """Check Core metadata and the capabilities endpoint."""
-    _setting, _resolved, normalized_url = resolve_core_mode("http", base_url)
-    assert normalized_url is not None
+    _, normalized_url = resolve_core_mode("http", base_url)
     normalized = normalized_url.rstrip("/")
     token = (api_token or "").strip() or None
     headers = {"Accept": "application/json"}

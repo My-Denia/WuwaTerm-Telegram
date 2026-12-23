@@ -1,7 +1,7 @@
 """Pinned Core fixtures. No outbound requests or running service."""
 from __future__ import annotations
 
-import secrets
+from unittest.mock import Mock
 
 import httpx
 from wuwaterm.application import (
@@ -17,17 +17,20 @@ from wuwaterm_telegram.telegram_html import (
 def api_backend(db, translator=None):
     """Run the actual API routes with a per-test device and fixture dictionary."""
     from wuwaterm_api.app import create_app
-    from wuwaterm_api.auth import DeviceStore, TOKEN_SCHEME
+    from wuwaterm_api.auth import Device, DeviceStore
     from wuwaterm_api.settings import ApiSettings
 
     settings = ApiSettings(db_path=db, device_db_path=db.parent / "devices.db")
-    devices = DeviceStore(settings.device_db_path)
-    devices.initialize()
-    secret = secrets.token_hex(32)
-    device = devices.issue("test", None, secret=secret)
+    # Keep credential derivation out of timing-sensitive handler tests.
+    devices = Mock(spec=DeviceStore)
+    devices.authenticate.return_value = Device(
+        "fixture", "test", ("translate", "meta"), "", None, None,
+    )
+    devices.record_use.return_value = 1
+    devices.is_active.return_value = True
     app = create_app(settings, device_store=devices, translator=translator)
     return HttpCoreBackend(
-        "https://core.invalid", api_token=f"{TOKEN_SCHEME}.{device.device_id}.{secret}",
+        "https://core.invalid", api_token="fixture",
         transport=httpx.ASGITransport(app=app),
     )
 
