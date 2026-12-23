@@ -93,7 +93,7 @@ jobs:
           "$RUNNER_TEMP/unit-env/bin/python" -m pip check
       - name: Run Telegram tests from the source tree
         run: |
-          "$RUNNER_TEMP/unit-env/bin/python" -m pip install --disable-pip-version-check 'pytest>=8,<10' 'pypinyin>=0.54,<1' 'ruff>=0.16,<0.18'
+          "$RUNNER_TEMP/unit-env/bin/python" -m pip install --disable-pip-version-check 'pytest>=8,<10' 'fastapi>=0.115,<1' 'pypinyin>=0.54,<1' 'ruff>=0.16,<0.18'
           "$RUNNER_TEMP/unit-env/bin/python" tests/run_isolated.py -q
           "$RUNNER_TEMP/unit-env/bin/python" -m ruff check src tests scripts
   # The full layer: the locked wheel, sdist and install probe, then the sealed
@@ -167,7 +167,7 @@ jobs:
           "$RUNNER_TEMP/sdist-env/bin/wuwaterm-telegram" --help
       - name: Run Telegram tests
         run: |
-          "$RUNNER_TEMP/wheel-env/bin/python" -m pip install 'pytest>=8,<10' 'pypinyin>=0.54,<1' 'ruff>=0.16,<0.18'
+          "$RUNNER_TEMP/wheel-env/bin/python" -m pip install 'pytest>=8,<10' 'fastapi>=0.115,<1' 'pypinyin>=0.54,<1' 'ruff>=0.16,<0.18'
           "$RUNNER_TEMP/wheel-env/bin/python" tests/run_isolated.py --installed -q
           "$RUNNER_TEMP/wheel-env/bin/python" -m ruff check src tests scripts
       - uses: actions/upload-artifact@v7

@@ -1,25 +1,22 @@
 """Integration tests against the real pinned Core: execution budgets (since 0.12.0) & compat."""
 
 from __future__ import annotations
+from core_fakes import ChannelCore, api_backend
+from core_fakes import review_backend
 
 import asyncio
 import json
 import re
-from inspect import signature
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
-from wuwaterm import llm_transport
 from wuwaterm.application import (
     LLM_INPUT_CHAR_LIMIT,
     OperationExecutionBudget,
     SentenceTranslator,
     TRANSLATION_UNAVAILABLE_NOTICE,
-    TermService,
-    semantic_review_async,
-    translate_request_async,
 )
 from wuwaterm_telegram.bot import (
     ADMIN_CACHE_KEY,
@@ -28,24 +25,17 @@ from wuwaterm_telegram.bot import (
     CONFIG_KEY,
     RATE_LIMITER_KEY,
     REJECT_LIMITER_KEY,
-    SERVICE_KEY,
-    TRANSLATOR_KEY,
+    CORE_BACKEND_KEY,
     AdminStatusCache,
     BotConfig,
     ChannelReplyIndex,
     PerChatRateLimiter,
     TranslationRequest,
-    telegram_translation_reply,
+    _http_translation_reply,
 )
 from wuwaterm_telegram.channel import channel_post_handler
-from wuwaterm_telegram.core_compat import (
-    missing_review_symbols,
-    verify_core_compatibility,
-)
 from wuwaterm_telegram.review_backend import (
-    LiveReviewBackend,
     ReviewBackendError,
-    _code_for_failure,
 )
 from wuwaterm_telegram.review_flow import ReviewAborted, run_review
 from wuwaterm_telegram.review_model import PAIR_READY, PairInfo
@@ -140,8 +130,7 @@ def _channel_context(
         bot=_DummyBot(),
         application=SimpleNamespace(
             bot_data={
-                SERVICE_KEY: TermService(sample_db),
-                TRANSLATOR_KEY: translator,
+                CORE_BACKEND_KEY: ChannelCore(sample_db, translator),
                 CONFIG_KEY: config,
                 RATE_LIMITER_KEY: PerChatRateLimiter(limit=config.rate_limit_per_minute),
                 REJECT_LIMITER_KEY: PerChatRateLimiter(limit=config.rate_limit_per_minute),
@@ -159,14 +148,7 @@ def _mock_chat_completion(content: str) -> httpx.Response:
     return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
 
 
-def test_core_compat_verifies_pinned_core_symbols() -> None:
-    verify_core_compatibility()
-    assert missing_review_symbols() == ()
-    assert callable(llm_transport.current_execution_budget)
-    assert "execution_budget" in signature(SentenceTranslator.translate_protected_async).parameters
-    assert "execution_budget" in signature(SentenceTranslator.translate_async).parameters
-    assert "execution_budget" in signature(translate_request_async).parameters
-    assert "execution_budget" in signature(semantic_review_async).parameters
+def test_single_segment_budget():
     budget = OperationExecutionBudget.for_segments(1)
     assert budget.max_total_calls == 2
     assert budget.max_corrective_calls == 1
@@ -192,11 +174,9 @@ def test_tr_rich_html_auto_fallback_capped_at_two_calls(monkeypatch, sample_db) 
         llm_transport=httpx.MockTransport(handler),
         en_zh_protocol=True,
     )
-    service = TermService(sample_db)
     reply = asyncio.run(
-        telegram_translation_reply(
-            service,
-            translator,
+        _http_translation_reply(
+            api_backend(sample_db, translator),
             TranslationRequest(
                 text="Gorges of Spirits has strong Echo today.",
                 html="<b>Gorges of Spirits</b> has strong Echo today.",
@@ -225,9 +205,8 @@ def test_tr_rich_html_auto_fallback_capped_at_two_calls(monkeypatch, sample_db) 
         en_zh_protocol=True,
     )
     ok_reply = asyncio.run(
-        telegram_translation_reply(
-            service,
-            recover_translator,
+        _http_translation_reply(
+            api_backend(sample_db, recover_translator),
             TranslationRequest(
                 text="Gorges of Spirits has strong Echo today.",
                 html="<b>Gorges of Spirits</b> has strong Echo today.",
@@ -409,9 +388,6 @@ def test_channel_long_split_post_with_html_disables_corrective_calls(
 
 def test_review_run_budget_and_cancellation_boundaries(monkeypatch, sample_db) -> None:
     _configure_llm(monkeypatch, review_enabled=True)
-    assert _code_for_failure("llm_unavailable", "operation_budget") == "llm_budget_exhausted"
-    assert _code_for_failure("llm_unavailable", "cancelled") == "aborted"
-
     seen: list[dict] = []
 
     def ok_review_handler(request: httpx.Request) -> httpx.Response:
@@ -423,7 +399,7 @@ def test_review_run_budget_and_cancellation_boundaries(monkeypatch, sample_db) -
         llm_transport=httpx.MockTransport(ok_review_handler),
         en_zh_protocol=True,
     )
-    backend = LiveReviewBackend(TermService(sample_db), translator)
+    backend = review_backend(sample_db, translator)
 
     # Pre-exhausted OperationExecutionBudget fails before any HTTP call.
     exhausted = OperationExecutionBudget(
@@ -474,7 +450,7 @@ def test_review_run_budget_and_cancellation_boundaries(monkeypatch, sample_db) -
     captured_budgets: list[OperationExecutionBudget | None] = []
 
     class _AbortGateWrapper:
-        def __init__(self, inner: LiveReviewBackend) -> None:
+        def __init__(self, inner) -> None:
             self._inner = inner
 
         def semantic_available(self) -> bool:

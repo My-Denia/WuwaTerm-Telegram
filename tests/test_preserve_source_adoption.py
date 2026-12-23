@@ -86,19 +86,6 @@ def test_whitespace_only_after_strip_makes_no_request():
     assert backend.calls == []
 
 
-def test_local_whitespace_only_makes_no_core_request(monkeypatch):
-    def fail(*_args, **_kwargs):
-        raise AssertionError("Core must not be called for whitespace-only input")
-
-    monkeypatch.setattr(botmod, "translate_request_async", fail)
-    reply = asyncio.run(
-        botmod.telegram_translation_reply(
-            None, None, TranslationRequest(text="[spoiler]\n\n")
-        )
-    )
-    assert reply.text == EMPTY_INPUT_MESSAGE
-
-
 def test_channel_lookup_strips_the_query_copy():
     term_requests: list[httpx.Request] = []
 

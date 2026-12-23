@@ -1,4 +1,5 @@
 from __future__ import annotations
+from core_fakes import review_backend
 
 import asyncio
 from types import SimpleNamespace
@@ -489,13 +490,11 @@ def test_long_tr_keeps_the_senders_blank_lines_and_adds_none(monkeypatch, sample
 def test_review_with_the_experimental_track_off_gives_terms_only_and_does_not_claim_more(
     monkeypatch, tmp_path, sample_db
 ):
-    from wuwaterm.application import TermService
-    from wuwaterm_telegram.review_backend import LiveReviewBackend
 
     for name in ("WUWATERM_SEMANTIC_REVIEW_ENABLED", "WUWATERM_OPENAI_BASE_URL",
                  "WUWATERM_OPENAI_API_KEY", "WUWATERM_OPENAI_MODEL"):
         monkeypatch.delenv(name, raising=False)
-    context, _, _ = make_context(tmp_path, LiveReviewBackend(TermService(sample_db), object()))
+    context, _, _ = make_context(tmp_path, review_backend(sample_db))
     message = command(context, "/review 今汐来了。\n---\nSomeone arrives.")
     body = "\n".join(texts(message))
     assert "术语（词典，确定性）" in body and "需核对" in body
@@ -526,13 +525,11 @@ def test_a_demoted_admin_loses_the_buttons_at_once(tmp_path):
 
 
 def test_a_recent_tr_result_can_be_reviewed_while_the_model_track_is_off(monkeypatch, tmp_path, sample_db):
-    from wuwaterm.application import TermService
-    from wuwaterm_telegram.review_backend import LiveReviewBackend
 
     for name in ("WUWATERM_SEMANTIC_REVIEW_ENABLED", "WUWATERM_OPENAI_BASE_URL",
                  "WUWATERM_OPENAI_API_KEY", "WUWATERM_OPENAI_MODEL"):
         monkeypatch.delenv(name, raising=False)
-    context, store, _ = make_context(tmp_path, LiveReviewBackend(TermService(sample_db), object()))
+    context, store, _ = make_context(tmp_path, review_backend(sample_db))
     offer = review_bot.offer_translation_review(
         update_for(Msg(1)), context, source="今汐来了。", target="Someone arrives.", direction="en"
     )
@@ -1446,4 +1443,3 @@ def test_user_id_none_never_collides_across_jobs_last_or_callbacks(tmp_path, mon
     assert offer is not None
     denied_tr = press(context, f"rv:{offer.record.id}:g", tr_msg, user_id=None, **group)
     assert denied_tr.answers == [(review_bot.NOT_OWNER_TOAST, True)]
-

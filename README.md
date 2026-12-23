@@ -4,7 +4,7 @@
 
 A standalone Telegram adapter for WuwaTerm's Chinese–English game terminology, centered on **linked-channel auto-translation (P0)** while fully preserving **group/private translation, terminology lookup, and `/review` (P1)**.
 
-- **Core compatibility & service decoupling**: Compatible with the WuwaTerm Core range declared for `wuwaterm` in `pyproject.toml`, via semantic version range + runtime capability probing. `core-lock.json` pins the reviewed Core release wheel and SHA-256 for deterministic CI and container builds. Recommended deployment: **pure HTTP Core mode** (`WUWATERM_CORE_MODE=http`, or `auto` with `WUWATERM_CORE_API_URL` set, which is what Core `deploy/setup.sh --with-telegram` writes; optional `WUWATERM_CORE_API_TOKEN`): Telegram consumes an independently deployed Core HTTP API via `HttpCoreBackend` (with `GET /v1/capabilities` negotiation and hot-swap awareness) and completely skips local `terms.db` verification and in-process translator initialization. The embedded `LocalCoreBackend` remains available as a compatibility fallback (`WUWATERM_CORE_MODE=local`, or `auto` without `WUWATERM_CORE_API_URL`).
+- **Core HTTP API**: The bot uses one Core service for translation, review and knowledge lookup. The pinned Python package supplies text processing, segmentation and execution budgets.
 
 ## Channel auto-translation (P0)
 
@@ -26,7 +26,7 @@ When the bot is authorized in a linked discussion group (`WUWATERM_CHANNEL_AUTOT
 | `/term` | Same as `/tr`. |
 | `/sentence [--to en\|zh] <sentence>` | Whole-sentence input; same pipeline as `/tr`. Replying with `/sentence` translates that message. |
 | `/sent` | Same as `/sentence`. |
-| `/kb <term or name>` | Term and knowledge lookup with no model call: official Chinese/English/Japanese/Korean surfaces and category, ranked candidates, and related knowledge-base entries with their source and relations. When Core offers `knowledge-inspect-v1` it answers with a four-state result (official, retrieval candidate, not recorded, knowledge base unavailable), dossier summaries, senses, phrases, relations and bilingual examples; an older Core keeps the dictionary answer. Replying to a message with `/kb` looks up that message's text. |
+| `/kb <term or name>` | Term and knowledge lookup with no model call: official Chinese/English/Japanese/Korean surfaces and category, ranked candidates, and related knowledge-base entries with their source and relations. When Core offers `knowledge-inspect-v1` it answers with a four-state result (official, retrieval candidate, not recorded, knowledge base unavailable), dossier summaries, senses, phrases, relations and bilingual examples; dictionary candidates remain available when the knowledge base is offline. Replying to a message with `/kb` looks up that message's text. |
 | `/review` (alias `/check`) | Reviews a translation against its source; see [Reviewing a translation](#reviewing-a-translation). `/review last` returns to the previous result. |
 | `/about` | Dictionary source, pinned commit, term count, rate limit and whether a model is configured. |
 | `/status` | Owner-only runtime status (including sanitized channel queue, unknown delivery counts/reasons, and Core backend stats). Other callers get no reply. `/status unknown [list\|resend\|discard]` lets the owner (or an authorized group admin for their own group) inspect and explicitly dispose of `delivery_unknown` records. |
@@ -40,9 +40,9 @@ Without `--to`, `/tr`, `/term` and `/sentence` pick the direction themselves: te
 ## Requirements
 
 - Python 3.11 or later.
-- A running WuwaTerm Core HTTP API service (`WUWATERM_CORE_MODE=http` + `WUWATERM_CORE_API_URL`), **or** (legacy embedded fallback) a local `terms.db` (schema 3, or a legacy schema-2 database) with `WUWATERM_CORE_MODE=local` (or `auto` with `WUWATERM_CORE_API_URL` unset).
-- WuwaTerm Core installed, within the `wuwaterm` range in `pyproject.toml` (used for shared text/HTML helpers and optional embedded fallback).
-- A Telegram bot token. In pure HTTP mode, LLM credentials live on the Core service; in local fallback mode, an OpenAI-compatible model is optional (without it dictionary lookup remains available).
+- A reachable Core HTTP API (0.32.2 or later) and a device with translate and meta scopes.
+- The Python dependencies pinned below.
+- A Telegram bot token. Configure model credentials and knowledge databases on Core.
 
 ## Installation from verified artifacts
 
@@ -65,12 +65,9 @@ Set the environment variables needed by your deployment using [the example](depl
 # Pure HTTP Core mode (recommended; no local terms.db required):
 WUWATERM_CORE_MODE=http WUWATERM_CORE_API_URL=http://127.0.0.1:8788 \
   WUWATERM_STATE_DIR=state .venv/bin/wuwaterm-telegram
-
-# Legacy embedded local-DB fallback:
-WUWATERM_CORE_MODE=local .venv/bin/wuwaterm-telegram --db data/terms.db
 ```
 
-`TELEGRAM_BOT_TOKEN` is required. `OWNER_USER_ID` controls owner-only commands and private translation access; without it, private translation is refused. `WUWATERM_CORE_MODE` is fail-closed (`auto` | `http` | `local`, default `auto`): `http` fails at startup if `WUWATERM_CORE_API_URL` is unset or invalid so deployments never silently fall back to an embedded database, and `local` fails if `WUWATERM_CORE_API_URL` is also set. In pure HTTP mode the bot skips local `terms.db` verification and in-process translator initialization; in local mode it checks the database before polling. Local mode also reads a companion `knowledge.db` beside `terms.db` for `/kb` when that file exists (`WUWATERM_KNOWLEDGE_DB_PATH` overrides the path; an empty or `off`/`none`/`disabled` value keeps dictionary-only lookup), and a missing or revision-mismatched file simply leaves knowledge lookup unavailable. Keep credentials out of the repository and logs.
+`TELEGRAM_BOT_TOKEN` is required. `OWNER_USER_ID` controls owner-only commands and private translation access; without it, private translation is refused. Set `WUWATERM_CORE_API_URL` to a reachable HTTP(S) endpoint and `WUWATERM_CORE_API_TOKEN` to the device token. Both `http` and the default `auto` require the URL. Replace `local` with `http` before upgrading. Keep credentials out of the repository and logs.
 
 ## Reviewing a translation
 
@@ -86,11 +83,13 @@ Texts over 2,000 characters are paired by [segmentation-v1](https://github.com/M
 
 ## State and recovery
 
-The bot reads the terms database and writes its settings and channel reply index separately. By default, `chat_settings.json` and `channel_replies.json` live beside the database; `WUWATERM_STATE_DIR` puts both in that directory, and `WUWATERM_SETTINGS_PATH` and `WUWATERM_CHANNEL_REPLY_INDEX_PATH` select individual paths. The container image defaults `WUWATERM_STATE_DIR` to `/app/state`; mount a persistent volume there, as `deploy/docker-compose.yml` does with `state/`. Without that mount the bot writes state into the container's writable layer, and every recreated container copies the DB-adjacent legacy files again, so changes made since the upgrade are lost. An explicit path that names the DB-adjacent file is redirected to the state directory as well. Set `WUWATERM_STATE_DIR=` (empty) to keep the DB-adjacent layout. If a state directory is configured, an existing DB-adjacent legacy file is copied to the new location without replacing an existing target. An invalid existing state file is handled according to the application's fail-closed persistence rules. The channel retry queue is pure in-memory by default (`WUWATERM_CHANNEL_QUEUE_PERSIST=0`) and only persists to `channel_queue.json` (mode `0600`, `QUEUE_SCHEMA_VERSION = 1`) when `WUWATERM_CHANNEL_QUEUE_PERSIST=1` is explicitly set. Setting `WUWATERM_CHANNEL_SAMPLES_PATH` additionally appends each delivered channel post and its sent translation to that JSONL file (mode `0600`); leave it unset to keep post text out of state. For edits replayed from the queue the real edit time is unknown, so `post_date` and `latency_ms` are null.
+The bot stores `chat_settings.json` and `channel_replies.json` in `WUWATERM_STATE_DIR` (the container uses `/app/state`). Mount a persistent volume there. Individual overrides are `WUWATERM_SETTINGS_PATH` and `WUWATERM_CHANNEL_REPLY_INDEX_PATH`. For upgrades, `--db` and `WUWATERM_DB_PATH` still locate adjacent legacy state files. The bot never opens the database. If a state directory is configured it copies legacy files only to missing targets. Without one it keeps the adjacent layout.
+
+The channel retry queue is pure in-memory by default (`WUWATERM_CHANNEL_QUEUE_PERSIST=0`) and only persists to `channel_queue.json` (mode `0600`, `QUEUE_SCHEMA_VERSION = 1`) when `WUWATERM_CHANNEL_QUEUE_PERSIST=1` is explicitly set. Setting `WUWATERM_CHANNEL_SAMPLES_PATH` additionally appends each delivered channel post and its sent translation to that JSONL file (mode `0600`); leave it unset to keep post text out of state. For edits replayed from the queue the real edit time is unknown, so `post_date` and `latency_ms` are null.
 
 **Persistence limitation & v0.7.0 rollback notes:** When disk persistence is off (the default), `delivery_unknown` records live only in the current process memory; cross-restart duplicate-send protection applies only to deployments with `WUWATERM_CHANNEL_QUEUE_PERSIST=1`. When persistence is on and an existing `channel_queue.json` is unreadable, corrupt, or has an unsupported schema, the queue fails closed (preserving the corrupt file intact, surfacing the reason in `/status`, and blocking channel deliveries until the owner inspects it or runs `/status unknown reset-corrupt`). On disk, `channel_queue.json` keeps schema version `1` (`tasks` holds only `pending`/`translating`, `deliveries` holds body-free `delivering`/`delivery_unknown` records, edits buffered during `delivering` are isolated under `delivery_supersede` rather than top-level `supersede`, and `channel_replies.json` keeps version `1` with an optional `observed` list that older versions ignore). Rolling back to `v0.7.0` with a new queue file preserves pending tasks because `v0.7.0` ignores both `deliveries` and `delivery_supersede` and does not replay unknown tasks or their buffered edits from the queue; however, the next save by `v0.7.0` drops those fields, so a rolled-back `v0.7.0` process cannot prevent a later post edit from triggering a duplicate send. Back up `channel_queue.json` and resolve pending `/status unknown` records before rolling back.
 
-Before moving or upgrading, stop the bot and back up the database and both state files, including any explicitly configured paths. Restore those files to their original locations when rolling back. Keep the old release and its matching Core artifact available. Do not overwrite a current state file with an old backup without first preserving the current file.
+Before moving or upgrading, stop the bot and back up the bot state files, including any explicitly configured paths. Restore those files to their original locations when rolling back. Keep the old release and its matching Core artifact available. Do not overwrite a current state file with an old backup without first preserving the current file.
 
 To validate a state file without starting the bot, pass its actual path and kind:
 
@@ -120,7 +119,7 @@ docker compose -f deploy/docker-compose.yml exec -T wuwaterm-telegram \
   python -B -m wuwaterm_telegram.operations health
 ```
 
-In local mode, `operations health` checks local SDK polling evidence without making any network connection, succeeding only after a completed poll (including an empty response) within `--max-age` (default 90 seconds, range 1–3600). In pure HTTP Core mode (`WUWATERM_CORE_MODE=http`, or `auto` with `WUWATERM_CORE_API_URL` set), `operations health` always probes Core HTTP `/v1/meta` (and optional `/v1/capabilities` / `/v1/dictionary`) without requiring a local `terms.db`, reporting `"poll_checked": false` when `WUWATERM_POLL_HEALTH` is off; when `WUWATERM_POLL_HEALTH=1` is set, it also verifies local SDK polling evidence and reports `"poll_checked": true`. A stopped poller or stale, missing or invalid record fails whenever polling health is checked. Poll health needs Linux `/proc` and the writable tmpfs when enabled.
+The health command checks Core metadata and capabilities. With WUWATERM_POLL_HEALTH=1 it also checks SDK polling evidence under Linux, including stale or missing records. The default maximum age is 90 seconds.
 
 ## Container
 
@@ -142,7 +141,7 @@ The final image layer only adds `/usr/local/share/wuwaterm/install-probe.json`, 
 
 An optional `WUWATERM_SOURCE_REVISION` build argument may be supplied as a full lowercase commit SHA after verifying the wheel provenance. The image records it as an unverified claim. Compose keeps API Web credentials out of the bot container even when a shared `.env` contains them.
 
-`deploy/docker-compose.yml` mounts `state/` read-write and keeps the `data/` read-only mount so existing local-DB deployments and Core's `deploy/setup.sh --telegram-dir` remain compatible. In pure HTTP Core mode (`WUWATERM_CORE_MODE=http` and a container-reachable `WUWATERM_CORE_API_URL` such as a shared Docker network address, or `http://127.0.0.1:8788` with `network_mode: host`), Telegram ignores `data/terms.db` and does not require a local database file. For legacy embedded local-DB fallback, set `WUWATERM_CORE_MODE=local`, leave `WUWATERM_CORE_API_URL` unset, and place the database at `data/terms.db`. The prepared Docker context contains only the lock, wheel artifacts and verification code, not the workspace or `.env`. Stop the old bot before starting a replacement against the same state.
+Compose mounts only the writable state directory. Use a shared Docker network address for Core or host networking for same-host loopback. Stop the old poller before replacing it. Migrate any state files kept beside the old database into state/ before removing its mount.
 
 ## Channel quality sampling
 
@@ -160,7 +159,7 @@ python scripts/channel_quality.py --data-dir data/channel-quality judge --limit 
 python scripts/channel_quality.py --data-dir data/channel-quality report
 ```
 
-Copy the production databases into the data directory first. `ingest` never reads its own `corpus.jsonl` output, so re-running it is idempotent. `translate --limit N` excludes already-sampled rows first, then takes corpus rows and recent posts together up to the shared `N`. `translate` and `judge` exit nonzero on a quota stop or any failure; `judge` only exits zero after every requested round of every sample is complete. All posts, corpus rows, samples, judgments and reports stay under `--data-dir` (`data/` is gitignored) and are never committed. `translate`/`judge` refuse to start during DeepSeek peak hours (Mon–Fri 01:00–04:00 and 06:00–10:00 UTC) unless `--allow-peak` is passed, and `judge` needs `WUWATERM_SEMANTIC_REVIEW_ENABLED=1` with the usual `WUWATERM_OPENAI_*` settings. If your gateway needs extra request headers, point `WUWATERM_OPENAI_BASE_URL` at a local forwarding proxy.
+Install the Core API extra in the offline evaluation environment (FastAPI is not part of the bot image). The tool serves the snapshot through an in-memory ASGI transport. Copy the production databases into the data directory first. `ingest` never reads its own `corpus.jsonl` output, so re-running it is idempotent. `translate --limit N` excludes already-sampled rows first, then takes corpus rows and recent posts together up to the shared `N`. `translate` and `judge` exit nonzero on a quota stop or any failure; `judge` only exits zero after every requested round of every sample is complete. All posts, corpus rows, samples, judgments and reports stay under `--data-dir` (`data/` is gitignored) and are never committed. `translate`/`judge` refuse to start during DeepSeek peak hours (Mon–Fri 01:00–04:00 and 06:00–10:00 UTC) unless `--allow-peak` is passed, and `judge` needs `WUWATERM_SEMANTIC_REVIEW_ENABLED=1` with the usual `WUWATERM_OPENAI_*` settings. If your gateway needs extra request headers, point `WUWATERM_OPENAI_BASE_URL` at a local forwarding proxy.
 
 ## Dependency audit
 

@@ -2,6 +2,7 @@
 """Offline channel-translation quality evaluation (operations tool). Two lines share production paths: production/seed samples (no reference) and corpus samples from a private directory outside every worktree (plus reference-gated deterministic checks). Samples and reports stay in ``--data-dir``; LLM config comes from ``WUWATERM_OPENAI_*``."""
 
 from __future__ import annotations
+from contextlib import asynccontextmanager
 import argparse
 import asyncio
 import hashlib
@@ -117,28 +118,43 @@ def _official_hits(translator, text: str) -> set[tuple[str, str]]:
     return {(zh, en) for _, zh, en in locked.locks}
 
 
-def make_backend(data_dir: Path):  # mirrors Core API's translator (terms.db + optional knowledge.db)
-    _ensure_src()
-    from wuwaterm.application import build_term_service, build_translator
+@asynccontextmanager
+async def make_backend(data_dir: Path):
+    """Run the pinned HTTP API against the evaluation snapshot, without a socket."""
+    import secrets
+    from dataclasses import replace
+    from tempfile import TemporaryDirectory
+
+    import httpx
+    from wuwaterm_api.app import create_app
+    from wuwaterm_api.auth import DeviceStore, TOKEN_SCHEME
     from wuwaterm_api.settings import ApiSettings
-    from wuwaterm_telegram.core_backend import LocalCoreBackend
+    from wuwaterm_telegram.core_backend import HttpCoreBackend
 
     db_path = data_dir / "terms.db"
-    if not db_path.exists():
+    if not db_path.is_file():
         raise SystemExit(f"missing terms database: {db_path}")
-    service = build_term_service(db_path)
-    knowledge = data_dir / "knowledge.db"
-    api = ApiSettings.from_env()
-    translator = build_translator(
-        db_path,
-        service=service,
-        timeout=api.llm_timeout_seconds,
-        max_concurrency=api.llm_max_concurrency,
-        max_transient_retries=api.llm_max_transient_retries,
-        en_zh_protocol=True,
-        knowledge_db_path=knowledge if knowledge.exists() else None,
-    )
-    return LocalCoreBackend(service, translator), translator
+    with TemporaryDirectory() as tmp:
+        settings = replace(
+            ApiSettings.from_env(), db_path=db_path,
+            knowledge_db_path=data_dir / "knowledge.db",
+            device_db_path=Path(tmp) / "devices.db",
+        )
+        devices = DeviceStore(settings.device_db_path)
+        devices.initialize()
+        secret = secrets.token_hex(32)
+        device = devices.issue("evaluation", ["meta", "translate"], secret=secret)
+        app = create_app(settings, device_store=devices)
+        async with app.router.lifespan_context(app):
+            backend = HttpCoreBackend(
+                "https://evaluation.invalid", transport=httpx.ASGITransport(app=app),
+                api_token=f"{TOKEN_SCHEME}.{device.device_id}.{secret}",
+                timeout_seconds=settings.request_timeout_seconds,
+            )
+            try:
+                yield backend, app.state.translator
+            finally:
+                await backend.aclose()
 
 
 def _classify_history_post(text: str, text_limit: int | None = None):
@@ -217,7 +233,6 @@ async def _translate_like_production(backend, plain: str, html_text: str, runtim
     )
     with budget.activate():
         text, parse_mode, mode = await _translate_channel_input(
-            None,
             plain,
             html_text,
             to_chinese=to_chinese,
@@ -273,10 +288,9 @@ async def _translate_async(args) -> int:
         if f"post:{p['post_id']}" not in done_ids
     ]
     todo = todo[: args.limit] if args.limit is not None else todo
-    backend, translator = make_backend(args.data_dir)
     translated = skipped = 0
     failed, stopped_at, consec_failed = Counter(), None, 0
-    try:
+    async with make_backend(args.data_dir) as (backend, translator):
         meta = await backend.probe_capabilities()
         for item in todo:
             classified = _classify_history_post(item["source_text"])
@@ -326,8 +340,6 @@ async def _translate_async(args) -> int:
                 },
             )
             translated, consec_failed = translated + 1, 0
-    finally:
-        await backend.aclose()
     print(
         f"translated={translated} skipped={skipped} failed={dict(failed)}"
         + (f" stopped_at={stopped_at}" if stopped_at else "")
@@ -446,23 +458,23 @@ async def _judge_async(args) -> int:
     if args.rounds < 1:
         raise SystemExit("--rounds must be at least 1")
     from wuwaterm_telegram.core_backend import CAP_SEMANTIC_REVIEW
-    from wuwaterm_telegram.review_backend import LiveReviewBackend, STOP_CODES
+    from wuwaterm_telegram.review_backend import STOP_CODES
+    from wuwaterm_telegram.core_backend import HttpReviewBackend
     from wuwaterm_telegram.review_flow import MAX_REVIEW_PAIRS, run_review
     from wuwaterm_telegram.review_model import PAIR_READY
 
     samples = _latest_by_id(_read_jsonl(args.samples or (args.data_dir / "samples.jsonl")))
     judged_path = args.data_dir / "judgments.jsonl"
     judgment_index = _judgment_index(_read_jsonl(judged_path))
-    backend, translator = make_backend(args.data_dir)
     done = failed = unreviewable_n = 0
     stopped_at, model = None, os.getenv("WUWATERM_OPENAI_MODEL") or None
-    try:
+    async with make_backend(args.data_dir) as (backend, translator):
         meta = await backend.probe_capabilities()
         if CAP_SEMANTIC_REVIEW not in meta.capabilities:
             raise SystemExit(
                 f"semantic review capability {CAP_SEMANTIC_REVIEW} is not available; configure WUWATERM_SEMANTIC_REVIEW_ENABLED=1 and the LLM settings for the local judge backend"
             )
-        review_backend = LiveReviewBackend(translator.service, translator)
+        review_backend = HttpReviewBackend(backend)
         for sample in samples:
             sample_id, source, target = (
                 str(sample["id"]),
@@ -574,8 +586,6 @@ async def _judge_async(args) -> int:
             failed += not unreviewable and any(
                 not _round_is_done(merged_by_index.get(round_no)) for round_no in range(args.rounds)
             )
-    finally:
-        await backend.aclose()
     print(f"judged={done} unreviewable={unreviewable_n} failed={failed}")
     return 1 if stopped_at or failed else 0
 

@@ -54,4 +54,3 @@ RUN python -I -B scripts/install_probe.py --product telegram \
     --out /usr/local/share/wuwaterm/install-probe.json
 
 ENTRYPOINT ["wuwaterm-telegram"]
-CMD ["--db", "/app/data/terms.db"]

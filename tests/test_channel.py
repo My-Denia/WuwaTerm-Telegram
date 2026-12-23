@@ -1,4 +1,5 @@
 from __future__ import annotations
+from core_fakes import ChannelCore
 
 import asyncio
 import inspect
@@ -22,10 +23,9 @@ from wuwaterm_telegram.bot import (
     CONFIG_KEY,
     RATE_LIMITER_KEY,
     REJECT_LIMITER_KEY,
-    SERVICE_KEY,
+    CORE_BACKEND_KEY,
     LLM_INPUT_CHAR_LIMIT,
     TELEGRAM_TEXT_MESSAGE_LIMIT,
-    TRANSLATOR_KEY,
     AdminStatusCache,
     BotConfig,
     ChannelReplyIndex,
@@ -42,7 +42,6 @@ from wuwaterm_telegram.channel import (
 )
 from wuwaterm_telegram.runtime_keys import CHANNEL_CAPACITY_NOTIFIER_KEY
 from wuwaterm.llm_transport import llm_error_from_response
-from wuwaterm.lookup import TermService
 from wuwaterm.sentence import (
     DEFAULT_LLM_TIMEOUT_SECONDS,
     LLMTranslationError,
@@ -210,12 +209,7 @@ def make_context(sample_db, *, config=None, args=(), bot=None, allowlist=(-2001,
         bot=bot or FakeBot(),
         application=SimpleNamespace(
             bot_data={
-                SERVICE_KEY: TermService(sample_db),
-                TRANSLATOR_KEY: SentenceTranslator(
-                    sample_db,
-                    llm_timeout_seconds=config.llm_timeout_seconds,
-                    llm_max_concurrency=config.llm_max_concurrency,
-                ),
+                CORE_BACKEND_KEY: ChannelCore(sample_db, concurrency=config.llm_max_concurrency),
                 CONFIG_KEY: config,
                 RATE_LIMITER_KEY: PerChatRateLimiter(limit=config.rate_limit_per_minute),
                 REJECT_LIMITER_KEY: PerChatRateLimiter(limit=config.rate_limit_per_minute),
@@ -617,7 +611,6 @@ def _spy_translate_async(monkeypatch):
     text after Core's own preparation. The spy sees what the plain stages hand
     to ``translate_async``, before Core touches it.
     """
-    from wuwaterm.sentence import SentenceTranslator
 
     seen: list[str] = []
     original = SentenceTranslator.translate_async
@@ -1023,9 +1016,12 @@ def test_html_content_failure_falls_back_to_plain_delivery(monkeypatch, sample_d
     ]
 
 
-def test_html_transport_failure_stays_silent_without_fallback(
-    monkeypatch, sample_db, caplog
+@pytest.mark.parametrize("reason", ["timeout", "upstream", "connect", "request"])
+def test_html_transport_failure_queues_without_plain_retry(
+    monkeypatch, sample_db, caplog, reason
 ):
+    from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
+
     monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
     monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
@@ -1033,7 +1029,7 @@ def test_html_transport_failure_stays_silent_without_fallback(
 
     async def fake_call(_locked_text, _locks, html_mode=False, **_kwargs):
         calls.append(html_mode)
-        raise LLMTranslationError("unavailable", reason="timeout")
+        raise LLMTranslationError("unavailable", reason=reason)
 
     monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
     update, message = channel_update(
@@ -1048,6 +1044,7 @@ def test_html_transport_failure_stays_silent_without_fallback(
     assert calls == [True]
     assert message.replies == []
     assert "mode=html-attempt" in caplog.text
+    assert context.application.bot_data[CHANNEL_QUEUE_KEY].stats().pending == 1
 
 
 def test_invalid_html_result_is_delivered_as_plain(monkeypatch, sample_db):
@@ -1573,7 +1570,7 @@ def test_channel_rechecks_policy_after_shared_llm_semaphore_wait(
                 channel_max_age_seconds=1,
             ),
         )
-        translator = context.application.bot_data[TRANSLATOR_KEY]
+        translator = context.application.bot_data[CORE_BACKEND_KEY].translator
         command_task = asyncio.create_task(
             translator.translate_async("命令翻译占用共享并发槽", propagate_errors=True)
         )

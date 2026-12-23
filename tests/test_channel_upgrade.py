@@ -1,6 +1,7 @@
 """Targeted tests for channel P0 upgrades: rich HTML, context, checks, queue, flood delete."""
 
 from __future__ import annotations
+from core_fakes import ChannelCore
 
 import asyncio
 from datetime import datetime, timezone
@@ -17,7 +18,6 @@ from wuwaterm.application import (
     LLM_INPUT_CHAR_LIMIT,
     LLMTranslationError,
     SentenceTranslator,
-    TermService,
     TranslationContext,
 )
 from wuwaterm_telegram.bot import (
@@ -29,9 +29,8 @@ from wuwaterm_telegram.bot import (
     CONFIG_KEY,
     RATE_LIMITER_KEY,
     REJECT_LIMITER_KEY,
-    SERVICE_KEY,
+    CORE_BACKEND_KEY,
     TELEGRAM_TEXT_MESSAGE_LIMIT,
-    TRANSLATOR_KEY,
     AdminStatusCache,
     BotConfig,
     ChannelReplyIndex,
@@ -290,8 +289,7 @@ def _make_context(sample_db, *, config=None, bot=None, queue=None):
     settings = ChatSettings(sample_db.parent / "chat_settings.json")
     settings.allow(-2001)
     bot_data = {
-        SERVICE_KEY: TermService(sample_db),
-        TRANSLATOR_KEY: SentenceTranslator(sample_db),
+        CORE_BACKEND_KEY: ChannelCore(sample_db),
         CONFIG_KEY: config,
         RATE_LIMITER_KEY: PerChatRateLimiter(limit=10),
         REJECT_LIMITER_KEY: PerChatRateLimiter(limit=10),
@@ -877,37 +875,6 @@ def test_channel_queue_rejects_stale_update_id_and_retains_inflight_supersede(
     assert asyncio.run(queue.process_once(runner)) is True
     assert seen_order == [(20, "v20"), (21, "v21")]
     assert queue.get(-2001, 7100) is None
-
-
-@pytest.mark.parametrize("transient_reason", ["upstream", "connect", "request"])
-def test_channel_enqueues_core_016_transient_transport_reasons(
-    monkeypatch, sample_db, transient_reason
-):
-    monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
-    monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
-
-    async def failing_protected(
-        self, protected, *, to_chinese=False, before_llm_call=None, execution_budget=None, context=None
-    ):
-        if before_llm_call is not None:
-            before_llm_call()
-        raise LLMTranslationError("transient", reason=transient_reason)
-
-    monkeypatch.setattr(
-        SentenceTranslator, "translate_protected_async", failing_protected
-    )
-    queue = ChannelTaskQueue(base_backoff_seconds=1.0)
-    msg = _FakeMessage(5300, "今汐技能测试")
-    update = SimpleNamespace(
-        update_id=5300,
-        effective_message=msg,
-        effective_chat=SimpleNamespace(id=-2001, type="supergroup"),
-        effective_user=None,
-    )
-    context = _make_context(sample_db, queue=queue)
-    asyncio.run(channel_post_handler(update, context))
-    assert queue.stats().pending == 1
 
 
 def test_channel_queue_separates_post_max_age_from_queue_ttl_and_enforces_inflight_deadline(

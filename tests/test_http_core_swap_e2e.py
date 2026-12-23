@@ -23,7 +23,7 @@ from typing import Any
 
 import pytest
 
-from wuwaterm_telegram import bot, cli, operations
+from wuwaterm_telegram import operations
 from wuwaterm_telegram.bot import (
     BotConfig,
     BotConfigError,
@@ -44,7 +44,6 @@ from wuwaterm_telegram.core_backend import (
     CAP_TRANSLATION_CONTEXT,
     HttpCoreBackend,
     HttpReviewBackend,
-    LocalCoreBackend,
 )
 from wuwaterm_telegram.review_bot import REVIEW_BACKEND_KEY, review_command
 from wuwaterm_telegram.runtime_keys import (
@@ -52,8 +51,6 @@ from wuwaterm_telegram.runtime_keys import (
     CHANNEL_REPLY_INDEX_KEY,
     CHAT_SETTINGS_KEY,
     CORE_BACKEND_KEY,
-    SERVICE_KEY,
-    TRANSLATOR_KEY,
 )
 
 
@@ -193,7 +190,7 @@ def swappable_core_http_server(*, required_token: str | None = None):
                     {
                         "service_version": service_version,
                         "api_version": "v1",
-                        "schema_version": "2",
+                        "schema_version": "3",
                         "source_profile": "official",
                         "source_commit": source_commit,
                         "source_game_version": "3.7",
@@ -220,7 +217,7 @@ def swappable_core_http_server(*, required_token: str | None = None):
                     200,
                     {
                         "revision": dictionary_revision,
-                        "schema_version": "2",
+                        "schema_version": "3",
                         "source_commit": source_commit,
                         "source_game_version": "3.7",
                         "term_count": term_count,
@@ -290,7 +287,7 @@ def swappable_core_http_server(*, required_token: str | None = None):
             if path == "/v1/translations":
                 text = str(body.get("text", ""))
                 direction = str(body.get("to") or "en")
-                if text == "声骸" and "protected_text" not in body:
+                if text == "声骸" and "protected" not in body:
                     self._send_json(
                         200,
                         {
@@ -302,8 +299,8 @@ def swappable_core_http_server(*, required_token: str | None = None):
                         },
                     )
                     return
-                if "protected_text" in body:
-                    segs = list(body["protected_text"]["visible_segments"])
+                if "protected" in body:
+                    segs = list(body["protected"]["visible_segments"])
                     translated_segs = [state.translate_segment(seg) for seg in segs]
                     self._send_json(
                         200,
@@ -313,7 +310,7 @@ def swappable_core_http_server(*, required_token: str | None = None):
                             "direction": direction,
                             "dictionary_miss": False,
                             "request_id": f"req-tr-html-{version}",
-                            "visible_segments": translated_segs,
+                            "translated_segments": translated_segs,
                         },
                     )
                     return
@@ -370,7 +367,7 @@ def swappable_core_http_server(*, required_token: str | None = None):
                         "target_revision": "b" * 64,
                         "rule_version": "review-v2",
                         "dictionary": {
-                            "schema_version": "2",
+                            "schema_version": "3",
                             "source_commit": state.source_commit,
                             "term_count": state.term_count,
                         },
@@ -517,13 +514,6 @@ def test_pure_http_mode_full_pipeline_without_local_db(monkeypatch, tmp_path, ca
     state_dir = tmp_path / "state"
     secret_token = "http-core-secret-token-never-log"
 
-    # Guard: local DB verification & local Core constructors must NEVER be invoked.
-    def _forbid(*_args, **_kwargs):
-        raise AssertionError("local DB / embedded Core must not be initialized in HTTP mode")
-
-    monkeypatch.setattr(bot, "verify_dictionary", _forbid)
-    monkeypatch.setattr(bot, "build_term_service", _forbid)
-    monkeypatch.setattr(bot, "build_translator", _forbid)
 
     with swappable_core_http_server(required_token=secret_token) as (server_state, base_url):
         monkeypatch.setenv("WUWATERM_CORE_MODE", "http")
@@ -535,7 +525,7 @@ def test_pure_http_mode_full_pipeline_without_local_db(monkeypatch, tmp_path, ca
         monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:TESTTOKEN")
         monkeypatch.setenv("NO_PROXY", "*")
 
-        # 1. Verify run_bot startup path skips verify_dictionary and logs sanitized core_mode=http.
+        # 1. Verify run_bot startup path works without a dictionary and logs sanitized core_mode=http.
         polled_apps: list = []
         from telegram.ext import Application
 
@@ -549,8 +539,6 @@ def test_pure_http_mode_full_pipeline_without_local_db(monkeypatch, tmp_path, ca
         assert secret_token not in caplog.text
         assert isinstance(app.bot_data[CORE_BACKEND_KEY], HttpCoreBackend)
         assert isinstance(app.bot_data[REVIEW_BACKEND_KEY], HttpReviewBackend)
-        assert SERVICE_KEY not in app.bot_data
-        assert TRANSLATOR_KEY not in app.bot_data
 
         # State files resolve safely to WUWATERM_STATE_DIR without local terms.db existing.
         settings = app.bot_data[CHAT_SETTINGS_KEY]
@@ -780,12 +768,6 @@ def test_in_place_core_hot_swap_v1_to_v2_without_restarting_telegram(
 
     state_dir = tmp_path / "hot-swap-state"
 
-    def _forbid(*_args, **_kwargs):
-        raise AssertionError("local DB / embedded Core must not be initialized in HTTP mode")
-
-    monkeypatch.setattr(bot, "verify_dictionary", _forbid)
-    monkeypatch.setattr(bot, "build_term_service", _forbid)
-    monkeypatch.setattr(bot, "build_translator", _forbid)
 
     with swappable_core_http_server(required_token="swap-token") as (server_state, base_url):
         monkeypatch.setenv("WUWATERM_CORE_MODE", "http")
@@ -800,8 +782,6 @@ def test_in_place_core_hot_swap_v1_to_v2_without_restarting_telegram(
         backend = app.bot_data[CORE_BACKEND_KEY]
         backend_id_before = id(backend)
         assert isinstance(backend, HttpCoreBackend)
-        assert SERVICE_KEY not in app.bot_data
-        assert TRANSLATOR_KEY not in app.bot_data
 
         # Deterministic virtual clock for capability TTL expiry (no real sleep).
         virtual_now = [1000.0]
@@ -915,65 +895,23 @@ def test_in_place_core_hot_swap_v1_to_v2_without_restarting_telegram(
         assert not missing_db.exists()
 
 
-def test_core_mode_fail_closed_and_local_compatibility(monkeypatch, sample_db):
-    """WUWATERM_CORE_MODE enforces fail-closed semantics while preserving local fallback."""
-    _clear_core_and_llm_env(monkeypatch)
-
-    # 1. WUWATERM_CORE_MODE=http without WUWATERM_CORE_API_URL fails closed.
-    monkeypatch.setenv("WUWATERM_CORE_MODE", "http")
+@pytest.mark.parametrize("mode,url", [("local", ""), ("local", "https://core.invalid"),
+                                       ("http", ""), ("auto", ""), ("invalid", ""),
+                                       ("auto", "invalid")])
+def test_invalid_core_settings_fail_before_polling(monkeypatch, mode, url):
+    monkeypatch.setenv("WUWATERM_CORE_MODE", mode)
+    monkeypatch.setenv("WUWATERM_CORE_API_URL", url)
     with pytest.raises(BotConfigError, match="WUWATERM_CORE_API_URL"):
         BotConfig.from_env()
-    with pytest.raises(BotConfigError, match="WUWATERM_CORE_API_URL"):
-        BotConfig(core_mode="http", core_api_url=None)
     with pytest.raises(operations.OperationsError, match="WUWATERM_CORE_API_URL"):
         operations.health()
-    with pytest.raises(SystemExit) as cli_exc:
-        cli.main(["--db", "/nonexistent/terms.db"])
-    assert cli_exc.value.code == 2
 
-    # 2. WUWATERM_CORE_MODE=http with invalid URL fails closed.
-    monkeypatch.setenv("WUWATERM_CORE_API_URL", "ftp://invalid-scheme")
-    with pytest.raises(BotConfigError, match="absolute HTTP\\(S\\) URL"):
-        BotConfig.from_env()
-    with pytest.raises(operations.OperationsError, match="absolute HTTP\\(S\\) URL"):
-        operations.health()
 
-    # 3. Unknown WUWATERM_CORE_MODE fails closed.
-    monkeypatch.setenv("WUWATERM_CORE_MODE", "hybrid")
-    monkeypatch.delenv("WUWATERM_CORE_API_URL", raising=False)
-    with pytest.raises(BotConfigError, match="auto, http, local"):
-        BotConfig.from_env()
-    with pytest.raises(operations.OperationsError, match="auto, http, local"):
-        operations.health()
-
-    # 4. WUWATERM_CORE_MODE=local conflicts with WUWATERM_CORE_API_URL (fail-closed).
-    monkeypatch.setenv("WUWATERM_CORE_MODE", "local")
-    monkeypatch.setenv("WUWATERM_CORE_API_URL", "http://127.0.0.1:8000")
-    with pytest.raises(BotConfigError, match="conflicts with WUWATERM_CORE_API_URL"):
-        BotConfig.from_env()
-    with pytest.raises(operations.OperationsError, match="conflicts with WUWATERM_CORE_API_URL"):
-        operations.health()
-
-    # 5. WUWATERM_CORE_MODE=local without URL preserves exact legacy LocalCoreBackend behavior.
-    monkeypatch.delenv("WUWATERM_CORE_API_URL", raising=False)
-    local_cfg = BotConfig.from_env()
-    assert local_cfg.core_mode == "local"
-    assert local_cfg.resolved_core_mode == "local"
-    local_app = create_application("123456:TESTTOKEN", sample_db, config=local_cfg)
-    assert isinstance(local_app.bot_data[CORE_BACKEND_KEY], LocalCoreBackend)
-    assert local_app.bot_data[SERVICE_KEY].term_text("声骸") == "Echo"
-    assert TRANSLATOR_KEY in local_app.bot_data
-    asyncio.run(local_app.post_shutdown(local_app))
-
-    # 6. WUWATERM_CORE_MODE=auto (default): URL -> http, no URL -> local.
-    monkeypatch.delenv("WUWATERM_CORE_MODE", raising=False)
-    auto_local = BotConfig.from_env()
-    assert auto_local.core_mode == "auto"
-    assert auto_local.resolved_core_mode == "local"
-    monkeypatch.setenv("WUWATERM_CORE_API_URL", "http://127.0.0.1:8000")
-    auto_http = BotConfig.from_env()
-    assert auto_http.core_mode == "auto"
-    assert auto_http.resolved_core_mode == "http"
+@pytest.mark.parametrize("mode", ["auto", "http"])
+def test_http_startup_modes(monkeypatch, mode):
+    monkeypatch.setenv("WUWATERM_CORE_MODE", mode)
+    monkeypatch.setenv("WUWATERM_CORE_API_URL", "https://core.invalid")
+    assert BotConfig.from_env().core_api_url == "https://core.invalid"
 
 
 def test_http_mode_state_paths_fallback_to_db_parent_without_db_file(monkeypatch, tmp_path):
@@ -1048,15 +986,14 @@ def test_http_mode_about_and_status_degrade_cleanly_when_core_unreachable(
         asyncio.run(exercise())
 
 
-def test_deploy_compose_preserves_data_mount_and_env_example_avoids_unreachable_loopback_default():
+def test_deploy_compose_only_mounts_state_and_env_example_avoids_unreachable_loopback_default():
     root = Path(__file__).resolve().parents[1]
     compose_lines = [
         line.strip()
         for line in (root / "deploy" / "docker-compose.yml").read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.strip().startswith("#")
     ]
-    # Keep ../data mount active for local-mode and Core setup.sh --telegram-dir compatibility.
-    assert "- ../data:/app/data:ro" in compose_lines
+    assert "- ../data:/app/data:ro" not in compose_lines
     assert "- ../state:/app/state" in compose_lines
 
     # env.example must not ship an active container-unreachable 127.0.0.1 Core API URL.
