@@ -39,7 +39,7 @@ from telegram.ext import (
 from wuwaterm.logging_utils import redact_id
 
 from .channel import send_with_flood_retry
-from .review_backend import LiveReviewBackend, ReviewBackend, infer_direction
+from .review_backend import ReviewBackend, infer_direction
 from .review_flow import MAX_REVIEW_PAIRS, ReviewAborted, run_review
 from .review_format import format_issue_card, format_report, summary_line
 from .review_input import (
@@ -262,8 +262,8 @@ def card_keyboard(job: ReviewJob, number: int) -> InlineKeyboardMarkup:
 # --- wiring ----------------------------------------------------------------------
 
 
-def register_review(app: Application, service: Any, translator: Any, *, backend: ReviewBackend | None = None) -> None:
-    app.bot_data[REVIEW_BACKEND_KEY] = backend or LiveReviewBackend(service, translator)
+def register_review(app: Application, *, backend: ReviewBackend) -> None:
+    app.bot_data[REVIEW_BACKEND_KEY] = backend
     app.bot_data[REVIEW_STORE_KEY] = ReviewJobStore()
     app.add_handler(CommandHandler(["review", "check"], review_command, block=False))
     app.add_handler(
@@ -1131,5 +1131,3 @@ async def _send_revision(
         f"修订后的译文（已采纳 {count} 条）：\n\n{revised}",
         retry_gate=lambda: b._passes_delivery_gate(update, context),
     )
-
-

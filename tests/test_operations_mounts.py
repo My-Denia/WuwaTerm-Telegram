@@ -18,6 +18,8 @@ KINDS = {
 }
 
 
+pytestmark = pytest.mark.usefixtures("core_url")
+
 def mount(container, host, read_only=False):
     return json.dumps({"container": str(container), "host": str(host), "read_only": read_only})
 

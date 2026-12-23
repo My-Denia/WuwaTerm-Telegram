@@ -1,28 +1,14 @@
-"""Service-boundary abstraction for consuming WuwaTerm Core.
-
-Supports two execution modes behind one clean contract:
-- ``HttpCoreBackend`` (service consumption mode): talks to an independently
-  deployed WuwaTerm Core HTTP API (``/v1/meta``, ``/v1/capabilities``,
-  ``/v1/dictionary``, ``/v1/terms``, ``/v1/terms/localized``,
-  ``/v1/knowledge/query``, ``/v1/knowledge/inspect``, ``/v1/translations``,
-  ``/v1/reviews``,
-  ``/v1/semantic-reviews``, ``/v1/structure-checks``) with runtime capability
-  negotiation and safe degradation when optional capabilities are absent.
-- ``LocalCoreBackend`` (embedded compatibility mode): calls the in-process
-  ``wuwaterm`` library directly.
-"""
+"""HTTP client for WuwaTerm Core."""
 
 from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from importlib import import_module
 import logging
-from pathlib import Path
 import re
 import time
-from typing import Any, Awaitable, Callable, Iterator, Literal, Mapping, Protocol, Sequence, TypeVar
+from typing import Any, Awaitable, Callable, Iterator, Literal, Mapping, Sequence, TypeVar
 from urllib.parse import urlparse
 
 import httpx
@@ -34,24 +20,11 @@ from wuwaterm.application import (
     KIND_LLM,
     LLM_INPUT_CHAR_LIMIT,
     LLMTranslationError,
-    KnowledgeRuntime,
-    KnowledgeUnavailableError,
-    LocalizedTermsUnavailableError,
     OperationExecutionBudget,
-    SentenceTranslator,
     TRANSLATION_ERROR_CODES,
     TRANSLATION_UNAVAILABLE_NOTICE,
-    TermService,
     TranslationContext,
-    TranslationJob,
     TranslationOutcome,
-    build_knowledge_runtime,
-    llm_configured,
-    lookup_localized_term_candidates,
-    lookup_localized_terms,
-    lookup_terms,
-    query_domain_knowledge,
-    translate_request_async,
 )
 from wuwaterm.normalize import normalize_prose_text
 from wuwaterm.segmentation import (
@@ -64,14 +37,11 @@ from wuwaterm.sentence import BUDGET_EXHAUSTED_NOTICE
 from wuwaterm.structural_checks import check_segment_structure
 
 from .core_compat import (
-    installed_core_version,
-    probe_local_core_capabilities,
     source_to_chinese,
 )
 from .review_backend import (
     CODE_INTERNAL,
     CODE_UNAVAILABLE,
-    LiveReviewBackend,
     ReviewBackendError,
     TermReview,
     enforce_pair_limits,
@@ -81,8 +51,8 @@ from .telegram_html import (
     normalize_telegram_html,
     protect_telegram_html,
     strip_telegram_html,
-    translate_html_async,
-    validate_telegram_html,
+    restore_telegram_html,
+    TelegramHTMLIntegrityError,
 )
 
 
@@ -119,10 +89,9 @@ HTTP_KNOWLEDGE_MAX_TOP_K = 10
 HTTP_KNOWLEDGE_INSPECT_MAX_EXAMPLES = 5
 HTTP_KNOWLEDGE_INSPECT_DEFAULT_EXAMPLES = 2
 
-CoreModeSetting = Literal["auto", "http", "local"]
-ResolvedCoreMode = Literal["http", "local"]
+CoreModeSetting = Literal["auto", "http"]
 DEFAULT_CORE_MODE: CoreModeSetting = "auto"
-VALID_CORE_MODES: frozenset[str] = frozenset({"auto", "http", "local"})
+VALID_CORE_MODES: frozenset[str] = frozenset({"auto", "http"})
 
 
 def redact_core_endpoint(url: str) -> str:
@@ -143,11 +112,13 @@ def redact_core_endpoint(url: str) -> str:
 def resolve_core_mode(
     mode: str | None,
     api_url: str | None,
-) -> tuple[CoreModeSetting, ResolvedCoreMode, str | None]:
+) -> tuple[CoreModeSetting, str]:
     """Validate and resolve ``WUWATERM_CORE_MODE`` + ``WUWATERM_CORE_API_URL`` fail-closed."""
     raw_mode = (mode or "").strip().lower() or DEFAULT_CORE_MODE
     if raw_mode not in VALID_CORE_MODES:
-        raise ValueError("WUWATERM_CORE_MODE must be one of: auto, http, local")
+        raise ValueError(
+            "Set WUWATERM_CORE_MODE=http and WUWATERM_CORE_API_URL to the Core endpoint"
+        )
     normalized_mode: CoreModeSetting = raw_mode  # type: ignore[assignment]
 
     normalized_url = (api_url or "").strip() or None
@@ -164,24 +135,9 @@ def resolve_core_mode(
                 "WUWATERM_CORE_API_URL must be an absolute HTTP(S) URL"
             )
 
-    if normalized_mode == "http":
-        if normalized_url is None:
-            raise ValueError(
-                "WUWATERM_CORE_MODE=http requires WUWATERM_CORE_API_URL"
-            )
-        return normalized_mode, "http", normalized_url
-
-    if normalized_mode == "local":
-        if normalized_url is not None:
-            raise ValueError(
-                "WUWATERM_CORE_MODE=local conflicts with WUWATERM_CORE_API_URL; "
-                "unset WUWATERM_CORE_API_URL or set WUWATERM_CORE_MODE=http"
-            )
-        return normalized_mode, "local", None
-
-    if normalized_url is not None:
-        return normalized_mode, "http", normalized_url
-    return normalized_mode, "local", None
+    if normalized_url is None:
+        raise ValueError("Set WUWATERM_CORE_API_URL to the Core HTTP endpoint")
+    return normalized_mode, normalized_url
 
 
 class CoreBackendError(RuntimeError):
@@ -199,9 +155,8 @@ def probe_http_core_health(
     timeout_seconds: float = DEFAULT_CORE_HEALTH_TIMEOUT_SECONDS,
     transport: httpx.BaseTransport | None = None,
 ) -> dict[str, object]:
-    """Synchronously probe Core HTTP ``/v1/meta`` (+ optional ``/v1/capabilities``)."""
-    _setting, _resolved, normalized_url = resolve_core_mode("http", base_url)
-    assert normalized_url is not None
+    """Check Core metadata and the capabilities endpoint."""
+    _, normalized_url = resolve_core_mode("http", base_url)
     normalized = normalized_url.rstrip("/")
     token = (api_token or "").strip() or None
     headers = {"Accept": "application/json"}
@@ -239,6 +194,8 @@ def probe_http_core_health(
             caps_resp = client.get("/v1/capabilities")
         except httpx.HTTPError:
             caps_resp = None
+        if caps_resp is not None and caps_resp.status_code in (404, 405):
+            raise CoreBackendError("invalid_response", "Core must provide /v1/capabilities")
         if caps_resp is not None and caps_resp.status_code == 200:
             try:
                 caps_body = caps_resp.json()
@@ -283,7 +240,7 @@ def probe_http_core_health(
 class CoreMeta:
     """Service metadata and negotiated capabilities."""
 
-    backend_kind: Literal["http", "local"]
+    backend_kind: Literal["http"]
     service_version: str
     api_version: str
     schema_version: str | None = None
@@ -358,8 +315,7 @@ class CoreKnowledgeHit:
 class CoreKnowledgeResult:
     """Domain knowledge retrieval answer.
 
-    ``available`` is False when the service has no knowledge capability (an
-    older Core, or no revision-matched companion database). An unavailable
+    ``available`` is False when the companion database is unavailable. An unavailable
     knowledge base is never reported as "nothing found".
     """
 
@@ -462,342 +418,6 @@ class CoreStructureSegmentResult:
     target_lines: int
 
 
-class CoreBackend(Protocol):
-    """Protocol-neutral boundary between Telegram and WuwaTerm Core."""
-
-    @property
-    def backend_kind(self) -> Literal["http", "local"]: ...
-
-    async def probe_capabilities(self, *, force: bool = False) -> CoreMeta: ...
-
-    async def lookup_exact(
-        self, query: str, *, to_chinese: bool = False
-    ) -> str | None: ...
-
-    async def lookup_terms(self, query: str) -> list[CoreTermMatch]: ...
-
-    async def lookup_localized_terms(
-        self,
-        query: str,
-        *,
-        source_lang: str,
-        match: str = "candidates",
-        limit: int = HTTP_TERM_MATCH_LIMIT,
-    ) -> list[CoreLocalizedTerm]: ...
-
-    async def query_knowledge(
-        self, query: str, *, top_k: int = 3
-    ) -> CoreKnowledgeResult: ...
-
-    async def inspect_knowledge(
-        self,
-        query: str,
-        *,
-        direction: str | None = None,
-        context_excerpt: str | None = None,
-        include_examples: bool = True,
-        limit: int = HTTP_KNOWLEDGE_INSPECT_DEFAULT_EXAMPLES,
-    ) -> CoreKnowledgeInspect | None: ...
-
-    async def translate_text(
-        self,
-        text: str,
-        *,
-        to_chinese: bool | None = None,
-        context: TranslationContext | None = None,
-        before_llm_call=None,
-        execution_budget: OperationExecutionBudget | None = None,
-    ) -> TranslationOutcome: ...
-
-    async def translate_protected_html(
-        self,
-        html_text: str,
-        *,
-        to_chinese: bool = False,
-        context: TranslationContext | None = None,
-        before_llm_call=None,
-        execution_budget: OperationExecutionBudget | None = None,
-    ) -> TranslationOutcome: ...
-
-    async def check_structure(
-        self, segments: Sequence[tuple[str, str]]
-    ) -> list[CoreStructureSegmentResult]: ...
-
-    async def term_review(
-        self, source: str, target: str, direction: str
-    ) -> TermReview: ...
-
-    async def semantic_review(
-        self,
-        source: str,
-        target: str,
-        *,
-        direction: str,
-        explain_language: str,
-        context_before: tuple[str, str] | None,
-        execution_budget: OperationExecutionBudget | None = None,
-    ) -> Mapping[str, Any]: ...
-
-    async def aclose(self) -> None: ...
-
-
-class LocalCoreBackend:
-    """Embedded Core backend for single-process deployments and tests."""
-
-    def __init__(
-        self,
-        service: TermService,
-        translator: SentenceTranslator,
-        *,
-        knowledge_db_path: str | Path | None = None,
-    ) -> None:
-        self._service = service
-        self._translator = translator
-        self._review = LiveReviewBackend(service, translator)
-        self._knowledge: KnowledgeRuntime | None = (
-            build_knowledge_runtime(knowledge_db_path)
-            if knowledge_db_path is not None
-            else None
-        )
-
-    @property
-    def backend_kind(self) -> Literal["http", "local"]:
-        return "local"
-
-    @property
-    def translator(self) -> SentenceTranslator:
-        """The translator this backend closes in ``aclose`` (shared with the app)."""
-        return self._translator
-
-    async def probe_capabilities(self, *, force: bool = False) -> CoreMeta:
-        del force
-        meta = self._service.metadata()
-        return CoreMeta(
-            backend_kind="local",
-            service_version=installed_core_version(),
-            api_version="local",
-            schema_version=meta.get("schema_version"),
-            source_profile=meta.get("source_profile"),
-            source_commit=meta.get("wutheringdata_commit"),
-            source_game_version=meta.get("source_game_version"),
-            term_count=self._service.term_count(),
-            llm_configured=llm_configured(),
-            capabilities=probe_local_core_capabilities(),
-        )
-
-    async def lookup_exact(
-        self, query: str, *, to_chinese: bool = False
-    ) -> str | None:
-        result = await asyncio.to_thread(self._service.lookup_exact, query)
-        if result.exact and result.best:
-            official = result.best.entry.zh if to_chinese else result.best.entry.en
-            return official or None
-        return None
-
-    async def lookup_terms(self, query: str) -> list[CoreTermMatch]:
-        matches = await asyncio.to_thread(lookup_terms, self._service, query)
-        return [
-            CoreTermMatch(
-                zh=item.zh,
-                en=item.en,
-                reason=item.reason,
-                category=item.category,
-            )
-            for item in matches
-        ]
-
-    async def lookup_localized_terms(
-        self,
-        query: str,
-        *,
-        source_lang: str,
-        match: str = "candidates",
-        limit: int = HTTP_TERM_MATCH_LIMIT,
-    ) -> list[CoreLocalizedTerm]:
-        bounded = max(1, min(int(limit), HTTP_TERM_MATCH_LIMIT))
-        try:
-            if match == "candidates":
-                entries = await asyncio.to_thread(
-                    lookup_localized_term_candidates,
-                    self._service,
-                    query,
-                    source_lang=source_lang,  # type: ignore[arg-type]
-                    limit=bounded,
-                )
-            else:
-                entries = await asyncio.to_thread(
-                    lookup_localized_terms,
-                    self._service,
-                    query,
-                    source_lang=source_lang,  # type: ignore[arg-type]
-                    limit=bounded,
-                )
-        except LocalizedTermsUnavailableError:
-            # The mounted dictionary carries no readable localization table:
-            # zh/en term lookup still answers, so this is not "no such term".
-            return []
-        return [
-            CoreLocalizedTerm(
-                zh=entry.zh,
-                en=entry.en,
-                ja=entry.ja,
-                ko=entry.ko,
-                category=entry.category,
-                match_kind=getattr(entry, "match_kind", "exact"),
-            )
-            for entry in entries
-        ]
-
-    async def query_knowledge(
-        self, query: str, *, top_k: int = 3
-    ) -> CoreKnowledgeResult:
-        if not query.strip():
-            return CoreKnowledgeResult(available=True, abstained=True)
-        if self._knowledge is None:
-            return CoreKnowledgeResult(available=False)
-        try:
-            result = await asyncio.to_thread(
-                query_domain_knowledge,
-                self._service,
-                self._knowledge,
-                query,
-                top_k=max(1, min(int(top_k), HTTP_KNOWLEDGE_MAX_TOP_K)),
-            )
-        except KnowledgeUnavailableError:
-            return CoreKnowledgeResult(available=False)
-        return CoreKnowledgeResult(
-            available=True,
-            hits=tuple(_knowledge_hit_from_core(hit) for hit in result.hits),
-            abstained=bool(result.abstained),
-        )
-
-    async def inspect_knowledge(
-        self,
-        query: str,
-        *,
-        direction: str | None = None,
-        context_excerpt: str | None = None,
-        include_examples: bool = True,
-        limit: int = HTTP_KNOWLEDGE_INSPECT_DEFAULT_EXAMPLES,
-    ) -> CoreKnowledgeInspect | None:
-        """Inspect one surface through the installed Core's inspect module.
-
-        Returns None when this Core predates ``knowledge-inspect-v1`` (no
-        ``wuwaterm.knowledge_inspect`` module), so the caller keeps the
-        dictionary lookup unchanged.
-        """
-        query = query.strip()
-        if not query or len(query) > HTTP_TERM_QUERY_MAX_CHARS:
-            return None
-        inspect = _local_knowledge_inspect()
-        if inspect is None:
-            return None
-        try:
-            result = await asyncio.to_thread(
-                inspect,
-                self._service,
-                self._knowledge,
-                query,
-                direction=direction if direction in (None, "en", "zh") else None,
-                context_excerpt=context_excerpt,
-                include_examples=bool(include_examples),
-                limit=max(1, min(int(limit), HTTP_KNOWLEDGE_INSPECT_MAX_EXAMPLES)),
-            )
-        except (TypeError, ValueError):
-            # An older inspect signature or an input Core rejects: fall back.
-            return None
-        return _inspect_from_core(result)
-
-    async def translate_text(
-        self,
-        text: str,
-        *,
-        to_chinese: bool | None = None,
-        context: TranslationContext | None = None,
-        before_llm_call=None,
-        execution_budget: OperationExecutionBudget | None = None,
-    ) -> TranslationOutcome:
-        return await translate_request_async(
-            self._service,
-            self._translator,
-            TranslationJob(
-                text=text,
-                forced_to_chinese=to_chinese,
-                context=context,
-            ),
-            before_llm_call=before_llm_call,
-            offload=asyncio.to_thread,
-            execution_budget=execution_budget,
-        )
-
-    async def translate_protected_html(
-        self,
-        html_text: str,
-        *,
-        to_chinese: bool = False,
-        context: TranslationContext | None = None,
-        before_llm_call=None,
-        execution_budget: OperationExecutionBudget | None = None,
-    ) -> TranslationOutcome:
-        translated = await translate_html_async(
-            self._translator,
-            html_text,
-            to_chinese=to_chinese,
-            before_llm_call=before_llm_call,
-            execution_budget=execution_budget,
-            context=context,
-        )
-        return TranslationOutcome(kind=KIND_LLM, text=translated, to_chinese=to_chinese, markup_used=True)
-
-    async def check_structure(
-        self, segments: Sequence[tuple[str, str]]
-    ) -> list[CoreStructureSegmentResult]:
-        results: list[CoreStructureSegmentResult] = []
-        for idx, (source, target) in enumerate(segments):
-            report = check_segment_structure(source, target)
-            results.append(
-                CoreStructureSegmentResult(
-                    index=idx,
-                    rule_ids=tuple(f.rule_id for f in report.findings),
-                    source_paragraphs=report.layout.source_paragraphs,
-                    target_paragraphs=report.layout.target_paragraphs,
-                    source_lines=report.layout.source_lines,
-                    target_lines=report.layout.target_lines,
-                )
-            )
-        return results
-
-    async def term_review(
-        self, source: str, target: str, direction: str
-    ) -> TermReview:
-        return await self._review.term_review(source, target, direction)
-
-    async def semantic_review(
-        self,
-        source: str,
-        target: str,
-        *,
-        direction: str,
-        explain_language: str,
-        context_before: tuple[str, str] | None,
-        execution_budget: OperationExecutionBudget | None = None,
-    ) -> Mapping[str, Any]:
-        return await self._review.semantic_review(
-            source,
-            target,
-            direction=direction,
-            explain_language=explain_language,
-            context_before=context_before,
-            execution_budget=execution_budget,
-        )
-
-    async def aclose(self) -> None:
-        if self._knowledge is not None:
-            self._knowledge.close()
-            self._knowledge = None
-        await self._translator.aclose()
-
-
 def _serialize_translation_context(
     context: TranslationContext | None,
 ) -> dict[str, Any] | None:
@@ -878,38 +498,6 @@ def _optional_surface(value: object) -> str | None:
     return value or None
 
 
-def _knowledge_hit_from_core(hit: object) -> CoreKnowledgeHit:
-    """Map one Core ``KnowledgeQueryHit`` without importing its private types."""
-    contexts = tuple(
-        CoreKnowledgeContext(
-            kind=str(getattr(item, "context_kind", "")),
-            zh=str(getattr(item, "zh_text", "")),
-            en=str(getattr(item, "en_text", "")),
-            truncated=bool(getattr(item, "truncated", False)),
-        )
-        for item in getattr(hit, "contexts", ()) or ()
-    )
-    relations = tuple(
-        CoreKnowledgeRelation(
-            relation_type=str(getattr(item, "relation_type", "")),
-            direction=str(getattr(item, "direction", "")),
-            zh=str(getattr(item, "related_zh", "")),
-            en=str(getattr(item, "related_en", "")),
-        )
-        for item in getattr(hit, "relations", ()) or ()
-    )
-    return CoreKnowledgeHit(
-        zh=str(getattr(hit, "zh", "")),
-        en=str(getattr(hit, "en", "")),
-        entity_type=str(getattr(hit, "entity_type", "")),
-        trust_tier=str(getattr(hit, "trust_tier", "")),
-        context_gloss=str(getattr(hit, "context_gloss", "")),
-        source_file=str(getattr(hit, "source_file", "")),
-        contexts=contexts,
-        relations=relations,
-    )
-
-
 def _knowledge_hit_from_wire(item: Mapping[str, Any]) -> CoreKnowledgeHit:
     """Map one ``/v1/knowledge/query`` hit from its published JSON shape."""
     contexts = tuple(
@@ -942,63 +530,6 @@ def _knowledge_hit_from_wire(item: Mapping[str, Any]) -> CoreKnowledgeHit:
         contexts=contexts,
         relations=relations,
     )
-
-
-def _local_knowledge_inspect() -> Callable[..., object] | None:
-    """The installed Core's zero-LLM inspect entry point, when it has one."""
-    try:
-        module = import_module("wuwaterm.knowledge_inspect")
-    except ImportError:
-        return None
-    inspect = getattr(module, "inspect_knowledge", None)
-    return inspect if callable(inspect) else None
-
-
-class _InspectFields(Protocol):
-    """One inspect payload, read the same way from Core objects or JSON."""
-
-    def text(self, name: str, default: str = "") -> str: ...
-
-    def optional_text(self, name: str) -> str | None: ...
-
-    def count(self, name: str) -> int: ...
-
-    def flag(self, name: str) -> bool: ...
-
-    def nested(self, name: str) -> "_InspectFields | None": ...
-
-    def items(self, name: str) -> tuple["_InspectFields", ...]: ...
-
-
-class _CoreInspectFields:
-    """Trusted in-process Core dataclass attributes."""
-
-    def __init__(self, value: object) -> None:
-        self._value = value
-
-    def text(self, name: str, default: str = "") -> str:
-        value = getattr(self._value, name, default)
-        if value is None:
-            return default
-        return value if isinstance(value, str) else str(value)
-
-    def optional_text(self, name: str) -> str | None:
-        return _optional_surface(getattr(self._value, name, None))
-
-    def count(self, name: str) -> int:
-        return int(getattr(self._value, name, 0) or 0)
-
-    def flag(self, name: str) -> bool:
-        return bool(getattr(self._value, name, False))
-
-    def nested(self, name: str) -> "_CoreInspectFields | None":
-        value = getattr(self._value, name, None)
-        return None if value is None else _CoreInspectFields(value)
-
-    def items(self, name: str) -> tuple["_CoreInspectFields", ...]:
-        return tuple(
-            _CoreInspectFields(item) for item in getattr(self._value, name, ()) or ()
-        )
 
 
 class _WireInspectFields:
@@ -1061,7 +592,7 @@ class _WireInspectFields:
         return tuple(entries)
 
 
-def _inspect_official(fields: _InspectFields) -> CoreLocalizedTerm | None:
+def _inspect_official(fields: _WireInspectFields) -> CoreLocalizedTerm | None:
     zh = fields.text("zh")
     en = fields.text("en")
     if not (zh or en):
@@ -1075,12 +606,9 @@ def _inspect_official(fields: _InspectFields) -> CoreLocalizedTerm | None:
     )
 
 
-def _inspect_from_fields(source: _InspectFields) -> CoreKnowledgeInspect:
-    """Map one inspect payload into the Telegram display DTO.
-
-    The local Core dataclass and the published HTTP JSON are both read
-    through ``_InspectFields``, so there is exactly one mapping to maintain.
-    """
+def _inspect_from_wire(data: Mapping[str, Any]) -> CoreKnowledgeInspect:
+    """Map the published inspect response to Telegram display fields."""
+    source = _WireInspectFields(data)
     official = source.nested("official")
     return CoreKnowledgeInspect(
         provenance=source.optional_text("provenance"),
@@ -1140,16 +668,6 @@ def _inspect_from_fields(source: _InspectFields) -> CoreKnowledgeInspect:
         examples_available=source.flag("examples_available"),
         truncated=source.flag("truncated"),
     )
-
-
-def _inspect_from_core(result: object) -> CoreKnowledgeInspect:
-    """Map Core's ``KnowledgeInspectResult`` without importing its types."""
-    return _inspect_from_fields(_CoreInspectFields(result))
-
-
-def _inspect_from_wire(data: Mapping[str, Any]) -> CoreKnowledgeInspect:
-    """Map one ``/v1/knowledge/inspect`` body from its published JSON shape."""
-    return _inspect_from_fields(_WireInspectFields(data))
 
 
 _T = TypeVar("_T")
@@ -1212,11 +730,9 @@ def _review_code_for_budget_reason(reason: str | None) -> str:
 class HttpCoreBackend:
     """Service-consumption backend talking to WuwaTerm Core HTTP API (v1).
 
-    Negotiates optional capabilities strictly via ``GET /v1/capabilities``
-    (treating 404 on ``/v1/capabilities`` as an empty optional set, per the
-    Core contract; ``GET /v1/meta`` stays on its published exact-key schema).
+    Negotiates optional capabilities via GET /v1/capabilities.
     Opt-in extension fields on ``POST /v1/translations`` such as ``context``
-    (``translation-context-v1``) and ``protected_text``
+    (``translation-context-v1``) and ``protected``
     (``protected-translation-v1``) are sent only when negotiated, and degrade
     cleanly otherwise.
     """
@@ -1262,7 +778,7 @@ class HttpCoreBackend:
         self._probe_generation = 0
 
     @property
-    def backend_kind(self) -> Literal["http", "local"]:
+    def backend_kind(self) -> Literal["http"]:
         return "http"
 
     @property
@@ -1556,6 +1072,9 @@ class HttpCoreBackend:
             )
         except httpx.HTTPError:
             caps_resp = None
+        if caps_resp is not None and caps_resp.status_code in (404, 405):
+            self._last_probe_failed = True
+            raise CoreBackendError("invalid_response", "Core must provide /v1/capabilities")
         if caps_resp is not None and caps_resp.status_code == 200:
             try:
                 caps_body = caps_resp.json()
@@ -1571,7 +1090,7 @@ class HttpCoreBackend:
                         for item in raw_caps
                         if isinstance(item, str) and CAPABILITY_TOKEN_RE.fullmatch(item)
                     )
-        elif caps_resp is not None and caps_resp.status_code not in (404, 405):
+        elif caps_resp is not None:
             LOGGER.warning(
                 "core capabilities probe returned status=%s", caps_resp.status_code
             )
@@ -1808,9 +1327,6 @@ class HttpCoreBackend:
             raise CoreBackendError("timeout") from exc
         except httpx.HTTPError as exc:
             raise CoreBackendError("llm_unavailable") from exc
-        if resp.status_code == 404:
-            # Core without the localized endpoint: zh/en term lookup still runs.
-            return []
         if resp.status_code != 200:
             code = _extract_error_code(resp)
             if code in {
@@ -1862,9 +1378,6 @@ class HttpCoreBackend:
             raise CoreBackendError("timeout") from exc
         except httpx.HTTPError as exc:
             raise CoreBackendError("llm_unavailable") from exc
-        if resp.status_code == 404:
-            # Older Core has no knowledge route at all.
-            return CoreKnowledgeResult(available=False)
         if resp.status_code != 200:
             code = _extract_error_code(resp)
             if code == "knowledge_unavailable":
@@ -1903,8 +1416,8 @@ class HttpCoreBackend:
     ) -> CoreKnowledgeInspect | None:
         """Zero-LLM inspection via ``knowledge-inspect-v1``, or None to fall back.
 
-        None means this Core cannot answer the question (no capability, no
-        route, or an input it rejects); the caller keeps the dictionary
+        None means Core cannot answer the question (missing capability or
+        rejected input). The caller keeps the dictionary
         lookup unchanged. A knowledge base that is merely unavailable still
         answers 200 with ``knowledge_status="unavailable"``, which is kept
         and never rendered as "not recorded".
@@ -1935,8 +1448,6 @@ class HttpCoreBackend:
             raise CoreBackendError("timeout") from exc
         except httpx.HTTPError as exc:
             raise CoreBackendError("llm_unavailable") from exc
-        if resp.status_code == 404:
-            return None
         if resp.status_code != 200:
             code = _extract_error_code(resp)
             if code in {"invalid_request", "input_too_long", "knowledge_unavailable"}:
@@ -2160,7 +1671,7 @@ class HttpCoreBackend:
         """Translate Telegram HTML using negotiated Core HTTP capabilities.
 
         When the Core server advertises ``protected-translation-v1`` via
-        ``GET /v1/capabilities``, sends the opt-in ``protected_text`` payload
+        ``GET /v1/capabilities``, sends the opt-in ``protected`` payload
         (plus ``context`` when ``translation-context-v1`` is also advertised)
         and restores/validates the returned segments. When absent, degrades
         safely to plain text via ``POST /v1/translations`` and reports
@@ -2184,11 +1695,11 @@ class HttpCoreBackend:
             body: dict[str, Any] = {
                 "text": fallback_text or strip_telegram_html(normalized_html),
                 "to": "zh" if to_chinese else "en",
-                "protected_text": {
+                "protected": {
                     "fallback_to_plain": fallback_text is not None,
                     "visible_segments": list(protected.visible_segments),
                     "structures": [
-                        {"original": s.original, "visible_context": s.visible_context}
+                        {"visible_context": s.visible_context}
                         for s in protected.structures
                     ],
                 },
@@ -2224,23 +1735,22 @@ class HttpCoreBackend:
                     raise LLMTranslationError(
                         TRANSLATION_UNAVAILABLE_NOTICE, reason="invalid_response"
                     ) from exc
-                returned_segments = data.get("visible_segments") if isinstance(data, Mapping) else None
+                returned_segments = data.get("translated_segments") if isinstance(data, Mapping) else None
                 if (
                     isinstance(returned_segments, list)
                     and len(returned_segments) == len(protected.visible_segments)
                     and all(isinstance(seg, str) for seg in returned_segments)
                 ):
-                    restored_parts: list[str] = []
-                    for index, seg in enumerate(returned_segments):
-                        restored_parts.append(seg)
-                        if index < len(protected.structures):
-                            restored_parts.append(protected.structures[index].original)
-                    restored = "".join(restored_parts)
-                    if validate_telegram_html(restored):
+                    try:
                         return TranslationOutcome(
-                            kind=KIND_LLM, text=restored, markup_used=True,
-                            to_chinese=to_chinese, dictionary_miss=data.get("dictionary_miss") is True,
+                            kind=KIND_LLM, text=restore_telegram_html(returned_segments, protected),
+                            to_chinese=to_chinese, markup_used=True,
+                            dictionary_miss=data.get("dictionary_miss") is True,
                         )
+                    except TelegramHTMLIntegrityError as exc:
+                        raise LLMTranslationError(
+                            TRANSLATION_UNAVAILABLE_NOTICE, reason="html_integrity"
+                        ) from exc
                 plain_text = data.get("text") if isinstance(data, Mapping) else None
                 if isinstance(plain_text, str) and plain_text.strip():
                     return TranslationOutcome(

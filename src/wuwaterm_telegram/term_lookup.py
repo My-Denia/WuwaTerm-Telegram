@@ -277,7 +277,7 @@ def format_kb_reply(
         tail = "知识库查询失败，请稍后再试。\nKnowledge lookup failed; try again."
     elif not knowledge.available:
         tail = (
-            "知识库当前不可用（旧版 Core 或未启用知识库），以上仅为词典结果。\n"
+            "知识库当前不可用，以上仅为词典结果。\n"
             "Knowledge base unavailable on this Core; dictionary results only."
         )
     elif not knowledge_hits and (official or candidates):

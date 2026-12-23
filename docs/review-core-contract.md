@@ -1,19 +1,16 @@
 # Core contract: channel auto-translation, `/tr`, and `/review`
 
-This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (minimum `>=0.32.2,<1.0`; pinned to Core `0.33.0`, commit `87446af8`, ADR 0018, 0019, and 0022, `docs/segmentation-v1.md`, `contracts/semantic-review-v1/`). Runtime startup checks the semantic version range plus runtime capability probing (`core_compat.py`) instead of rejecting newer compatible `0.x` Core releases; local mode also accepts the terms database schema Core `0.33.0` writes (`3`) and the legacy schema `2` it still serves for Chinese/English lookups. Service-consumption mode (`core_backend.py`, `HttpCoreBackend`) negotiates optional capabilities via `GET /v1/capabilities` without modifying `GET /v1/meta`'s exact-key contract.
+This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (minimum `>=0.32.2,<1.0`; pinned to Core `0.33.0`, commit `87446af8`, ADR 0018, 0019, and 0022, `docs/segmentation-v1.md`, `contracts/semantic-review-v1/`). Startup validates the installed Python helpers. The HTTP client requires a Core API URL and uses `/v1/capabilities` to negotiate optional features. Core owns both databases.
 
 ## What the adapter uses
 
-- `semantic_review_async(service, translator, SemanticReviewJob, *, request_id,
-  before_llm_call, offload, execution_budget)` returns a
-  `SemanticReviewOutcome` whose `body` is the published response and whose
-  `error_code` is one of the translation error codes. The adapter creates one
+- `POST /v1/semantic-reviews` returns the semantic issues. The adapter creates one
   run-scoped `OperationExecutionBudget(max_total_calls=len(ready),
   max_corrective_calls=0, max_corrective_calls_per_segment=0)` in
   `review_flow.py`, cancels it on authorization abort or task cancellation,
   and maps `operation_budget` to `llm_budget_exhausted` and `cancelled` to
   `ReviewAborted`.
-- `semantic_review_enabled()`: semantic review is experimental and **off by
+- `semantic-review-v1` is advertised by Core when enabled. Semantic review is experimental and **off by
   default** (`WUWATERM_SEMANTIC_REVIEW_ENABLED`). With the flag off, or no model
   configured, `/review` runs the dictionary track only and says semantic issues
   are not enabled; no model is called and the `/tr` review button is not shown.
@@ -21,7 +18,7 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (minim
   limit)`; statuses `ready`, `needs_manual_split`, `untranslated`,
   `unpaired_target`. A ready pair is re-checked against its limit before any
   request.
-- `review_pair(..., review_version="review-v2")` for the dictionary track;
+- `POST /v1/reviews` with `review_version="review-v2"` runs the dictionary track.
   `direction` is the language of the translation. The term findings come from
   Core's CJK matcher (`wuwaterm-cjk-matcher-v9` through Core 0.12.0,
   `wuwaterm-cjk-matcher-v10` on 0.13.0, `wuwaterm-cjk-matcher-v11` on 0.14.0
@@ -44,14 +41,12 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (minim
   multiple senses credits neither sense; `review-v1` and English-target
   matching are unchanged). A dictionary carrying native `zh-Hant` rows reports
   a matcher revision composed from the base matcher and its Hant attribution;
-  a Hant-free dictionary keeps `wuwaterm-cjk-matcher-v15`. The adapter asks
-  for no review feature, so its `/review` report uses the base report without
-  the opt-in `ambiguous-mention-v1` findings.
-- `/tr` & rich HTML: `translate_request_async` activates Core's single-segment
-  `OperationExecutionBudget` (at most 2 upstream calls and 1 shared corrective
-  slot across HTML-to-plain fallback, timeout fallback, and paragraph repair),
-  so opt-in `WUWATERM_TRANSLATION_THINKING_EN_ZH=auto` cannot trigger a 3-call
-  blowup; from Core `0.24.0` both directions default to thinking `disabled`
+  a Hant-free dictionary keeps `wuwaterm-cjk-matcher-v15`. The adapter requests `reason-v1` to explain unevaluated terms. It leaves
+  `ambiguous-mention-v1` off.
+- `/tr` and rich HTML use `POST /v1/translations`. The client sends
+  `protected.visible_segments` and the visible context of each boundary.
+  It restores the original tags locally around `translated_segments`.
+  Core defaults to disabled thinking in both directions
   (`G4`, unchanged in `0.33.0`), so `auto` is opt-in only. Core `0.32.0`
   fixed the G4 translation policy: official `en->zh` terms are always soft
   references and the deterministic post-verify repair always judges the
@@ -79,10 +74,7 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (minim
   conservative when sentence alignment is unavailable. Prompts prioritize the
   source, apply a reference only to the matching occurrence (declining
   inapplicable ones), preserve known and user-specified names and explicit
-  aliases, and may translate unknown names naturally or keep them. Pure HTTP
-  mode receives this behavior from the remote Core service; the embedded
-  fallback receives it from the pinned Core runtime and Linux `0.4.4` native
-  wheel. For uncertain Latin-script names, Core offers the official translation
+  aliases, and may translate unknown names naturally or keep them. The remote service supplies these rules. For uncertain Latin-script names, Core offers the official translation
   as an optional hint for that occurrence and rejects term retries that
   overwrite a preserved name there. Ambiguous knowledge-base references require
   local context in translation prompts. Core `0.32.3`–`0.32.5` further reject
@@ -95,20 +87,11 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (minim
   budget in prose-translation knowledge retrieval for additional validated,
   unambiguous standalone official names while retaining as much original gloss
   context as fits (`My-Denia/WuwaTerm#660`).
-- Term and knowledge lookup (`term_lookup.py`, both backends): `/kb` answers
-  from `lookup_terms`, `lookup_localized_terms`,
-  `lookup_localized_term_candidates`, `query_domain_knowledge` and
-  `inspect_knowledge` with no model call. HTTP mode uses `/v1/terms`,
-  `/v1/terms/localized` and `/v1/knowledge/query` (a 404 means the older Core
-  has no knowledge route), and `/v1/knowledge/inspect` when Core advertises
-  `knowledge-inspect-v1`; local mode calls the pinned Core runtime and
-  advertises `knowledge-inspect-v1` only when `wuwaterm.knowledge_inspect`
-  exists. Local mode reads the companion `knowledge.db` beside `terms.db`
-  (`WUWATERM_KNOWLEDGE_DB_PATH` overrides). A missing capability, an
-  unavailable knowledge base, a failed lookup and a query too long for the
-  term endpoint are each reported as what they are, never as "not found"
-  (`未收录`). One field-reader protocol maps both the local Core dataclass and
-  the published inspect JSON into the same bounded DTO; the wire reader
+- `/kb` uses `/v1/knowledge/inspect` when advertised. If the knowledge
+  database is unavailable and there is no exact hit, `/v1/terms` and
+  `/v1/terms/localized` still supply prefix and fuzzy candidates. Queries
+  exceeding the term endpoint limit can use `/v1/knowledge/query`.
+  A failed lookup is never reported as a missing term. The inspect parser
   rejects a wrong field type as `invalid_response` instead of coercing it,
   and the DTO keeps only the fields the reply renders (official surfaces,
   dossiers, senses, phrases, relations, examples, availability flags and
@@ -132,9 +115,7 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (minim
   (>2,000 chars) use paragraph-aware balanced HTML segmentation (preserving
   inter-segment blank lines verbatim) when markup is present, or Core's
   `segmentation-v1` + `TranslationContext(before=ContextBefore(...))` for plain
-  text. From Core `0.17.0` on, local Core `translate_protected_async` accepts
-  `context`, so cross-segment context runs on protected HTML as well as on
-  plain segmentation; an HTTP Core supplies the same input only when it
+  text. Protected segments include preceding context when Core
   advertises both `protected-translation-v1` and `translation-context-v1`. Long
   HTML replies (>4,096 UTF-16 units) split into balanced HTML chunks rather
   than stripping all markup, falling back to plain text only when tag
@@ -152,7 +133,7 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (minim
   `<tg-time unix="..." format="...">` (validated Bot API 10.0 format tokens),
   and normalizes PTB 22.8's `<pre><code class="{language}">` to Telegram Bot
   API's `<pre><code class="language-{language}">` on input and delivery.
-- Both embedded and HTTP translation use the local Core 0.33.0 helper
+- The bot uses the pinned Python helper
   `strip_telegram_wrapper_noise(value, preserve_source=True)` on plain text.
   It removes screenshot markers and tidies whitespace at the removal sites,
   preserving full-width spelling, punctuation and unrelated blank lines.

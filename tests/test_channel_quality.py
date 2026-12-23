@@ -88,7 +88,8 @@ def _judge_args(data_dir: Path, rounds: int) -> list[str]:
 
 
 def _install_judge_fakes(monkeypatch, outcomes: dict[str, list[tuple]]):
-    import wuwaterm_telegram.review_backend as review_backend
+    from contextlib import asynccontextmanager
+    import wuwaterm_telegram.core_backend as core_backend
     import wuwaterm_telegram.review_flow as review_flow
     from wuwaterm_telegram.review_model import ReviewReport
 
@@ -122,12 +123,12 @@ def _install_judge_fakes(monkeypatch, outcomes: dict[str, list[tuple]]):
             stopped_code=rest[0] if rest else None,
         )
 
-    monkeypatch.setattr(
-        channel_quality,
-        "make_backend",
-        lambda _data_dir: (backend, SimpleNamespace(service=object())),
-    )
-    monkeypatch.setattr(review_backend, "LiveReviewBackend", lambda *_args: backend)
+    @asynccontextmanager
+    async def make_backend(_data_dir):
+        yield backend, None
+
+    monkeypatch.setattr(channel_quality, "make_backend", make_backend)
+    monkeypatch.setattr(core_backend, "HttpReviewBackend", lambda *_args: backend)
     monkeypatch.setattr(review_flow, "run_review", fake_run_review)
     return calls
 

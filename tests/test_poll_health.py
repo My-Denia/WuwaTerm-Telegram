@@ -19,7 +19,10 @@ from telegram.ext import ApplicationBuilder, TypeHandler
 
 from wuwaterm_telegram import bot, poll_health
 
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="poll health needs Linux /proc")
+pytestmark = [
+    pytest.mark.skipif(sys.platform != "linux", reason="poll health needs Linux /proc"),
+    pytest.mark.usefixtures("core_url"),
+]
 
 
 def _sentinel():
@@ -180,7 +183,7 @@ time.sleep(60)
             process.wait(timeout=5)
 
 
-def test_health_cli_is_read_only_and_does_not_connect(monkeypatch, tmp_path):
+def test_health_cli_preserves_poll_evidence_while_probing_core(monkeypatch, tmp_path):
     monkeypatch.setattr(poll_health, "HEALTH_DIR", tmp_path)
     sentinel = _sentinel()
     try:
@@ -191,6 +194,12 @@ from pathlib import Path
 socket.socket.connect = lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError('network'))
 from wuwaterm_telegram import poll_health
 from wuwaterm_telegram.operations import main
+import httpx, os
+os.environ["WUWATERM_POLL_HEALTH"] = "1"
+def respond(self, url, **kwargs):
+    assert url in ("/v1/meta", "/v1/capabilities")
+    return httpx.Response(200, json={"capabilities": []})
+httpx.Client.get = respond
 poll_health.HEALTH_DIR=Path(sys.argv[1])
 raise SystemExit(main(sys.argv[2:]))
 """
@@ -199,6 +208,7 @@ raise SystemExit(main(sys.argv[2:]))
                                   capture_output=True, text=True, check=False)
         result = run("health")
         assert result.returncode == 0 and json.loads(result.stdout)["status"] == "ready"
+        assert json.loads(result.stdout)["poll_checked"] is True
         assert run("health", "--max-age", "0").returncode == 2
         assert run("health", "--max-age", "not-an-int").returncode == 2
         assert (tmp_path / "poll.json").read_bytes() == before

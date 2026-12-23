@@ -1,4 +1,5 @@
 from __future__ import annotations
+from core_fakes import review_backend
 
 import pytest
 
@@ -299,11 +300,9 @@ def test_a_run_stopped_before_any_segment_makes_no_statement_about_issues():
 
 def test_not_evaluated_and_truncated_are_not_hidden_as_zero_findings(sample_db):
     import asyncio
-    from wuwaterm.application import TermService
-    from wuwaterm_telegram.review_backend import LiveReviewBackend
     from wuwaterm_telegram.review_flow import run_review
 
-    backend = LiveReviewBackend(TermService(sample_db), object())
+    backend = review_backend(sample_db)
     real_report = asyncio.run(run_review(backend, "今汐和今汐都来了。", "Jinhsi arrived.", "en"))
     assert real_report.semantic_state == SEMANTIC_UNAVAILABLE
     rendered = strip_telegram_html("\n\n".join(format_report(real_report)))

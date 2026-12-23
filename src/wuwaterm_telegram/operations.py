@@ -355,17 +355,7 @@ def health(
     check_poll: bool | None = None,
     transport=None,
 ) -> dict[str, object]:
-    """Check runtime readiness.
-
-    - In HTTP Core mode (``WUWATERM_CORE_MODE=http``, or ``auto`` with
-      ``WUWATERM_CORE_API_URL`` set): probes Core HTTP ``/v1/meta`` (and
-      optional ``/v1/capabilities`` / ``/v1/dictionary``) without requiring a
-      local ``terms.db`` file. Reports ``poll_checked: false`` unless
-      ``WUWATERM_POLL_HEALTH=1`` or ``check_poll=True``, in which case local
-      SDK poll health is also verified and ``poll_checked: true`` is reported.
-    - In local mode: checks local SDK polling evidence via ``poll_health.health``
-      with zero network calls.
-    """
+    """Probe Core and optionally verify SDK polling evidence."""
     from . import poll_health
     from .core_backend import (
         CoreBackendError,
@@ -389,36 +379,33 @@ def health(
         else (os.getenv("WUWATERM_CORE_API_TOKEN", "").strip() or None)
     )
     try:
-        _setting, resolved_mode, normalized_url = resolve_core_mode(raw_mode, raw_url)
+        _, normalized_url = resolve_core_mode(raw_mode, raw_url)
     except ValueError as exc:
         raise OperationsError(str(exc)) from None
 
-    if resolved_mode == "http":
-        assert normalized_url is not None
-        try:
-            result = probe_http_core_health(
-                normalized_url,
-                api_token=raw_token,
-                timeout_seconds=timeout_seconds,
-                transport=transport,
-            )
-        except CoreBackendError as exc:
-            raise OperationsError(str(exc)) from None
-        should_check_poll = poll_health.enabled() if check_poll is None else check_poll
-        if should_check_poll:
-            poll_result = poll_health.health(max_age)
-            return {
-                **result,
-                "poll_checked": True,
-                "pid": poll_result["pid"],
-                "age_seconds": poll_result["age_seconds"],
-            }
+    try:
+        result = probe_http_core_health(
+            normalized_url,
+            api_token=raw_token,
+            timeout_seconds=timeout_seconds,
+            transport=transport,
+        )
+    except CoreBackendError as exc:
+        raise OperationsError(str(exc)) from None
+    should_check_poll = poll_health.enabled() if check_poll is None else check_poll
+    if should_check_poll:
+        poll_result = poll_health.health(max_age)
         return {
             **result,
-            "poll_checked": False,
+            "poll_checked": True,
+            "pid": poll_result["pid"],
+            "age_seconds": poll_result["age_seconds"],
         }
+    return {
+        **result,
+        "poll_checked": False,
+    }
 
-    return poll_health.health(max_age)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -428,7 +415,7 @@ def main(argv: list[str] | None = None) -> int:
     identity_parser.add_argument("--artifact-root", type=Path, default=Path("/app"))
     health_parser = commands.add_parser(
         "health",
-        help="check Core HTTP readiness (HTTP mode) and/or recent SDK polling",
+        help="check Core HTTP readiness and optionally verify recent SDK polling",
     )
     health_parser.add_argument("--max-age", type=_max_age, default=90, metavar="SECONDS")
     plan_parser = commands.add_parser("state-plan", help="plan state paths without writes")

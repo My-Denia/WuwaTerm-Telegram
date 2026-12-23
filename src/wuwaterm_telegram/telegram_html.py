@@ -8,10 +8,8 @@ import re
 from typing import Callable
 
 from wuwaterm.application import (
-    LLMTranslationError,
     ProtectedStructure,
     ProtectedText,
-    TRANSLATION_UNAVAILABLE_NOTICE,
 )
 
 from .telegram_text import TELEGRAM_TEXT_MESSAGE_LIMIT, telegram_text_units
@@ -131,11 +129,9 @@ def telegram_html_has_tags(html_text: str | None) -> bool:
     return bool(html_text and _HTML_TAG_PRESENT_RE.search(html_text))
 
 
-def _validate_restored_html(translated: ProtectedText, source: ProtectedText) -> str:
-    # Inspect model-produced text separately: valid new tags or entities are
-    # still additions, even when the final string would parse as valid HTML.
-    if not isinstance(translated, ProtectedText) or translated.structures != source.structures:
-        raise TelegramHTMLIntegrityError("translated HTML structure changed")
+def restore_telegram_html(segments: list[str], source: ProtectedText) -> str:
+    """Restore only the original tags and entities at the protected boundaries."""
+    translated = ProtectedText(tuple(segments), source.structures)
     for segment in translated.visible_segments:
         if "<" in segment or _structural_tokens(segment):
             raise TelegramHTMLIntegrityError("translated text added HTML structure")
@@ -200,40 +196,6 @@ def protect_telegram_html(html_text: str) -> ProtectedText:
         cursor = end
     segments.append(normalized[cursor:])
     return ProtectedText(tuple(segments), tuple(structures))
-
-
-def _legacy_failure(exc: Exception) -> Exception:
-    """Keep the historic HTML failure reason and its safe diagnostic aligned."""
-    if isinstance(exc, LLMTranslationError) and exc.reason != "protected_text_integrity":
-        return exc
-    return LLMTranslationError(TRANSLATION_UNAVAILABLE_NOTICE, reason="html_integrity")
-
-
-async def translate_html_async(
-    translator,
-    html_text: str,
-    *,
-    to_chinese: bool = False,
-    before_llm_call=None,
-    execution_budget=None,
-    context=None,
-) -> str:
-    protected = protect_telegram_html(html_text)
-    try:
-        kwargs = {"to_chinese": to_chinese, "before_llm_call": before_llm_call}
-        if execution_budget is not None:
-            kwargs["execution_budget"] = execution_budget
-        if context is not None:
-            kwargs["context"] = context
-        translated = await translator.translate_protected_async(
-            protected, **kwargs
-        )
-        return _validate_restored_html(translated, protected)
-    except (LLMTranslationError, TelegramHTMLIntegrityError) as exc:
-        mapped = _legacy_failure(exc)
-        if mapped is exc:
-            raise
-        raise mapped from exc
 
 
 class _TelegramHTMLValidator(HTMLParser):

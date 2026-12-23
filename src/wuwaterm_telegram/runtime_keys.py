@@ -1,7 +1,5 @@
 """Keys for services stored in Application.bot_data."""
 
-SERVICE_KEY = "wuwaterm_service"
-TRANSLATOR_KEY = "wuwaterm_translator"
 CONFIG_KEY = "wuwaterm_config"
 CORE_BACKEND_KEY = "wuwaterm_core_backend"
 RATE_LIMITER_KEY = "wuwaterm_rate_limiter"

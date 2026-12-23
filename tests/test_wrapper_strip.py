@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import importlib
-import sqlite3
 
 import pytest
 
@@ -10,10 +9,8 @@ from wuwaterm_telegram import core_compat
 from wuwaterm_telegram.core_compat import (
     CoreCompatibilityError,
     is_compatible_core_version,
-    probe_local_core_capabilities,
     strip_telegram_wrapper_noise,
     verify_core_compatibility,
-    verify_dictionary,
     wrapper_strip_is_native,
 )
 
@@ -153,34 +150,9 @@ def test_semver_range_accepts_newer_compatible_core_and_rejects_out_of_range(mon
         verify_core_compatibility()
 
 
-def test_verify_dictionary_accepts_current_and_legacy_schema(tmp_path):
-    def make_db(schema: str):
-        path = tmp_path / f"terms-{schema}.db"
-        conn = sqlite3.connect(path)
-        try:
-            conn.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-            conn.execute("CREATE TABLE terms (id INTEGER PRIMARY KEY)")
-            conn.execute(
-                "INSERT INTO metadata(key, value) VALUES ('schema_version', ?)",
-                (schema,),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-        return path
-
-    verify_dictionary(make_db("3"))
-    verify_dictionary(make_db("2"))
-    with pytest.raises(CoreCompatibilityError, match="schema 2 or 3 is required"):
-        verify_dictionary(make_db("4"))
-
-
 def test_installed_core_ships_native_wrapper_strip_and_capabilities():
     assert wrapper_strip_is_native()
     verify_core_compatibility()
-    caps = probe_local_core_capabilities()
-    assert "translation-context-v1" in caps
-    assert "structure-check-v1" in caps
 
 
 def test_missing_wrapper_strip_symbol_fails_compatibility(monkeypatch):

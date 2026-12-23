@@ -1286,7 +1286,8 @@ def build(args: argparse.Namespace) -> int:
         core_binding={"core_version": core_version, "core_wheel_sha256": core_sha,
                       "core_source_commit": source_commit, "compatibility": "exact"},
         compatibility={"api": "v1", "review": "v2", "manuscript": "v1",
-                       "db_schema": int(_compat_schema(source_dir)),
+                       # Required by the Core component-bundle manifest.
+                       "db_schema": 3,
                        "telegram_state_protocol": args.telegram_state_protocol},
         ci=ci,
         script_sha256=sha(Path(__file__).read_bytes()))
@@ -1298,14 +1299,6 @@ def build(args: argparse.Namespace) -> int:
     sys.stdout.write(canonical({"state": "sealed", "attempt_id": attempt.name, "bundle": str(attempt / "bundle" / BUNDLE_FILE),
                                 "bundle_sha256": sha(raw), "iid": iid}).decode("utf-8"))
     return 0
-
-
-def _compat_schema(source_dir: Path) -> str:
-    match = re.search(r'^DATABASE_SCHEMA_VERSION = "([0-9]+)"$',
-                      (source_dir / "src/wuwaterm_telegram/core_compat.py").read_text(encoding="utf-8"), re.M)
-    if match is None:
-        fail("cannot read the archive's database schema version")
-    return match.group(1)
 
 
 if __name__ == "__main__":
