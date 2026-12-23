@@ -60,6 +60,7 @@ from wuwaterm.segmentation import (
     pair_segments,
     segment_text,
 )
+from wuwaterm.sentence import BUDGET_EXHAUSTED_NOTICE
 from wuwaterm.structural_checks import check_segment_structure
 
 from .core_compat import (
@@ -516,7 +517,7 @@ class CoreBackend(Protocol):
         context: TranslationContext | None = None,
         before_llm_call=None,
         execution_budget: OperationExecutionBudget | None = None,
-    ) -> tuple[str, bool]: ...
+    ) -> TranslationOutcome: ...
 
     async def check_structure(
         self, segments: Sequence[tuple[str, str]]
@@ -737,7 +738,7 @@ class LocalCoreBackend:
         context: TranslationContext | None = None,
         before_llm_call=None,
         execution_budget: OperationExecutionBudget | None = None,
-    ) -> tuple[str, bool]:
+    ) -> TranslationOutcome:
         translated = await translate_html_async(
             self._translator,
             html_text,
@@ -746,7 +747,7 @@ class LocalCoreBackend:
             execution_budget=execution_budget,
             context=context,
         )
-        return translated, True
+        return TranslationOutcome(kind=KIND_LLM, text=translated, to_chinese=to_chinese, markup_used=True)
 
     async def check_structure(
         self, segments: Sequence[tuple[str, str]]
@@ -1992,7 +1993,7 @@ class HttpCoreBackend:
             if serialized is not None:
                 body["context"] = serialized
         if allow_dictionary_fallback and CAP_DICTIONARY_FALLBACK in meta.capabilities:
-            body["dictionary_fallback"] = True
+            body["fallback"] = "dictionary"
 
         try:
             with _budget_call_attempt(budget):
@@ -2032,11 +2033,12 @@ class HttpCoreBackend:
             )
         if resp.status_code != 200:
             code = _extract_error_code(resp)
-            if resp.status_code >= 500:
+            if resp.status_code >= 500 and not (allow_dictionary_fallback and code == "llm_budget_exhausted"):
                 code = "upstream"
             return TranslationOutcome(
                 kind=KIND_ERROR,
-                text=TRANSLATION_UNAVAILABLE_NOTICE,
+                text=(BUDGET_EXHAUSTED_NOTICE if code == "llm_budget_exhausted"
+                      else TRANSLATION_UNAVAILABLE_NOTICE),
                 to_chinese=bool(to_chinese),
                 error_code=code,
             )
@@ -2153,7 +2155,8 @@ class HttpCoreBackend:
         context: TranslationContext | None = None,
         before_llm_call=None,
         execution_budget: OperationExecutionBudget | None = None,
-    ) -> tuple[str, bool]:
+        fallback_text: str | None = None,
+    ) -> TranslationOutcome:
         """Translate Telegram HTML using negotiated Core HTTP capabilities.
 
         When the Core server advertises ``protected-translation-v1`` via
@@ -2171,7 +2174,7 @@ class HttpCoreBackend:
                 TRANSLATION_UNAVAILABLE_NOTICE, reason=exc.code
             ) from exc
         normalized_html = normalize_telegram_html(html_text)
-        if CAP_PROTECTED_TRANSLATION in meta.capabilities:
+        if CAP_PROTECTED_TRANSLATION in meta.capabilities and meta.llm_configured:
             protected = protect_telegram_html(normalized_html)
             _check_budget_before_call(budget, consume_slot=True)
             if before_llm_call is not None:
@@ -2179,9 +2182,10 @@ class HttpCoreBackend:
                 if asyncio.iscoroutine(result):
                     await result
             body: dict[str, Any] = {
-                "text": strip_telegram_html(normalized_html),
+                "text": fallback_text or strip_telegram_html(normalized_html),
                 "to": "zh" if to_chinese else "en",
                 "protected_text": {
+                    "fallback_to_plain": fallback_text is not None,
                     "visible_segments": list(protected.visible_segments),
                     "structures": [
                         {"original": s.original, "visible_context": s.visible_context}
@@ -2233,22 +2237,33 @@ class HttpCoreBackend:
                             restored_parts.append(protected.structures[index].original)
                     restored = "".join(restored_parts)
                     if validate_telegram_html(restored):
-                        return restored, True
+                        return TranslationOutcome(
+                            kind=KIND_LLM, text=restored, markup_used=True,
+                            to_chinese=to_chinese, dictionary_miss=data.get("dictionary_miss") is True,
+                        )
                 plain_text = data.get("text") if isinstance(data, Mapping) else None
                 if isinstance(plain_text, str) and plain_text.strip():
-                    return strip_telegram_html(plain_text), False
+                    return TranslationOutcome(
+                        kind=data.get("kind", KIND_LLM), text=strip_telegram_html(plain_text),
+                        to_chinese=to_chinese, dictionary_miss=data.get("dictionary_miss") is True,
+                    )
                 raise LLMTranslationError(
                     TRANSLATION_UNAVAILABLE_NOTICE, reason="html_integrity"
                 )
-            code = "upstream" if resp.status_code >= 500 else _extract_error_code(resp)
+            code = _extract_error_code(resp)
+            if fallback_text is not None and code == "llm_budget_exhausted":
+                raise LLMTranslationError(BUDGET_EXHAUSTED_NOTICE, reason=code)
+            if resp.status_code >= 500:
+                code = "upstream"
             if code != "invalid_request":
                 raise LLMTranslationError(
                     TRANSLATION_UNAVAILABLE_NOTICE, reason=code
                 )
 
-        plain_source = strip_telegram_html(normalized_html)
+        plain_source = fallback_text or strip_telegram_html(normalized_html)
         outcome = await self.translate_text(
             plain_source,
+            allow_dictionary_fallback=fallback_text is not None,
             to_chinese=to_chinese,
             context=context,
             before_llm_call=before_llm_call,
@@ -2259,7 +2274,7 @@ class HttpCoreBackend:
                 outcome.text or TRANSLATION_UNAVAILABLE_NOTICE,
                 reason=outcome.error_code or "upstream",
             )
-        return outcome.text, False
+        return outcome
 
     async def check_structure(
         self, segments: Sequence[tuple[str, str]]
@@ -2326,7 +2341,11 @@ class HttpCoreBackend:
             "direction": direction,
         }
         try:
-            resp = await self._client.post("/v1/reviews", json=payload)
+            resp = await self._client.post(
+                "/v1/reviews",
+                json=payload,
+                headers={"X-WuwaTerm-Review-Features": "reason-v1"},
+            )
         except httpx.HTTPError as exc:
             raise ReviewBackendError(CODE_UNAVAILABLE) from exc
         if resp.status_code != 200:
