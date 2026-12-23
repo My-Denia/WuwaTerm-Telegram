@@ -1,5 +1,5 @@
 from __future__ import annotations
-from core_fakes import ChannelCore
+from core_fakes import ChannelCore, api_backend
 
 import asyncio
 import inspect
@@ -1112,6 +1112,7 @@ def test_channel_autotranslate_bypasses_public_command_throttle(
         assert message.replies == [("translated", "HTML", 4040 + idx)]
         assert len(calls) == idx + 1
 
+    context.application.bot_data[CORE_BACKEND_KEY] = api_backend(sample_db)
     tr_update, tr_message = command_update(message_id=4050, user_id=42)
     context.application.bot_data[CHAT_SETTINGS_KEY].set_public(-2001, True)
     asyncio.run(term_command(tr_update, context))
@@ -1849,6 +1850,7 @@ def test_non_exact_channel_post_skips_without_llm_config(monkeypatch, sample_db)
     assert context.bot.edits == []
     assert llm_calls == []
 
+    context.application.bot_data[CORE_BACKEND_KEY] = api_backend(sample_db)
     tr_update, tr_message = command_update(message_id=4096)
     asyncio.run(term_command(tr_update, context))
 
