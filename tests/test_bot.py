@@ -1674,7 +1674,7 @@ def test_update_error_handler_tolerates_missing_error(caplog):
     assert "update processing failed error_type=NoneType" in caplog.text
 
 
-def test_create_application_shutdown_closes_translator(monkeypatch, sample_db):
+def test_create_application_shutdown_closes_backend(monkeypatch, sample_db):
     app = create_application("123:ABC", sample_db, config=BotConfig())
     translator = app.bot_data[CORE_BACKEND_KEY]
     closed = []
@@ -1704,7 +1704,7 @@ def test_create_application_shutdown_flushes_reply_index(monkeypatch, sample_db)
     assert flushed == [True]
 
 
-def test_create_application_shutdown_flushes_even_if_translator_close_fails(
+def test_create_application_shutdown_flushes_even_if_backend_close_fails(
     monkeypatch, sample_db
 ):
     app = create_application("123:ABC", sample_db, config=BotConfig())
@@ -3542,6 +3542,9 @@ def test_kb_long_query_with_failed_knowledge_reports_failure(sample_db):
     context = fake_context(sample_db, ["x" * 201])
 
     class FailingKnowledgeBackend:
+        async def inspect_knowledge(self, *_args, **_kwargs):
+            return None
+
         async def lookup_localized_terms(self, *_args, **_kwargs):
             return ()
 
@@ -3563,6 +3566,9 @@ def test_kb_short_query_with_failed_knowledge_claims_only_the_dictionary(sample_
     context = fake_context(sample_db, ["qqqqzzzz"])
 
     class FailingKnowledgeBackend:
+        async def inspect_knowledge(self, *_args, **_kwargs):
+            return None
+
         async def lookup_localized_terms(self, *_args, **_kwargs):
             return ()
 
@@ -3591,6 +3597,9 @@ def test_kb_does_not_deliver_after_authorization_is_revoked_during_lookup(sample
     settings = context.application.bot_data[CHAT_SETTINGS_KEY]
 
     class RevokingBackend:
+        async def inspect_knowledge(self, *_args, **_kwargs):
+            return None
+
         async def lookup_localized_terms(self, *_args, **_kwargs):
             return ()
 

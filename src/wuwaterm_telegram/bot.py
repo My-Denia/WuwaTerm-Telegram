@@ -1124,7 +1124,7 @@ def create_application(
         builder = ApplicationBuilder().token(token)
     builder = builder.post_init(_publish_commands)
     builder = builder.post_stop(_stop_channel_queue_on_stop)
-    app = builder.post_shutdown(_close_translator_on_shutdown).build()
+    app = builder.post_shutdown(_close_backend_on_shutdown).build()
     app.bot_data[CONFIG_KEY] = config
     core_backend = HttpCoreBackend(
         core_url,
@@ -1266,7 +1266,7 @@ async def _stop_channel_queue_on_stop(application: Application) -> None:
     await _stop_channel_delivery_and_queue(bot_data)
 
 
-async def _close_translator_on_shutdown(application: Application) -> None:
+async def _close_backend_on_shutdown(application: Application) -> None:
     bot_data = getattr(application, "bot_data", None) or {}
     first_error: BaseException | None = None
 
@@ -1501,14 +1501,13 @@ async def _send_kb_lookup(
     text: str | None = None
     parse_mode: str | None = None
     terms_checked = len(query) <= HTTP_TERM_QUERY_MAX_CHARS
-    inspect_lookup = getattr(backend, "inspect_knowledge", None)
     # The inspect answer already established that no knowledge base is
     # available: keep the dictionary fallback and do not ask again.
     knowledge_unavailable = False
-    if terms_checked and callable(inspect_lookup):
+    if terms_checked:
         inspect = None
         try:
-            inspect = await inspect_lookup(query, limit=2)
+            inspect = await backend.inspect_knowledge(query, limit=2)
         except CoreBackendError as exc:
             # An inspect failure is not a lookup failure: the dictionary
             # endpoints below still answer exactly as they did before.

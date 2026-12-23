@@ -606,8 +606,9 @@ def _inspect_official(fields: _WireInspectFields) -> CoreLocalizedTerm | None:
     )
 
 
-def _inspect_from_fields(source: _WireInspectFields) -> CoreKnowledgeInspect:
+def _inspect_from_wire(data: Mapping[str, Any]) -> CoreKnowledgeInspect:
     """Map the published inspect response to Telegram display fields."""
+    source = _WireInspectFields(data)
     official = source.nested("official")
     return CoreKnowledgeInspect(
         provenance=source.optional_text("provenance"),
@@ -667,11 +668,6 @@ def _inspect_from_fields(source: _WireInspectFields) -> CoreKnowledgeInspect:
         examples_available=source.flag("examples_available"),
         truncated=source.flag("truncated"),
     )
-
-
-def _inspect_from_wire(data: Mapping[str, Any]) -> CoreKnowledgeInspect:
-    """Map one ``/v1/knowledge/inspect`` body from its published JSON shape."""
-    return _inspect_from_fields(_WireInspectFields(data))
 
 
 _T = TypeVar("_T")
@@ -1420,8 +1416,8 @@ class HttpCoreBackend:
     ) -> CoreKnowledgeInspect | None:
         """Zero-LLM inspection via ``knowledge-inspect-v1``, or None to fall back.
 
-        None means this Core cannot answer the question (no capability, no
-        route, or an input it rejects); the caller keeps the dictionary
+        None means Core cannot answer the question (missing capability or
+        rejected input). The caller keeps the dictionary
         lookup unchanged. A knowledge base that is merely unavailable still
         answers 200 with ``knowledge_status="unavailable"``, which is kept
         and never rendered as "not recorded".
