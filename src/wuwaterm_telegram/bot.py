@@ -2969,15 +2969,8 @@ async def _http_translation_reply(
         if exact:
             return TranslationReply(exact)
         try:
-            html_out, markup_used = await backend.translate_protected_html(
-                request.html,
-                to_chinese=to_chinese,
-            )
-            outcome = TranslationOutcome(
-                kind=KIND_LLM,
-                text=html_out,
-                to_chinese=to_chinese,
-                markup_used=markup_used,
+            outcome = await backend.translate_protected_html(
+                request.html, to_chinese=to_chinese, fallback_text=prepared,
             )
             return _telegram_reply(outcome)
         except LLMTranslationError as exc:
@@ -2999,6 +2992,7 @@ async def _http_translation_reply(
     outcome = await backend.translate_text(
         prepared,
         to_chinese=resolved_direction,
+        allow_dictionary_fallback=True,
         before_llm_call=(
             progress.before_llm_call if progress is not None else None
         ),
