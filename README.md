@@ -2,6 +2,8 @@
 
 # WuwaTerm Telegram
 
+[What changed and how to upgrade](CHANGELOG.md)
+
 A standalone Telegram adapter for WuwaTerm's Chinese–English game terminology, centered on **linked-channel auto-translation (P0)** while fully preserving **group/private translation, terminology lookup, and `/review` (P1)**.
 
 - **Core HTTP API**: The bot uses one Core service for translation, review and knowledge lookup. The pinned Python package supplies text processing, segmentation and execution budgets.
