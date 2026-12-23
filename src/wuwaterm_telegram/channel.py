@@ -2265,13 +2265,14 @@ async def _translate_channel_input(
         budget: OperationExecutionBudget | None = None,
     ) -> tuple[str, bool]:
         if http_backend is not None:
-            return await http_backend.translate_protected_html(
+            outcome = await http_backend.translate_protected_html(
                 seg_html,
                 to_chinese=to_chinese,
                 context=context,
                 before_llm_call=before_llm_call,
                 execution_budget=budget,
             )
+            return outcome.text, outcome.markup_used
         assert translator is not None
         translated_seg = await translate_html_async(
             translator,

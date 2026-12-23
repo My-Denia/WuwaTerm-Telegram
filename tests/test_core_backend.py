@@ -171,11 +171,11 @@ def test_http_backend_degrades_gracefully_when_capabilities_endpoint_is_404():
             assert "context" not in sent_bodies[0]
 
             # HTML degrades cleanly to plain when protected-translation-v1 is absent.
-            html_out, markup_used = await backend.translate_protected_html(
+            html_out = await backend.translate_protected_html(
                 "<b>今汐</b>来了。", to_chinese=False
             )
-            assert html_out == "Jinhsi arrived."
-            assert markup_used is False
+            assert html_out.text == "Jinhsi arrived."
+            assert html_out.markup_used is False
             assert "protected_text" not in sent_bodies[1]
             assert sent_bodies[1]["text"] == "今汐来了。"
 
@@ -220,7 +220,7 @@ def test_http_backend_uses_opt_in_protected_translation_and_context_when_negotia
                         "kind": "llm",
                         "text": "Jinhsi arrived.",
                         "direction": "en",
-                        "dictionary_miss": False,
+                        "dictionary_miss": True,
                         "request_id": "req-tr-html",
                         "visible_segments": ["", "Jinhsi", " arrived."],
                     },
@@ -315,11 +315,12 @@ def test_http_backend_uses_opt_in_protected_translation_and_context_when_negotia
             ctx = TranslationContext(
                 before=ContextBefore(source="第一段", target="Para 1")
             )
-            html_out, markup_used = await backend.translate_protected_html(
+            html_out = await backend.translate_protected_html(
                 "<b>今汐</b>来了。", to_chinese=False, context=ctx
             )
-            assert markup_used is True
-            assert html_out == "<b>Jinhsi</b> arrived."
+            assert html_out.markup_used is True
+            assert html_out.dictionary_miss is True
+            assert html_out.text == "<b>Jinhsi</b> arrived."
             assert "protected_text" in sent_bodies[0]
             assert sent_bodies[0]["context"]["before"] == {
                 "source": "第一段",
@@ -333,7 +334,7 @@ def test_http_backend_uses_opt_in_protected_translation_and_context_when_negotia
                 allow_dictionary_fallback=True,
             )
             assert plain_out.text == "Translated plain."
-            assert sent_bodies[1]["dictionary_fallback"] is True
+            assert sent_bodies[1]["fallback"] == "dictionary"
 
             assert await backend.lookup_exact("今汐", to_chinese=False) == "Jinhsi"
 
@@ -518,7 +519,7 @@ def test_http_backend_wires_channel_commands_and_review_without_local_llm(
                         "kind": "llm",
                         "text": "Remote HTTP HTML translation.",
                         "direction": "en",
-                        "dictionary_miss": False,
+                        "dictionary_miss": True,
                         "request_id": "req-tr-html",
                         "visible_segments": ["", "Remote HTTP HTML", " translation."],
                     },
@@ -1379,13 +1380,13 @@ def test_http_backend_does_not_double_count_outer_call_attempt_and_shares_fallba
                 max_corrective_calls=1,
                 max_corrective_calls_per_segment=1,
             )
-            out_text, markup_used = await backend.translate_protected_html(
+            html_out = await backend.translate_protected_html(
                 "<b>今汐</b>来了。",
                 to_chinese=False,
                 execution_budget=two_call_budget,
             )
-            assert out_text == "Plain fallback text."
-            assert markup_used is False
+            assert html_out.text == "Plain fallback text."
+            assert html_out.markup_used is False
             assert len(tr_calls) == 2
             assert two_call_budget.calls_used == 2
         finally:
@@ -2640,3 +2641,35 @@ def test_http_backend_error_does_not_propagate_unlisted_upstream_code():
     exc = asyncio.run(exercise())
     assert exc.code == "llm_unavailable"
     assert "secret" not in str(exc)
+
+@pytest.mark.parametrize("html", [None, "<b>今汐装备了声骸</b>"])
+def test_http_interactive_dictionary_substitution_and_quota_notice(html):
+    from wuwaterm.sentence import BUDGET_EXHAUSTED_NOTICE
+    from wuwaterm_telegram.bot import TranslationRequest, _http_translation_reply
+
+    def handler(request):
+        if request.url.path == "/v1/meta":
+            return httpx.Response(200, json={**_meta_payload(), "llm_configured": False})
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={"capabilities": [
+                CAP_DICTIONARY_FALLBACK, CAP_PROTECTED_TRANSLATION,
+            ]})
+        if request.url.path == "/v1/terms":
+            return httpx.Response(200, json={"matches": []})
+        body = json.loads(request.content)
+        assert body["fallback"] == "dictionary" and "protected_text" not in body
+        if body["text"] == "今汐装备了声骸":
+            return httpx.Response(200, json={"kind": "dictionary_fallback", "text": "Jinhsi装备了Echo"})
+        return httpx.Response(503, json={"error": {"code": "llm_budget_exhausted"}})
+
+    async def exercise():
+        backend = HttpCoreBackend("https://core.invalid", transport=httpx.MockTransport(handler))
+        try:
+            reply = await _http_translation_reply(backend, TranslationRequest("今汐装备了声骸", html))
+            assert reply.text == "Jinhsi装备了Echo" and reply.parse_mode is None
+            failure = await _http_translation_reply(backend, TranslationRequest("其他"))
+            assert failure.text == BUDGET_EXHAUSTED_NOTICE
+        finally:
+            await backend.aclose()
+
+    asyncio.run(exercise())
