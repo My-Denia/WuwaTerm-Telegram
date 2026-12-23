@@ -1,4 +1,4 @@
-"""Zero-cost end-to-end acceptance tests for pure HTTP Core mode & hot-swap upgrades.
+"""Zero-cost end-to-end acceptance tests for the Core HTTP API and hot-swap upgrades.
 
 Uses only a local loopback mock HTTP Core server (``127.0.0.1:0``) and mock
 Telegram message objects: zero external network, zero real Telegram API calls,
@@ -505,7 +505,7 @@ def _clear_core_and_llm_env(monkeypatch) -> None:
 
 
 def test_pure_http_mode_full_pipeline_without_local_db(monkeypatch, tmp_path, caplog):
-    """Pure HTTP mode boots, passes health, and serves all features with zero local terms.db."""
+    """The bot starts, passes health, and serves all features with zero local terms.db."""
     _clear_core_and_llm_env(monkeypatch)
     missing_db = Path("/nonexistent/wuwaterm-missing-db/terms.db")
     assert not missing_db.exists()
@@ -915,7 +915,7 @@ def test_http_startup_modes(monkeypatch, mode):
 
 
 def test_http_mode_state_paths_fallback_to_db_parent_without_db_file(monkeypatch, tmp_path):
-    """When WUWATERM_STATE_DIR is unset in HTTP mode, state files fall back to db_path.parent."""
+    """When WUWATERM_STATE_DIR is unset, state files fall back to db_path.parent."""
     _clear_core_and_llm_env(monkeypatch)
     monkeypatch.setenv("WUWATERM_CORE_MODE", "http")
     monkeypatch.setenv("WUWATERM_CORE_API_URL", "http://127.0.0.1:8000")

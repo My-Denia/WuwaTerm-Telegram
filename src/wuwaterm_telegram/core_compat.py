@@ -185,7 +185,6 @@ def verify_core_compatibility() -> None:
             "count_cjk",
             "count_latin",
             "_resolve_to_chinese",
-            "error_code_for_llm_reason",
         )
         for name in required:
             getattr(app, name)

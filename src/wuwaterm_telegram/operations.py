@@ -415,7 +415,7 @@ def main(argv: list[str] | None = None) -> int:
     identity_parser.add_argument("--artifact-root", type=Path, default=Path("/app"))
     health_parser = commands.add_parser(
         "health",
-        help="check Core HTTP readiness (HTTP mode) and/or recent SDK polling",
+        help="check Core HTTP readiness and optionally verify recent SDK polling",
     )
     health_parser.add_argument("--max-age", type=_max_age, default=90, metavar="SECONDS")
     plan_parser = commands.add_parser("state-plan", help="plan state paths without writes")

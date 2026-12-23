@@ -62,7 +62,7 @@ All wheel hashes and metadata are checked before pip starts. Pip installs Core, 
 Set the environment variables needed by your deployment using [the example](deploy/env.example), then start the bot:
 
 ```sh
-# Pure HTTP Core mode (recommended; no local terms.db required):
+# HTTP Core mode (no local terms.db required):
 WUWATERM_CORE_MODE=http WUWATERM_CORE_API_URL=http://127.0.0.1:8788 \
   WUWATERM_STATE_DIR=state .venv/bin/wuwaterm-telegram
 ```
