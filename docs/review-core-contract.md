@@ -175,6 +175,12 @@ the `/v1` HTTP contract backward compatible, and an older Core without
 knowledge inspect still answers from the dictionary while reporting the
 knowledge base as unavailable.
 
+Telegram `0.18.0` uses HTTP for every bot request and retains the same
+Python compatibility range and Core 0.33.0 pin. Formatted responses carry
+the dictionary miss flag through to the lookup button. Interactive commands
+request dictionary fallback when advertised and distinguish exhausted quota
+from general service failures. See the [upgrade notes](../CHANGELOG.md).
+
 ## Not done
 
 - `before_llm_call` is not passed on `/review`: per-segment concurrency/slot
