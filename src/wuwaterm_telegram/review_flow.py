@@ -74,16 +74,6 @@ def _tail(text: str) -> str:
     return text[-CONTEXT_SCALARS:]
 
 
-def _accepts_execution_budget(func: object) -> bool:
-    try:
-        params = inspect.signature(func).parameters  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return False
-    return "execution_budget" in params or any(
-        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
-    )
-
-
 async def run_review(
     backend: ReviewBackend,
     source: str,
@@ -161,7 +151,6 @@ async def run_review(
         max_corrective_calls=0,
         max_corrective_calls_per_segment=0,
     )
-    pass_budget = _accepts_execution_budget(backend.semantic_review)
     for pair in ready:
         if gate is not None and not await gate():
             run_budget.cancel("aborted")
@@ -173,23 +162,14 @@ async def run_review(
             else None
         )
         try:
-            if pass_budget:
-                body = await backend.semantic_review(
-                    src,
-                    tgt,
-                    direction=direction,
-                    explain_language=explain_language,
-                    context_before=context,
-                    execution_budget=run_budget,
-                )
-            else:
-                body = await backend.semantic_review(
-                    src,
-                    tgt,
-                    direction=direction,
-                    explain_language=explain_language,
-                    context_before=context,
-                )
+            body = await backend.semantic_review(
+                src,
+                tgt,
+                direction=direction,
+                explain_language=explain_language,
+                context_before=context,
+                execution_budget=run_budget,
+            )
         except asyncio.CancelledError:
             run_budget.cancel("cancelled")
             raise

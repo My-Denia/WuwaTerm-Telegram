@@ -54,4 +54,5 @@ RUN python -I -B scripts/install_probe.py --product telegram \
     --out /usr/local/share/wuwaterm/install-probe.json
 
 ENTRYPOINT ["wuwaterm-telegram"]
+# Core's component verifier requires this legacy state migration anchor.
 CMD ["--db", "/app/data/terms.db"]

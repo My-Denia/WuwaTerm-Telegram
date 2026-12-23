@@ -14,7 +14,6 @@ import traceback
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from urllib.parse import urlparse
 
 from telegram import BotCommand, ChatMember, Message, MessageEntity, Update
 from telegram.error import BadRequest, InvalidToken, NetworkError, TelegramError
@@ -32,23 +31,13 @@ from telegram.ext import (
 
 from wuwaterm.application import (
     DEFAULT_LLM_MAX_CONCURRENCY,
-    DEFAULT_LLM_TIMEOUT_SECONDS,
     EMPTY_INPUT_MESSAGE,
     KIND_LLM,
     LLM_INPUT_CHAR_LIMIT,
     LLMTranslationError,
-    MarkupTranslation,
-    SentenceTranslator,
     SlidingWindowRateLimiter as PerChatRateLimiter,
-    TermService,
-    TranslationJob,
     TranslationOutcome,
-    build_term_service,
-    build_translator,
-    error_code_for_llm_reason,
     input_too_long_message,
-    llm_configured,
-    translate_request_async,
 )
 from wuwaterm.logging_utils import redact_id, safe_error_type, safe_text_len
 from wuwaterm.normalize import normalize_prose_text
@@ -77,7 +66,6 @@ from .channel_reply_index import ChannelReplyIndex
 from .channel_reply_schema import ChannelReplyPayloadError, parse_channel_reply_payload
 from .channel_runtime import ChannelRuntime
 from .core_backend import (
-    CoreBackend,
     CoreBackendError,
     CoreKnowledgeResult,
     CoreMeta,
@@ -88,8 +76,6 @@ from .core_backend import (
     HttpReviewBackend,
     HTTP_KNOWLEDGE_QUERY_MAX_CHARS,
     HTTP_TERM_QUERY_MAX_CHARS,
-    LocalCoreBackend,
-    ResolvedCoreMode,
     redact_core_endpoint,
     resolve_core_mode,
 )
@@ -97,7 +83,6 @@ from .core_compat import (
     source_to_chinese,
     strip_telegram_wrapper_noise,
     verify_core_compatibility,
-    verify_dictionary,
 )
 from . import poll_health
 from . import review_bot
@@ -111,8 +96,6 @@ from .runtime_keys import (
     CORE_BACKEND_KEY,
     RATE_LIMITER_KEY,
     REJECT_LIMITER_KEY,
-    SERVICE_KEY,
-    TRANSLATOR_KEY,
 )
 from .settings import ChatSettings, ChatSettingsDurabilityError, ChatSettingsError
 from .state_paths import state_paths
@@ -120,7 +103,6 @@ from .telegram_html import (
     HTML_CONTENT_FAILURE_REASONS,
     normalize_telegram_html,
     strip_telegram_html,
-    translate_html_async,
     validate_telegram_html,
 )
 from .telegram_text import (
@@ -453,35 +435,17 @@ class BotConfig:
     channel_queue_persist: bool = False
     channel_queue_path: str | None = None
     core_mode: CoreModeSetting = DEFAULT_CORE_MODE
-    core_api_url: str | None = None
+    core_api_url: str | None = field(default_factory=lambda: os.getenv("WUWATERM_CORE_API_URL"))
     core_api_token: str | None = None
     core_api_timeout_seconds: float = DEFAULT_CORE_HTTP_TIMEOUT_SECONDS
-    llm_timeout_seconds: float = DEFAULT_LLM_TIMEOUT_SECONDS
     llm_max_concurrency: int = DEFAULT_LLM_MAX_CONCURRENCY
-
-    def __post_init__(self) -> None:
-        try:
-            normalized_mode, _resolved, normalized_url = resolve_core_mode(
-                self.core_mode, self.core_api_url
-            )
-        except ValueError as exc:
-            raise BotConfigError(str(exc)) from None
-        object.__setattr__(self, "core_mode", normalized_mode)
-        object.__setattr__(self, "core_api_url", normalized_url)
-
-    @property
-    def resolved_core_mode(self) -> ResolvedCoreMode:
-        _setting, resolved, _url = resolve_core_mode(
-            self.core_mode, self.core_api_url
-        )
-        return resolved
 
     @classmethod
     def from_env(cls) -> "BotConfig":
         raw_core_mode = os.getenv("WUWATERM_CORE_MODE", "").strip() or DEFAULT_CORE_MODE
         raw_core_api_url = os.getenv("WUWATERM_CORE_API_URL", "").strip() or None
         try:
-            core_mode, _resolved, core_api_url = resolve_core_mode(
+            core_mode, core_api_url = resolve_core_mode(
                 raw_core_mode, raw_core_api_url
             )
         except ValueError as exc:
@@ -610,12 +574,6 @@ class BotConfig:
                 minimum=0.5,
                 maximum=300.0,
             ),
-            llm_timeout_seconds=_env_float(
-                "WUWATERM_LLM_TIMEOUT_SECONDS",
-                DEFAULT_LLM_TIMEOUT_SECONDS,
-                minimum=0.1,
-                maximum=300.0,
-            ),
             llm_max_concurrency=_env_int(
                 "WUWATERM_LLM_MAX_CONCURRENCY",
                 DEFAULT_LLM_MAX_CONCURRENCY,
@@ -642,32 +600,6 @@ def _owner_user_id_from_env() -> int | None:
     )
     return None
 
-
-def _validate_llm_config_env() -> None:
-    values = {
-        "WUWATERM_OPENAI_BASE_URL": (
-            os.getenv("WUWATERM_OPENAI_BASE_URL")
-            or os.getenv("OPENAI_BASE_URL")
-            or ""
-        ).strip(),
-        "WUWATERM_OPENAI_API_KEY": (
-            os.getenv("WUWATERM_OPENAI_API_KEY")
-            or os.getenv("OPENAI_API_KEY")
-            or ""
-        ).strip(),
-        "WUWATERM_OPENAI_MODEL": os.getenv("WUWATERM_OPENAI_MODEL", "").strip(),
-    }
-    configured = [name for name, value in values.items() if value]
-    if not configured:
-        return
-    if len(configured) != len(values):
-        missing = ", ".join(name for name, value in values.items() if not value)
-        raise BotConfigError(f"incomplete LLM configuration; missing: {missing}")
-    parsed = urlparse(values["WUWATERM_OPENAI_BASE_URL"])
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise BotConfigError(
-            "WUWATERM_OPENAI_BASE_URL must be an absolute HTTP(S) URL"
-        )
 
 
 class AdminStatusCache:
@@ -1171,9 +1103,10 @@ def create_application(
 ) -> Application:
     health_enabled = poll_health.enabled()
     config = config or BotConfig.from_env()
-    effective_core_mode = config.resolved_core_mode
-    if effective_core_mode == "local":
-        _validate_llm_config_env()
+    try:
+        _, core_url = resolve_core_mode(config.core_mode, config.core_api_url)
+    except ValueError as exc:
+        raise BotConfigError(str(exc)) from None
     if chat_settings is None:
         chat_settings = ChatSettings(_chat_settings_path_from_env(db_path))
     LOGGER.info(
@@ -1191,35 +1124,17 @@ def create_application(
         builder = ApplicationBuilder().token(token)
     builder = builder.post_init(_publish_commands)
     builder = builder.post_stop(_stop_channel_queue_on_stop)
-    app = builder.post_shutdown(_close_translator_on_shutdown).build()
+    app = builder.post_shutdown(_close_backend_on_shutdown).build()
     app.bot_data[CONFIG_KEY] = config
-    service: TermService | None = None
-    translator: SentenceTranslator | None = None
-    core_backend: CoreBackend
-    if effective_core_mode == "http":
-        assert config.core_api_url is not None
-        core_backend = HttpCoreBackend(
-            config.core_api_url,
-            api_token=config.core_api_token,
-            timeout_seconds=config.core_api_timeout_seconds,
-        )
-        LOGGER.info(
-            "configured core backend core_mode=http endpoint=%s local_db=disabled",
-            redact_core_endpoint(config.core_api_url),
-        )
-    else:
-        service = build_term_service(db_path)
-        app.bot_data[SERVICE_KEY] = service
-        translator = build_translator(
-            db_path,
-            timeout=config.llm_timeout_seconds,
-            max_concurrency=config.llm_max_concurrency,
-        )
-        app.bot_data[TRANSLATOR_KEY] = translator
-        core_backend = LocalCoreBackend(
-            service, translator, knowledge_db_path=_local_knowledge_db_path(db_path)
-        )
-        LOGGER.info("configured core backend core_mode=local")
+    core_backend = HttpCoreBackend(
+        core_url,
+        api_token=config.core_api_token,
+        timeout_seconds=config.core_api_timeout_seconds,
+    )
+    LOGGER.info(
+        "configured core backend core_mode=http endpoint=%s local_db=disabled",
+        redact_core_endpoint(core_url),
+    )
     app.bot_data[CORE_BACKEND_KEY] = core_backend
     app.bot_data[RATE_LIMITER_KEY] = PerChatRateLimiter(config.rate_limit_per_minute)
     app.bot_data[REJECT_LIMITER_KEY] = PerChatRateLimiter(config.rate_limit_per_minute)
@@ -1251,14 +1166,7 @@ def create_application(
     app.add_handler(CommandHandler(["tr", "term"], term_command, block=False))
     app.add_handler(CommandHandler(["sentence", "sent"], sentence_command, block=False))
     app.add_handler(CommandHandler("kb", kb_command, block=False))
-    review_backend = (
-        HttpReviewBackend(core_backend)
-        if isinstance(core_backend, HttpCoreBackend)
-        else None
-    )
-    review_bot.register_review(
-        app, service, translator, backend=review_backend
-    )
+    review_bot.register_review(app, backend=HttpReviewBackend(core_backend))
     app.add_handler(CommandHandler(["help", "start"], help_command))
     app.add_handler(CommandHandler("about", about_command))
     app.add_handler(CommandHandler("status", status_command))
@@ -1358,7 +1266,7 @@ async def _stop_channel_queue_on_stop(application: Application) -> None:
     await _stop_channel_delivery_and_queue(bot_data)
 
 
-async def _close_translator_on_shutdown(application: Application) -> None:
+async def _close_backend_on_shutdown(application: Application) -> None:
     bot_data = getattr(application, "bot_data", None) or {}
     first_error: BaseException | None = None
 
@@ -1373,19 +1281,9 @@ async def _close_translator_on_shutdown(application: Application) -> None:
         except Exception as exc:  # noqa: BLE001 - continue remaining cleanup
             _record_error(exc)
         backend = bot_data.get(CORE_BACKEND_KEY)
-        translator = bot_data.get(TRANSLATOR_KEY)
-        if isinstance(backend, (HttpCoreBackend, LocalCoreBackend)):
+        if backend is not None:
             try:
                 await backend.aclose()
-                # The local backend closes its own translator; do not close the
-                # same object twice below.
-                if isinstance(backend, LocalCoreBackend) and translator is backend.translator:
-                    translator = None
-            except Exception as exc:  # noqa: BLE001 - continue remaining cleanup
-                _record_error(exc)
-        if isinstance(translator, SentenceTranslator):
-            try:
-                await translator.aclose()
             except Exception as exc:  # noqa: BLE001 - continue remaining cleanup
                 _record_error(exc)
     finally:
@@ -1436,23 +1334,6 @@ def _channel_reply_index_path(config: BotConfig, db_path: str | Path) -> Path:
         explicit_path=config.channel_reply_index_path,
         label="channel reply index",
     )
-
-
-def _local_knowledge_db_path(db_path: str | Path) -> Path | None:
-    """Companion ``knowledge.db`` for embedded local mode.
-
-    Mirrors Core's own default: the file beside ``terms.db``, read only when it
-    exists and revision-matched. ``WUWATERM_KNOWLEDGE_DB_PATH`` overrides the
-    location, and an empty/off/none/disabled value keeps dictionary-only mode.
-    A named path that is missing degrades safely inside the knowledge runtime.
-    """
-    raw = os.getenv("WUWATERM_KNOWLEDGE_DB_PATH")
-    if raw is None:
-        return Path(db_path).with_name("knowledge.db")
-    value = raw.strip()
-    if value.lower() in ("", "off", "none", "disabled"):
-        return None
-    return Path(value)
 
 
 def _state_file_path(
@@ -1554,8 +1435,6 @@ def run_bot(db_path: str | Path, token: str | None = None) -> None:
     for noisy_logger in ("httpx", "httpcore", "telegram", "telegram.ext"):
         logging.getLogger(noisy_logger).setLevel(logging.WARNING)
     config = BotConfig.from_env()
-    if config.resolved_core_mode == "local":
-        verify_dictionary(db_path)
     token = token or os.getenv("TELEGRAM_BOT_TOKEN")
     if not token:
         raise SystemExit(
@@ -1622,14 +1501,13 @@ async def _send_kb_lookup(
     text: str | None = None
     parse_mode: str | None = None
     terms_checked = len(query) <= HTTP_TERM_QUERY_MAX_CHARS
-    inspect_lookup = getattr(backend, "inspect_knowledge", None)
     # The inspect answer already established that no knowledge base is
     # available: keep the dictionary fallback and do not ask again.
     knowledge_unavailable = False
-    if terms_checked and callable(inspect_lookup):
+    if terms_checked:
         inspect = None
         try:
-            inspect = await inspect_lookup(query, limit=2)
+            inspect = await backend.inspect_knowledge(query, limit=2)
         except CoreBackendError as exc:
             # An inspect failure is not a lookup failure: the dictionary
             # endpoints below still answer exactly as they did before.
@@ -1712,23 +1590,10 @@ async def _send_kb_lookup(
 _LONG_TEXT_PROGRESS_MIN_INTERVAL_SECONDS = 1.5
 
 
-def _long_text_segment_total(text: str, *, http: bool) -> int:
-    """Segments the backend will translate, or 0 for one short call.
-
-    Mirrors the segmentation each path already uses: ``HttpCoreBackend``
-    slices with the cross-end ``SEGMENT_LIMIT``, while the embedded pipeline
-    slices with its own long-text window. A missing helper on an older Core
-    returns 0, which only means no progress message.
-    """
+def _long_text_segment_total(text: str) -> int:
     if len(text) <= LLM_INPUT_CHAR_LIMIT:
         return 0
-    if http:
-        return len(segment_text(text, limit=SEGMENT_LIMIT))
-    try:
-        from wuwaterm.application import resolve_translation_segment_limit
-    except ImportError:  # pragma: no cover - old Core without a long window
-        return 0
-    return len(segment_text(text, limit=resolve_translation_segment_limit()))
+    return len(segment_text(text, limit=SEGMENT_LIMIT))
 
 
 class _LongTextProgress:
@@ -1888,20 +1753,9 @@ async def _translation_command(
     input_limit = _translation_input_limit(config, request, actor)
     progress = _LongTextProgress(update, context)
     try:
-        if isinstance(core_backend, HttpCoreBackend):
-            translated = await _http_translation_reply(
-                core_backend, request, input_limit=input_limit, progress=progress
-            )
-        else:
-            service: TermService = context.application.bot_data[SERVICE_KEY]
-            translator: SentenceTranslator = context.application.bot_data[TRANSLATOR_KEY]
-            translated = await telegram_translation_reply(
-                service,
-                translator,
-                request,
-                input_limit=input_limit,
-                progress=progress,
-            )
+        translated = await _http_translation_reply(
+            core_backend, request, input_limit=input_limit, progress=progress
+        )
     except BaseException:
         # Cleanup is best-effort and must never mask the original error
         # (including a cancellation, where the next await may cancel again).
@@ -2322,7 +2176,6 @@ async def about_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     message = update.effective_message
     if not message:
         return
-    service: TermService | None = context.application.bot_data.get(SERVICE_KEY)
     config: BotConfig = context.application.bot_data[CONFIG_KEY]
     remote_meta: CoreMeta | None = None
     core_backend = context.application.bot_data.get(CORE_BACKEND_KEY)
@@ -2331,7 +2184,7 @@ async def about_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             remote_meta = await core_backend.probe_capabilities()
         except CoreBackendError:
             remote_meta = core_backend.cached_meta
-    await reply_to_user(update, _about_text(service, config, remote_meta=remote_meta))
+    await reply_to_user(update, _about_text(config, remote_meta=remote_meta))
 
 
 UNKNOWN_DELIVERY_USAGE = (
@@ -2608,7 +2461,6 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     config: BotConfig = context.application.bot_data[CONFIG_KEY]
     if not _is_owner(update, config):
         return
-    service: TermService | None = context.application.bot_data.get(SERVICE_KEY)
     settings: ChatSettings = context.application.bot_data[CHAT_SETTINGS_KEY]
     reply_index: ChannelReplyIndex = context.application.bot_data[
         CHANNEL_REPLY_INDEX_KEY
@@ -2625,7 +2477,6 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not isinstance(channel_queue, ChannelTaskQueue):
         channel_queue = None
     core_backend = context.application.bot_data.get(CORE_BACKEND_KEY)
-    backend_kind = getattr(core_backend, "backend_kind", "local")
     remote_meta: CoreMeta | None = None
     if isinstance(core_backend, HttpCoreBackend):
         try:
@@ -2635,20 +2486,17 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     await reply_to_user(
         update,
         _status_text(
-            service,
             config,
             settings,
             reply_index,
             channel_runtime,
             channel_queue=channel_queue,
-            backend_kind=backend_kind,
             remote_meta=remote_meta,
         ),
     )
 
 
 def _about_text(
-    service: TermService | None,
     config: BotConfig,
     *,
     remote_meta: CoreMeta | None = None,
@@ -2659,14 +2507,6 @@ def _about_text(
         term_count = remote_meta.term_count
         llm = "configured" if remote_meta.llm_configured else "not configured"
         source = profile
-    elif service is not None:
-        meta = service.metadata()
-        profile = meta.get("source_profile") or "unknown"
-        repo = meta.get("source_repo_url")
-        commit = meta.get("wutheringdata_commit") or "unknown (not recorded in DB)"
-        source = f"{profile} ({repo})" if repo else profile
-        term_count = service.term_count()
-        llm = "configured" if llm_configured() else "not configured"
     else:
         source = "unavailable (Core HTTP unreachable)"
         commit = "unknown"
@@ -2683,14 +2523,12 @@ def _about_text(
 
 
 def _status_text(
-    service: TermService | None,
     config: BotConfig,
     settings: ChatSettings,
     reply_index: ChannelReplyIndex,
     channel_runtime: ChannelRuntime,
     *,
     channel_queue: ChannelTaskQueue | None = None,
-    backend_kind: str = "local",
     remote_meta: CoreMeta | None = None,
 ) -> str:
     remote_lines = ""
@@ -2704,12 +2542,6 @@ def _status_text(
         if remote_meta.dictionary_revision:
             remote_lines += f"Core dictionary revision: {remote_meta.dictionary_revision}\n"
         remote_lines += f"Core capabilities: {caps_summary}\n"
-    elif service is not None:
-        meta = service.metadata()
-        commit = meta.get("wutheringdata_commit") or "unknown"
-        profile = meta.get("source_profile") or "unknown"
-        term_count = service.term_count()
-        llm = "yes" if llm_configured() else "no"
     else:
         commit = "unknown"
         profile = "unknown"
@@ -2787,7 +2619,7 @@ def _status_text(
             "Channel queue expired: 0"
         )
     runtime_lines = (
-        f"Core backend: {backend_kind}\n"
+        f"Core backend: http\n"
         f"{remote_lines}"
         f"Dictionary terms: {term_count}\n"
         f"Data profile: {profile}\n"
@@ -2902,37 +2734,6 @@ def _telegram_reply(outcome: TranslationOutcome) -> TranslationReply:
     )
 
 
-def _telegram_markup_translator(translator: SentenceTranslator):
-    """Adapter hook: translate Telegram HTML with its markup preserved."""
-
-    async def translate_markup(
-        markup: str, *, to_chinese: bool, before_llm_call=None
-    ) -> MarkupTranslation:
-        if not llm_configured():
-            # Without an LLM there is no markup-preserving call to make; the
-            # plain path yields exactly the same term-locked text.
-            return MarkupTranslation(fallback_to_plain=True)
-        try:
-            translated = await translate_html_async(
-                translator, markup, to_chinese=to_chinese,
-                before_llm_call=before_llm_call,
-            )
-        except LLMTranslationError as exc:
-            reason = getattr(exc, "reason", "translation_unavailable")
-            LOGGER.warning("tr html translation failed reason=%s", reason)
-            if reason not in HTML_CONTENT_FAILURE_REASONS:
-                return MarkupTranslation(
-                    message=exc.user_message,
-                    error_code=error_code_for_llm_reason(reason),
-                )
-            # The model broke the placeholder structure (or returned nothing).
-            # A plain retry drops formatting but still answers the command.
-            return MarkupTranslation(fallback_to_plain=True)
-        return MarkupTranslation(text=translated)
-
-    return translate_markup
-
-
 def _resolve_direction_for_http(
     prepared: str, forced_to_chinese: bool | None
 ) -> bool:
@@ -2988,7 +2789,7 @@ async def _http_translation_reply(
         else request.forced_to_chinese
     )
     if progress is not None:
-        progress.expect(_long_text_segment_total(prepared, http=True))
+        progress.expect(_long_text_segment_total(prepared))
     outcome = await backend.translate_text(
         prepared,
         to_chinese=resolved_direction,
@@ -2996,45 +2797,6 @@ async def _http_translation_reply(
         before_llm_call=(
             progress.before_llm_call if progress is not None else None
         ),
-    )
-    return _telegram_reply(outcome)
-
-
-async def telegram_translation_reply(
-    service: TermService,
-    translator: SentenceTranslator,
-    request: TranslationRequest,
-    *,
-    input_limit: int = LLM_INPUT_CHAR_LIMIT,
-    progress: _LongTextProgress | None = None,
-) -> TranslationReply:
-    """Run the shared pipeline with the Telegram markup hook."""
-    # The wrapper is stripped from the plain text Core reads for the dictionary
-    # stage, the size gate and the plain fallback; Core 0.13.0 no longer does
-    # it. The text sent to Core keeps its source form (only marker spans are
-    # removed); the caller's direction is passed through unchanged, and Core
-    # normalizes the prose text when it has to choose one. The HTML payload
-    # stays as written: the markup translator works on it alone, and stripping
-    # there would delete brackets its placeholders need.
-    prepared = strip_telegram_wrapper_noise(request.text, preserve_source=True)
-    if not prepared.strip():
-        return TranslationReply(EMPTY_INPUT_MESSAGE)
-    if progress is not None:
-        progress.expect(_long_text_segment_total(prepared, http=False))
-    outcome = await translate_request_async(
-        service,
-        translator,
-        TranslationJob(
-            text=prepared,
-            markup=request.html,
-            forced_to_chinese=request.forced_to_chinese,
-        ),
-        input_limit=input_limit,
-        markup_translator=_telegram_markup_translator(translator),
-        before_llm_call=(
-            progress.before_llm_call if progress is not None else None
-        ),
-        offload=asyncio.to_thread,
     )
     return _telegram_reply(outcome)
 

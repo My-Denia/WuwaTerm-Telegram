@@ -23,9 +23,9 @@ from wuwaterm.application import LLMTranslationError, build_translator
 from wuwaterm_telegram.bot import BotConfig
 from wuwaterm_telegram.channel import _translate_channel_input, channel_post_handler
 from wuwaterm_telegram.channel_reply_schema import parse_channel_reply_payload
-from wuwaterm_telegram.runtime_keys import CHANNEL_RUNTIME_KEY, CHAT_SETTINGS_KEY, TRANSLATOR_KEY
+from wuwaterm_telegram.runtime_keys import CHANNEL_RUNTIME_KEY, CHAT_SETTINGS_KEY, CORE_BACKEND_KEY
 from wuwaterm_telegram.settings import ChatSettings
-from wuwaterm_telegram.telegram_html import translate_html_async
+from core_fakes import ChannelCore
 
 from test_channel import channel_update, make_context
 
@@ -58,6 +58,22 @@ def loopback_service():
         def log_message(self, *_args):
             pass
 
+        def do_GET(self):
+            from urllib.parse import parse_qs, urlparse
+            url = urlparse(self.path)
+            if url.path == "/v1/meta":
+                payload = {"service_version": "0.33.0", "api_version": "v1", "llm_configured": True}
+            elif url.path == "/v1/capabilities":
+                payload = {"capabilities": []}
+            elif url.path == "/v1/terms":
+                term = parse_qs(url.query)["q"][0]
+                payload = {"matches": [{"zh": term, "en": {"今汐": "Jinhsi", "声骸": "Echo"}[term],
+                                         "reason": "exact"}]}
+            else:
+                self.send_error(404)
+                return
+            self._respond(payload)
+
         def do_POST(self):
             raw = self.rfile.read(int(self.headers.get('Content-Length', '0')))
             try:
@@ -68,7 +84,9 @@ def loopback_service():
             method = self.path.rsplit('/', 1)[-1]
             with state.lock:
                 state.calls.append((method, body))
-            if method == 'completions':
+            if method == 'translations':
+                payload = {"kind": "dictionary", "text": "Jinhsi", "direction": "en"}
+            elif method == 'completions':
                 with state.lock:
                     state.model_requests.append(body)
                     mode = state.model_mode
@@ -116,6 +134,9 @@ def loopback_service():
                            'text': body.get('text', '')}}
             else:
                 payload = {'ok': True, 'result': True}
+            self._respond(payload)
+
+        def _respond(self, payload):
             data = json.dumps(payload, ensure_ascii=False).encode()
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
@@ -174,12 +195,12 @@ import runpy
 import shutil
 from pathlib import Path
 from telegram.ext import ApplicationBuilder
-from wuwaterm.application import SentenceTranslator
+from wuwaterm_telegram.core_backend import HttpCoreBackend
 from wuwaterm_telegram.channel_reply_index import ChannelReplyIndex
 import wuwaterm_telegram.bot as bot
 from wuwaterm_telegram.cli import main
 base, db, marker = sys.argv[1:]
-original_close, original_flush = SentenceTranslator.aclose, ChannelReplyIndex.aflush
+original_close, original_flush = HttpCoreBackend.aclose, ChannelReplyIndex.aflush
 async def record_close(self):
     await original_close(self)
     with Path(marker).open('a') as file:
@@ -188,7 +209,7 @@ async def record_flush(self):
     await original_flush(self)
     with Path(marker).open('a') as file:
         file.write('aflush\\n')
-SentenceTranslator.aclose = record_close
+HttpCoreBackend.aclose = record_close
 ChannelReplyIndex.aflush = record_flush
 def loopback_builder():
     return ApplicationBuilder().base_url(base + '/bot').base_file_url(base + '/file/bot')
@@ -207,7 +228,7 @@ else:
 '''
     keep = ('HOME', 'PATH', 'PYTHONPATH', 'PYTHONPYCACHEPREFIX', 'TMPDIR')
     env = {name: os.environ[name] for name in keep if name in os.environ}
-    env.update({'TELEGRAM_BOT_TOKEN': '123456:LOCAL_FIXTURE', 'OWNER_USER_ID': '11',
+    env.update({'WUWATERM_CORE_API_URL': base, 'TELEGRAM_BOT_TOKEN': '123456:LOCAL_FIXTURE', 'OWNER_USER_ID': '11',
                 'WUWATERM_STATE_DIR': str(state_dir), 'WUWATERM_OPENAI_BASE_URL': base + '/v1',
                 'WUWATERM_OPENAI_API_KEY': 'local-fixture', 'WUWATERM_OPENAI_MODEL': 'local-fixture'})
     return subprocess.Popen([sys.executable, '-c', program, base, str(db), str(marker)], env=env,
@@ -281,6 +302,12 @@ def test_real_model_protects_html_and_content_fallback(monkeypatch, sample_db):
 
         async def run():
             translator = build_translator(sample_db, max_concurrency=1)
+            backend = ChannelCore(sample_db, translator)
+
+            async def translate_html_async(translator, html, to_chinese=False):
+                result = await backend.translate_protected_html(html, to_chinese=to_chinese)
+                return result.text
+
             try:
                 source = '<b>天地 今汐</b> &amp; <a href="https://example.invalid/?x=1&amp;y=2">你好</a>'
                 result = await translate_html_async(translator, source)
@@ -294,14 +321,14 @@ def test_real_model_protects_html_and_content_fallback(monkeypatch, sample_db):
                     assert (failure.value.reason, failure.value.diagnostic.reason) == ('html_integrity', 'html_integrity')
                 state.model_mode = 'empty_once'
                 before = len(state.snapshot()[1])
-                result = await _translate_channel_input(translator, '天地', '<b>天地</b>',
+                result = await _translate_channel_input('天地', '<b>天地</b>', http_backend=backend,
                                                         to_chinese=False, before_llm_call=lambda: None)
                 assert result == ('world', None, 'plain-after-html-failure')
                 assert len(state.snapshot()[1]) - before == 2
                 state.model_mode = 'empty_once'
                 before = len(state.snapshot()[1])
                 with pytest.raises(LLMTranslationError) as failure:
-                    await _translate_channel_input(translator, '天地', '<b>天地</b>', to_chinese=False,
+                    await _translate_channel_input('天地', '<b>天地</b>', http_backend=backend, to_chinese=False,
                                                    before_llm_call=lambda: None, allow_plain_fallback=False)
                 assert failure.value.reason == 'invalid_response'
                 assert len(state.snapshot()[1]) - before == 1
@@ -321,7 +348,7 @@ def test_real_channel_guard_rechecks_after_shared_slot(monkeypatch, sample_db, c
         async def run():
             config = BotConfig(owner_user_id=11, llm_max_concurrency=1, channel_max_age_seconds=1 if change == 'stale' else 60)
             context = make_context(sample_db, config=config)
-            translator = context.application.bot_data[TRANSLATOR_KEY]
+            translator = context.application.bot_data[CORE_BACKEND_KEY].translator
             first = asyncio.create_task(translator.translate_async('命令翻译占用共享并发槽', propagate_errors=True))
             try:
                 assert await asyncio.to_thread(state.model_entered.wait, 4)
@@ -360,7 +387,7 @@ def test_real_channel_budget_and_multichunk_admission(monkeypatch, sample_db):
             await channel_post_handler(update, one)
             assert len(state.snapshot()[1]) == 1
             assert message.replies == []  # no plain retry without a reserved token
-            await one.application.bot_data[TRANSLATOR_KEY].aclose()
+            await one.application.bot_data[CORE_BACKEND_KEY].translator.aclose()
 
             long_text = '中' * 4001  # three <=2000-character chunks
             two = make_context(sample_db, config=BotConfig(owner_user_id=11, channel_llm_calls_per_minute=2))
@@ -370,7 +397,7 @@ def test_real_channel_budget_and_multichunk_admission(monkeypatch, sample_db):
             assert len(state.snapshot()[1]) == before
             assert message.replies == []
             assert two.application.bot_data[CHANNEL_RUNTIME_KEY].snapshot().outcomes['skipped:llm_budget'] == 1
-            await two.application.bot_data[TRANSLATOR_KEY].aclose()
+            await two.application.bot_data[CORE_BACKEND_KEY].translator.aclose()
 
             three = make_context(sample_db, config=BotConfig(owner_user_id=11, channel_llm_calls_per_minute=3))
             update, message = channel_update(text=long_text, message_id=8003)
@@ -378,7 +405,7 @@ def test_real_channel_budget_and_multichunk_admission(monkeypatch, sample_db):
             await channel_post_handler(update, three)
             assert len(state.snapshot()[1]) - before == 3
             assert len(message.replies) == 1
-            await three.application.bot_data[TRANSLATOR_KEY].aclose()
+            await three.application.bot_data[CORE_BACKEND_KEY].translator.aclose()
         asyncio.run(run())
 
 
@@ -406,5 +433,5 @@ def test_real_channel_queue_full_does_not_call_model(monkeypatch, sample_db):
                 assert first_message.replies
             finally:
                 state.release_model.set()
-                await context.application.bot_data[TRANSLATOR_KEY].aclose()
+                await context.application.bot_data[CORE_BACKEND_KEY].translator.aclose()
         asyncio.run(run())

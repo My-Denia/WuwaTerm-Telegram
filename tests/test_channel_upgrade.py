@@ -1,6 +1,7 @@
 """Targeted tests for channel P0 upgrades: rich HTML, context, checks, queue, flood delete."""
 
 from __future__ import annotations
+from core_fakes import ChannelCore
 
 import asyncio
 from datetime import datetime, timezone
@@ -17,7 +18,6 @@ from wuwaterm.application import (
     LLM_INPUT_CHAR_LIMIT,
     LLMTranslationError,
     SentenceTranslator,
-    TermService,
     TranslationContext,
 )
 from wuwaterm_telegram.bot import (
@@ -29,9 +29,8 @@ from wuwaterm_telegram.bot import (
     CONFIG_KEY,
     RATE_LIMITER_KEY,
     REJECT_LIMITER_KEY,
-    SERVICE_KEY,
+    CORE_BACKEND_KEY,
     TELEGRAM_TEXT_MESSAGE_LIMIT,
-    TRANSLATOR_KEY,
     AdminStatusCache,
     BotConfig,
     ChannelReplyIndex,
@@ -290,8 +289,7 @@ def _make_context(sample_db, *, config=None, bot=None, queue=None):
     settings = ChatSettings(sample_db.parent / "chat_settings.json")
     settings.allow(-2001)
     bot_data = {
-        SERVICE_KEY: TermService(sample_db),
-        TRANSLATOR_KEY: SentenceTranslator(sample_db),
+        CORE_BACKEND_KEY: ChannelCore(sample_db),
         CONFIG_KEY: config,
         RATE_LIMITER_KEY: PerChatRateLimiter(limit=10),
         REJECT_LIMITER_KEY: PerChatRateLimiter(limit=10),
@@ -698,7 +696,7 @@ def test_channel_queue_recovers_post_after_transient_llm_failure_and_reports_sta
     )
     asyncio.run(status_command(status_update, context))
     reply = status_msg.replies[0][0]
-    assert "Core backend: local" in reply
+    assert "Core backend: http" in reply
     assert "Channel queue persistence: off" in reply
     assert "Channel queue pending: 0" in reply
     assert "Channel queue completed: 1" in reply
@@ -877,37 +875,6 @@ def test_channel_queue_rejects_stale_update_id_and_retains_inflight_supersede(
     assert asyncio.run(queue.process_once(runner)) is True
     assert seen_order == [(20, "v20"), (21, "v21")]
     assert queue.get(-2001, 7100) is None
-
-
-@pytest.mark.parametrize("transient_reason", ["upstream", "connect", "request"])
-def test_channel_enqueues_core_016_transient_transport_reasons(
-    monkeypatch, sample_db, transient_reason
-):
-    monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
-    monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
-
-    async def failing_protected(
-        self, protected, *, to_chinese=False, before_llm_call=None, execution_budget=None, context=None
-    ):
-        if before_llm_call is not None:
-            before_llm_call()
-        raise LLMTranslationError("transient", reason=transient_reason)
-
-    monkeypatch.setattr(
-        SentenceTranslator, "translate_protected_async", failing_protected
-    )
-    queue = ChannelTaskQueue(base_backoff_seconds=1.0)
-    msg = _FakeMessage(5300, "今汐技能测试")
-    update = SimpleNamespace(
-        update_id=5300,
-        effective_message=msg,
-        effective_chat=SimpleNamespace(id=-2001, type="supergroup"),
-        effective_user=None,
-    )
-    context = _make_context(sample_db, queue=queue)
-    asyncio.run(channel_post_handler(update, context))
-    assert queue.stats().pending == 1
 
 
 def test_channel_queue_separates_post_max_age_from_queue_ttl_and_enforces_inflight_deadline(
@@ -2565,7 +2532,7 @@ from wuwaterm_telegram.channel import execute_queued_channel_task
 from wuwaterm_telegram.channel_queue import ChannelTaskQueue
 from wuwaterm_telegram.channel_reply_index import ChannelReplyIndex
 from wuwaterm_telegram.settings import ChatSettings
-from wuwaterm.application import SentenceTranslator
+from wuwaterm_telegram.runtime_keys import CORE_BACKEND_KEY
 
 mode = sys.argv[1]
 crash_point = sys.argv[2]
@@ -2575,10 +2542,6 @@ bot_url = sys.argv[4]
 queue_path = os.path.join(state_dir, "channel_queue.json")
 reply_path = os.path.join(state_dir, "channel_replies.json")
 settings_path = os.path.join(state_dir, "chat_settings.json")
-
-os.environ["WUWATERM_OPENAI_BASE_URL"] = "http://127.0.0.1:4000/v1"
-os.environ["WUWATERM_OPENAI_API_KEY"] = "test-key"
-os.environ["WUWATERM_OPENAI_MODEL"] = "test-model"
 
 class HttpFakeBot:
     def _post(self, method, payload):
@@ -2619,18 +2582,22 @@ queue = ChannelTaskQueue(
     reply_index=reply_index,
 )
 
-class FakeTranslator:
-    async def translate_async(self, text, **kwargs):
-        before = kwargs.get("before_llm_call")
-        if before:
-            before()
-        if crash_point == "after_partial_reply_index_save":
-            return ("A" * 3000) + "\\n\\n" + ("B" * 3000)
-        return "Translated crash test."
+class FakeCore:
+    timeout_seconds = 45
+    cached_meta = None
 
-class FakeTermService:
-    def lookup_exact(self, text):
-        return SimpleNamespace(exact=False, best=None)
+    async def lookup_exact(self, text, **kwargs):
+        return None
+
+    async def llm_available(self, **kwargs):
+        return True
+
+    async def translate_text(self, text, **kwargs):
+        kwargs["before_llm_call"]()
+        translated = "Translated crash test."
+        if crash_point == "after_partial_reply_index_save":
+            translated = ("A" * 3000) + "\\n\\n" + ("B" * 3000)
+        return SimpleNamespace(failed=False, text=translated)
 
 bot = HttpFakeBot()
 app = SimpleNamespace(
@@ -2643,8 +2610,7 @@ app = SimpleNamespace(
         RATE_LIMITER_KEY: PerChatRateLimiter(limit=10),
         REJECT_LIMITER_KEY: PerChatRateLimiter(limit=10),
         ADMIN_CACHE_KEY: AdminStatusCache(),
-        "wuwaterm_service": FakeTermService(),
-        "wuwaterm_translator": FakeTranslator(),
+        CORE_BACKEND_KEY: FakeCore(),
     },
 )
 

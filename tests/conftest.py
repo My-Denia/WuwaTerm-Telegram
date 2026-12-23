@@ -124,3 +124,8 @@ def _no_transient_send_delay(monkeypatch):
     from wuwaterm_telegram import review_bot
 
     monkeypatch.setattr(review_bot, "TRANSIENT_RETRY_DELAY", 0.0)
+
+
+@pytest.fixture
+def core_url(monkeypatch):
+    monkeypatch.setenv("WUWATERM_CORE_API_URL", "https://core.invalid")

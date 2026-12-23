@@ -1,4 +1,5 @@
 from __future__ import annotations
+from core_fakes import review_backend
 
 import asyncio
 import json
@@ -8,7 +9,6 @@ import pytest
 
 from wuwaterm.application import SentenceTranslator, TermService
 from wuwaterm_telegram.review_backend import (
-    LiveReviewBackend,
     ReviewBackendError,
     enforce_pair_limits,
     infer_direction,
@@ -24,7 +24,7 @@ from wuwaterm_telegram.review_model import (
 
 
 def live(sample_db, translator=None):
-    return LiveReviewBackend(TermService(sample_db), translator or object())
+    return review_backend(sample_db, translator)
 
 
 def configure(monkeypatch, *, enabled=True, model=True):
@@ -37,16 +37,6 @@ def configure(monkeypatch, *, enabled=True, model=True):
         monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
     if enabled:
         monkeypatch.setenv("WUWATERM_SEMANTIC_REVIEW_ENABLED", "1")
-
-
-def test_the_model_track_needs_the_server_flag_and_a_model(monkeypatch, sample_db):
-    backend = live(sample_db)
-    configure(monkeypatch, enabled=False, model=True)
-    assert backend.semantic_available() is False  # experimental and off by default
-    configure(monkeypatch, enabled=True, model=False)
-    assert backend.semantic_available() is False
-    configure(monkeypatch, enabled=True, model=True)
-    assert backend.semantic_available() is True
 
 
 def test_pairing_uses_segmentation_v1_and_never_guesses(sample_db):
@@ -171,14 +161,10 @@ def test_upstream_failure_is_reduced_to_a_code(monkeypatch, sample_db):
     assert caught.value.code in {"llm_unavailable", "rate_limited", "llm_budget_exhausted", "internal"}
 
 
-def test_compat_manifest_matches_the_pinned_core():
-    from wuwaterm_telegram.core_compat import missing_review_symbols
-
-    assert missing_review_symbols() == ()
-
-
 @pytest.mark.parametrize("kind, calls, code", [
-    ("rate", 2, "rate_limited"),  # a bare 429 after one success
+    # Core 0.33.0 exposes a provider 429 as llm_unavailable. After one
+    # success the same consecutive-failure cap as any outage applies.
+    ("rate", 3, "llm_unavailable"),
     ("budget", 1, "llm_budget_exhausted"),
     ("upstream", 2, "internal"),  # two failed segments in a row end the run
 ])

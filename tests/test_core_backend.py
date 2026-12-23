@@ -10,8 +10,6 @@ import pytest
 
 from wuwaterm.application import (
     ContextBefore,
-    SentenceTranslator,
-    TermService,
     TranslationContext,
 )
 from wuwaterm_telegram.core_backend import (
@@ -28,7 +26,6 @@ from wuwaterm_telegram.core_backend import (
     CoreLocalizedTerm,
     HttpCoreBackend,
     HttpReviewBackend,
-    LocalCoreBackend,
 )
 from wuwaterm_telegram.review_backend import ReviewBackendError
 
@@ -38,7 +35,7 @@ def _meta_payload() -> dict:
     return {
         "service_version": "0.16.0",
         "api_version": "v1",
-        "schema_version": "2",
+        "schema_version": "3",
         "source_profile": "official",
         "source_commit": "8565b48b628addb6a01569cee00503f1547077c8",
         "source_game_version": "3.7",
@@ -94,7 +91,7 @@ def test_http_backend_negotiates_capabilities_strictly_via_capabilities_endpoint
                 200,
                 json={
                     "revision": "a" * 64,
-                    "schema_version": "2",
+                    "schema_version": "3",
                     "source_commit": "8565b48b628addb6a01569cee00503f1547077c8",
                     "source_game_version": "3.7",
                     "term_count": 42,
@@ -127,62 +124,17 @@ def test_http_backend_negotiates_capabilities_strictly_via_capabilities_endpoint
     assert all(val == "Bearer secret-device-token" for val in seen_auth)
 
 
-def test_http_backend_degrades_gracefully_when_capabilities_endpoint_is_404():
-    sent_bodies: list[dict] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
+def test_missing_capabilities_route_fails_the_probe():
+    def handler(request):
         if request.url.path == "/v1/meta":
             return httpx.Response(200, json=_meta_payload())
-        if request.url.path == "/v1/capabilities":
-            return httpx.Response(404, json={"error": {"code": "invalid_request"}})
-        if request.url.path == "/v1/translations":
-            body = json.loads(request.content)
-            sent_bodies.append(body)
-            return httpx.Response(
-                200,
-                json={
-                    "kind": "llm",
-                    "text": "Jinhsi arrived.",
-                    "direction": "en",
-                    "dictionary_miss": False,
-                    "request_id": "req-tr-1",
-                },
-            )
-        raise AssertionError(f"unexpected request: {request.url}")
+        return httpx.Response(404)
 
-    async def exercise() -> None:
-        backend = HttpCoreBackend(
-            "http://127.0.0.1:8000",
-            transport=httpx.MockTransport(handler),
-        )
+    async def exercise():
+        backend = HttpCoreBackend("https://core.invalid", transport=httpx.MockTransport(handler))
         try:
-            meta = await backend.probe_capabilities()
-            assert meta.capabilities == frozenset()
-
-            # Context is omitted when translation-context-v1 is not advertised.
-            outcome = await backend.translate_text(
-                "今汐来了。",
-                to_chinese=False,
-                context=TranslationContext(
-                    before=ContextBefore(source="前文", target="Prev")
-                ),
-            )
-            assert outcome.text == "Jinhsi arrived."
-            assert "context" not in sent_bodies[0]
-
-            # HTML degrades cleanly to plain when protected-translation-v1 is absent.
-            html_out = await backend.translate_protected_html(
-                "<b>今汐</b>来了。", to_chinese=False
-            )
-            assert html_out.text == "Jinhsi arrived."
-            assert html_out.markup_used is False
-            assert "protected_text" not in sent_bodies[1]
-            assert sent_bodies[1]["text"] == "今汐来了。"
-
-            # Structure checks fall back locally when structure-check-v1 is absent.
-            checks = await backend.check_structure([("ATK +20%", "攻击力 +10%")])
-            assert len(checks) == 1
-            assert "number_missing" in checks[0].rule_ids
+            with pytest.raises(CoreBackendError, match="capabilities"):
+                await backend.probe_capabilities()
         finally:
             await backend.aclose()
 
@@ -213,7 +165,7 @@ def test_http_backend_uses_opt_in_protected_translation_and_context_when_negotia
         if request.url.path == "/v1/translations":
             body = json.loads(request.content)
             sent_bodies.append(body)
-            if "protected_text" in body:
+            if "protected" in body:
                 return httpx.Response(
                     200,
                     json={
@@ -222,7 +174,7 @@ def test_http_backend_uses_opt_in_protected_translation_and_context_when_negotia
                         "direction": "en",
                         "dictionary_miss": True,
                         "request_id": "req-tr-html",
-                        "visible_segments": ["", "Jinhsi", " arrived."],
+                        "translated_segments": ["", "Jinhsi", " arrived."],
                     },
                 )
             return httpx.Response(
@@ -283,7 +235,7 @@ def test_http_backend_uses_opt_in_protected_translation_and_context_when_negotia
                     "source_revision": "a" * 64,
                     "target_revision": "b" * 64,
                     "rule_version": "review-v2",
-                    "dictionary": {"schema_version": "2", "source_commit": "x", "term_count": 1},
+                    "dictionary": {"schema_version": "3", "source_commit": "x", "term_count": 1},
                     "coverage": {"evaluated": 1, "not_evaluated": 0, "rules": []},
                     "findings": [
                         {
@@ -321,7 +273,7 @@ def test_http_backend_uses_opt_in_protected_translation_and_context_when_negotia
             assert html_out.markup_used is True
             assert html_out.dictionary_miss is True
             assert html_out.text == "<b>Jinhsi</b> arrived."
-            assert "protected_text" in sent_bodies[0]
+            assert "protected" in sent_bodies[0]
             assert sent_bodies[0]["context"]["before"] == {
                 "source": "第一段",
                 "target": "Para 1",
@@ -406,25 +358,6 @@ def test_http_review_backend_refuses_semantic_when_capability_absent():
     asyncio.run(exercise())
 
 
-def test_local_core_backend_smoke(sample_db):
-    async def exercise() -> None:
-        service = TermService(sample_db)
-        translator = SentenceTranslator(sample_db)
-        backend = LocalCoreBackend(service, translator)
-        try:
-            meta = await backend.probe_capabilities()
-            assert meta.backend_kind == "local"
-            assert CAP_TRANSLATION_CONTEXT in meta.capabilities
-            assert CAP_STRUCTURE_CHECK in meta.capabilities
-            assert await backend.lookup_exact("今汐", to_chinese=False) == "Jinhsi"
-            checks = await backend.check_structure([("攻击力提升 20%", "ATK +20%")])
-            assert checks[0].rule_ids == ()
-        finally:
-            await backend.aclose()
-
-    asyncio.run(exercise())
-
-
 def test_http_backend_non_json_capabilities_200_degrades_safely():
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/meta":
@@ -466,8 +399,6 @@ def test_http_backend_wires_channel_commands_and_review_without_local_llm(
         CORE_BACKEND_KEY,
         RATE_LIMITER_KEY,
         REJECT_LIMITER_KEY,
-        SERVICE_KEY,
-        TRANSLATOR_KEY,
         AdminStatusCache,
         BotConfig,
         ChannelReplyIndex,
@@ -512,7 +443,7 @@ def test_http_backend_wires_channel_commands_and_review_without_local_llm(
             )
         if request.url.path == "/v1/translations":
             body = json.loads(request.content)
-            if "protected_text" in body:
+            if "protected" in body:
                 return httpx.Response(
                     200,
                     json={
@@ -521,7 +452,7 @@ def test_http_backend_wires_channel_commands_and_review_without_local_llm(
                         "direction": "en",
                         "dictionary_miss": True,
                         "request_id": "req-tr-html",
-                        "visible_segments": ["", "Remote HTTP HTML", " translation."],
+                        "translated_segments": ["", "Remote HTTP HTML", " translation."],
                     },
                 )
             return httpx.Response(
@@ -563,8 +494,6 @@ def test_http_backend_wires_channel_commands_and_review_without_local_llm(
             settings = ChatSettings(sample_db.parent / "http_chat_settings.json")
             settings.allow(-2001)
             bot_data = {
-                SERVICE_KEY: TermService(sample_db),
-                TRANSLATOR_KEY: SentenceTranslator(sample_db),
                 CORE_BACKEND_KEY: backend,
                 CONFIG_KEY: config,
                 RATE_LIMITER_KEY: PerChatRateLimiter(limit=10),
@@ -653,8 +582,6 @@ def test_http_channel_post_over_200_chars_skips_terms_and_translates(
         CORE_BACKEND_KEY,
         RATE_LIMITER_KEY,
         REJECT_LIMITER_KEY,
-        SERVICE_KEY,
-        TRANSLATOR_KEY,
         AdminStatusCache,
         BotConfig,
         ChannelReplyIndex,
@@ -729,8 +656,6 @@ def test_http_channel_post_over_200_chars_skips_terms_and_translates(
             settings = ChatSettings(sample_db.parent / "http_224_settings.json")
             settings.allow(-2001)
             bot_data = {
-                SERVICE_KEY: TermService(sample_db),
-                TRANSLATOR_KEY: SentenceTranslator(sample_db),
                 CORE_BACKEND_KEY: backend,
                 CONFIG_KEY: config,
                 RATE_LIMITER_KEY: PerChatRateLimiter(limit=10),
@@ -861,7 +786,7 @@ def test_http_review_backend_recovers_semantic_capability_after_startup_failure(
                     "target_revision": "b" * 64,
                     "rule_version": "review-v2",
                     "dictionary": {
-                        "schema_version": "2",
+                        "schema_version": "3",
                         "source_commit": "x",
                         "term_count": 1,
                     },
@@ -950,7 +875,7 @@ def test_http_review_backend_dedups_concurrent_probes_and_enforces_cooldown_afte
                         "target_revision": "b" * 64,
                         "rule_version": "review-v2",
                         "dictionary": {
-                            "schema_version": "2",
+                            "schema_version": "3",
                             "source_commit": "x",
                             "term_count": 1,
                         },
@@ -1051,7 +976,7 @@ def test_http_review_preserves_term_report_and_respects_cooldown_when_cached_sem
                     "target_revision": "b" * 64,
                     "rule_version": "review-v2",
                     "dictionary": {
-                        "schema_version": "2",
+                        "schema_version": "3",
                         "source_commit": "x",
                         "term_count": 1,
                     },
@@ -1320,7 +1245,7 @@ def test_http_backend_does_not_double_count_outer_call_attempt_and_shares_fallba
         if request.url.path == "/v1/translations":
             body = json.loads(request.content)
             tr_calls.append(body)
-            if "protected_text" in body:
+            if "protected" in body:
                 # Trigger internal invalid_request -> plain fallback inside translate_protected_html.
                 return httpx.Response(400, json={"error": {"code": "invalid_request"}})
             return httpx.Response(
@@ -2032,33 +1957,19 @@ def test_http_localized_term_lookup_sends_typed_language_and_candidates_mode():
     assert terms[1].ja is None and terms[1].match_kind == "prefix"
 
 
-def test_http_localized_term_lookup_is_empty_when_unavailable_or_unknown():
-    codes = iter(
-        [
-            httpx.Response(503, json={"error": {"code": "localized_terms_unavailable"}}),
-            httpx.Response(404, json={"error": {"code": "not_found"}}),
-        ]
-    )
-
-    def handler(request: httpx.Request) -> httpx.Response:
+def test_http_localized_term_lookup_is_empty_when_unavailable():
+    def handler(request):
         assert request.url.path == "/v1/terms/localized"
-        return next(codes)
+        return httpx.Response(503, json={"error": {"code": "localized_terms_unavailable"}})
 
     async def exercise():
-        backend = HttpCoreBackend(
-            "http://127.0.0.1:8000", transport=httpx.MockTransport(handler)
-        )
+        backend = HttpCoreBackend("https://core.invalid", transport=httpx.MockTransport(handler))
         try:
-            first = await backend.lookup_localized_terms("Echo", source_lang="en")
-            second = await backend.lookup_localized_terms("Echo", source_lang="en")
+            return await backend.lookup_localized_terms("Echo", source_lang="en")
         finally:
             await backend.aclose()
-        return first, second
 
-    first, second = asyncio.run(exercise())
-    # Neither "no localization table" nor "old Core without the route" is an
-    # error: zh/en term lookup still answers.
-    assert first == [] and second == []
+    assert asyncio.run(exercise()) == []
 
 
 def test_http_knowledge_query_maps_hits_and_reports_unavailable():
@@ -2127,7 +2038,6 @@ def test_http_knowledge_query_maps_hits_and_reports_unavailable():
                     "decision_reason": "matched",
                 },
             ),
-            httpx.Response(404, json={"error": {"code": "not_found"}}),
             httpx.Response(503, json={"error": {"code": "knowledge_unavailable"}}),
         ]
     )
@@ -2145,13 +2055,12 @@ def test_http_knowledge_query_maps_hits_and_reports_unavailable():
         )
         try:
             matched = await backend.query_knowledge("声骸", top_k=3)
-            old_core = await backend.query_knowledge("声骸", top_k=3)
             no_kb = await backend.query_knowledge("声骸", top_k=3)
         finally:
             await backend.aclose()
-        return matched, old_core, no_kb
+        return matched, no_kb
 
-    matched, old_core, no_kb = asyncio.run(exercise())
+    matched, no_kb = asyncio.run(exercise())
 
     assert bodies[0] == {"query": "声骸", "top_k": 3, "mode": "lexical"}
     assert matched.available is True and matched.abstained is False
@@ -2159,36 +2068,7 @@ def test_http_knowledge_query_maps_hits_and_reports_unavailable():
     assert (hit.zh, hit.en, hit.entity_type) == ("声骸", "Echo", "mechanic")
     assert hit.contexts[0].zh == "装备声骸"
     assert hit.relations[0].zh == "今汐" and hit.relations[0].direction == "outgoing"
-    # An old Core (no route) and a Core without a knowledge DB are both
-    # "unavailable", never an empty "not found".
-    assert old_core.available is False and old_core.hits == ()
     assert no_kb.available is False and no_kb.hits == ()
-
-
-def test_local_backend_term_lookup_and_knowledge_availability(sample_db):
-    async def exercise():
-        service = TermService(sample_db)
-        translator = SentenceTranslator(sample_db)
-        backend = LocalCoreBackend(service, translator)
-        try:
-            terms = await backend.lookup_terms("Echo")
-            localized = await backend.lookup_localized_terms("Echo", source_lang="en")
-            knowledge = await backend.query_knowledge("声骸")
-        finally:
-            await backend.aclose()
-        return terms, localized, knowledge
-
-    terms, localized, knowledge = asyncio.run(exercise())
-
-    assert any(item.zh == "声骸" and item.reason == "exact" for item in terms)
-    # The fixture dictionary carries no localization table: an empty answer,
-    # not a raised error, so the zh/en result still reaches the user.
-    assert localized == []
-    # No companion knowledge.db was configured for this embedded backend.
-    assert knowledge.available is False
-
-
-# --- knowledge-inspect-v1 (POST /v1/knowledge/inspect) ---
 
 
 def _inspect_wire_payload() -> dict:
@@ -2334,19 +2214,6 @@ def _inspect_semantic_sample() -> dict:
     }
 
 
-def _as_namespace(value):
-    """The same sample as Core dataclass-shaped objects, not dicts."""
-    from types import SimpleNamespace
-
-    if isinstance(value, dict):
-        return SimpleNamespace(
-            **{key: _as_namespace(item) for key, item in value.items()}
-        )
-    if isinstance(value, list):
-        return tuple(_as_namespace(item) for item in value)
-    return value
-
-
 def _inspect_http_backend(payload: dict) -> HttpCoreBackend:
     """An HTTP backend whose inspect route answers with ``payload``."""
     from wuwaterm_telegram.core_backend import CAP_KNOWLEDGE_INSPECT
@@ -2371,15 +2238,9 @@ def _inspect_http_backend(payload: dict) -> HttpCoreBackend:
     )
 
 
-def test_http_inspect_negotiates_capability_maps_the_body_and_falls_back_on_404():
+def test_http_inspect_negotiates_capability_maps_the_body():
     from wuwaterm_telegram.core_backend import CAP_KNOWLEDGE_INSPECT
 
-    responses = iter(
-        [
-            httpx.Response(200, json=_inspect_wire_payload()),
-            httpx.Response(404, json={"error": {"code": "not_found"}}),
-        ]
-    )
     bodies: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -2397,7 +2258,7 @@ def test_http_inspect_negotiates_capability_maps_the_body_and_falls_back_on_404(
         assert request.url.path == "/v1/knowledge/inspect"
         assert request.method == "POST"
         bodies.append(json.loads(request.content))
-        return next(responses)
+        return httpx.Response(200, json=_inspect_wire_payload())
 
     async def exercise():
         backend = HttpCoreBackend(
@@ -2405,12 +2266,11 @@ def test_http_inspect_negotiates_capability_maps_the_body_and_falls_back_on_404(
         )
         try:
             matched = await backend.inspect_knowledge("声骸", limit=2)
-            old_core = await backend.inspect_knowledge("声骸", limit=2)
         finally:
             await backend.aclose()
-        return matched, old_core
+        return matched
 
-    matched, old_core = asyncio.run(exercise())
+    matched = asyncio.run(exercise())
 
     assert bodies[0] == {"surface": "声骸", "include_examples": True, "limit": 2}
     assert matched is not None
@@ -2427,8 +2287,6 @@ def test_http_inspect_negotiates_capability_maps_the_body_and_falls_back_on_404(
     assert matched.examples[0].zh == "这片声骸很强。"
     assert matched.examples_available is True
     assert matched.truncated is False
-    # An old Core without the route is a fallback, not an empty answer.
-    assert old_core is None
 
 
 def test_http_inspect_without_the_capability_never_posts():
@@ -2458,65 +2316,18 @@ def test_http_inspect_without_the_capability_never_posts():
     assert "/v1/knowledge/inspect" not in paths
 
 
-def test_local_inspect_uses_the_core_module_when_present(monkeypatch, sample_db):
-    from wuwaterm_telegram import core_backend
-
-    calls: list[tuple] = []
-
-    def fake_inspect(service, knowledge, surface, **kwargs):
-        calls.append((surface, kwargs))
-        return _as_namespace(_inspect_semantic_sample())
-
-    monkeypatch.setattr(core_backend, "_local_knowledge_inspect", lambda: fake_inspect)
-
+def test_http_inspect_maps_the_semantic_sample():
     async def exercise():
-        service = TermService(sample_db)
-        translator = SentenceTranslator(sample_db)
-        backend = LocalCoreBackend(service, translator)
-        try:
-            return await backend.inspect_knowledge("今汐", include_examples=False)
-        finally:
-            await backend.aclose()
-
-    result = asyncio.run(exercise())
-
-    assert result is not None
-    assert result.provenance == "retrieval_candidate"
-    assert result.knowledge_status == "corpus_free"
-    assert result.dossiers[0].relations[0].label_en == "Huanglong"
-    assert result.senses[0].occurrence_count == 7
-    assert result.truncated is True
-    assert calls[0][0] == "今汐"
-    assert calls[0][1]["include_examples"] is False
-
-
-def test_http_inspect_maps_the_same_sample_as_the_local_module(monkeypatch, sample_db):
-    from wuwaterm_telegram import core_backend
-
-    monkeypatch.setattr(
-        core_backend,
-        "_local_knowledge_inspect",
-        lambda: lambda *args, **kwargs: _as_namespace(_inspect_semantic_sample()),
-    )
-
-    async def exercise():
-        service = TermService(sample_db)
-        translator = SentenceTranslator(sample_db)
-        local = LocalCoreBackend(service, translator)
         remote = _inspect_http_backend(_inspect_semantic_sample())
         try:
-            return (
-                await local.inspect_knowledge("今汐"),
-                await remote.inspect_knowledge("今汐"),
-            )
+            return await remote.inspect_knowledge("今汐")
         finally:
-            await local.aclose()
             await remote.aclose()
 
-    local_result, http_result = asyncio.run(exercise())
-
-    assert local_result is not None
-    assert local_result == http_result
+    http_result = asyncio.run(exercise())
+    assert http_result.dossiers[0].relations[0].label_en == "Huanglong"
+    assert http_result.senses[0].occurrence_count == 7
+    assert http_result.truncated is True
     assert http_result.official is not None and http_result.official.en == "Jinhsi"
     assert http_result.examples[0].zh == "今汐来了。"
 
@@ -2548,25 +2359,6 @@ def test_http_inspect_rejects_a_malformed_field_instead_of_coercing_it(mutation)
     with pytest.raises(CoreBackendError) as caught:
         asyncio.run(exercise())
     assert caught.value.code == "invalid_response"
-
-
-def test_local_inspect_falls_back_when_core_lacks_the_module(monkeypatch, sample_db):
-    from wuwaterm_telegram import core_backend
-
-    monkeypatch.setattr(core_backend, "_local_knowledge_inspect", lambda: None)
-
-    async def exercise():
-        service = TermService(sample_db)
-        translator = SentenceTranslator(sample_db)
-        backend = LocalCoreBackend(service, translator)
-        try:
-            return await backend.inspect_knowledge("声骸")
-        finally:
-            await backend.aclose()
-
-    # A Core without wuwaterm.knowledge_inspect keeps the dictionary lookup
-    # unchanged instead of failing.
-    assert asyncio.run(exercise()) is None
 
 
 def test_extract_error_code_allowlists_known_codes_and_sanitizes_unknown():
@@ -2657,7 +2449,7 @@ def test_http_interactive_dictionary_substitution_and_quota_notice(html):
         if request.url.path == "/v1/terms":
             return httpx.Response(200, json={"matches": []})
         body = json.loads(request.content)
-        assert body["fallback"] == "dictionary" and "protected_text" not in body
+        assert body["fallback"] == "dictionary" and "protected" not in body
         if body["text"] == "今汐装备了声骸":
             return httpx.Response(200, json={"kind": "dictionary_fallback", "text": "Jinhsi装备了Echo"})
         return httpx.Response(503, json={"error": {"code": "llm_budget_exhausted"}})

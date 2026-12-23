@@ -14,7 +14,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--db",
         default=os.getenv("WUWATERM_DB_PATH", "").strip() or "data/terms.db",
-        help="path to the terms database (unused in HTTP Core mode)",
+        help="legacy state location anchor for migrating adjacent bot files (no database is read)",
     )
     args = parser.parse_args(argv)
     try:

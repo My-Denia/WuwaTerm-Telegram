@@ -14,6 +14,8 @@ LEGACY = '{"public":{"-2001":true},"allowed":[-2001]}'
 COMPETING = '{"public":{},"allowed":[-3001]}'
 
 
+pytestmark = pytest.mark.usefixtures("core_url")
+
 def test_corrupt_target_without_legacy_loads_closed_and_refuses_overwrite(monkeypatch, sample_db, tmp_path):
     state_dir = tmp_path / 'state'
     state_dir.mkdir()

@@ -1,4 +1,5 @@
 from __future__ import annotations
+from core_fakes import api_backend
 
 import asyncio
 import inspect
@@ -51,11 +52,9 @@ from wuwaterm_telegram.bot import (
     RATE_LIMITER_KEY,
     REJECT_LIMITER_KEY,
     SENTENCE_USAGE_NOTICE,
-    SERVICE_KEY,
     TERM_USAGE_NOTICE,
     TELEGRAM_TEXT_MESSAGE_LIMIT,
     THROTTLE_NOTICE,
-    TRANSLATOR_KEY,
     UNAUTHORIZED_GROUP_NOTICE,
     AdminStatusCache,
     BotConfig,
@@ -78,21 +77,18 @@ from wuwaterm_telegram.bot import (
     sentence_command,
     status_command,
     term_command,
-    telegram_translation_reply,
+    _http_translation_reply,
     _inline_translation_html,
-    _close_translator_on_shutdown,
     _log_update_error,
     _parse_translation_input,
     _publish_commands,
     _translation_request,
-    _validate_llm_config_env,
 )
 from wuwaterm.llm_transport import llm_error_from_response
 from wuwaterm.lookup import TermService
 from wuwaterm_telegram.core_backend import (
     CoreBackendError,
     CoreKnowledgeResult,
-    LocalCoreBackend,
 )
 from wuwaterm_telegram.channel_runtime import ChannelRuntime
 from wuwaterm.sentence import (
@@ -121,8 +117,7 @@ _BOT_CONFIG_ENV_NAMES = (
     "WUWATERM_CHANNEL_MAX_PENDING",
     "WUWATERM_CHANNEL_LLM_CALLS_PER_MINUTE",
     "WUWATERM_CHANNEL_REPLY_INDEX_PATH",
-    "WUWATERM_KNOWLEDGE_DB_PATH",
-    "WUWATERM_LLM_TIMEOUT_SECONDS",
+    "WUWATERM_CORE_API_TIMEOUT_SECONDS",
     "WUWATERM_LLM_MAX_CONCURRENCY",
     "WUWATERM_OPENAI_BASE_URL",
     "WUWATERM_OPENAI_API_KEY",
@@ -131,6 +126,8 @@ _BOT_CONFIG_ENV_NAMES = (
     "OPENAI_API_KEY",
 )
 
+
+pytestmark = pytest.mark.usefixtures("core_url")
 
 def clear_bot_config_env(monkeypatch):
     for name in _BOT_CONFIG_ENV_NAMES:
@@ -308,12 +305,6 @@ def fake_context(
 ):
     config = config or BotConfig(rate_limit_per_minute=limit, owner_user_id=11)
     bot = FakeBot(default_status=member_status, overrides=member_overrides)
-    service = TermService(sample_db)
-    translator = SentenceTranslator(
-        sample_db,
-        llm_timeout_seconds=config.llm_timeout_seconds,
-        llm_max_concurrency=config.llm_max_concurrency,
-    )
     if chat_settings is None:
         # Each test gets its own settings file under sample_db's per-test tmp dir.
         # The bot only serves allowlisted groups, so the common test group ids are
@@ -326,9 +317,7 @@ def fake_context(
         bot=bot,
         application=SimpleNamespace(
             bot_data={
-                SERVICE_KEY: service,
-                TRANSLATOR_KEY: translator,
-                CORE_BACKEND_KEY: LocalCoreBackend(service, translator),
+                CORE_BACKEND_KEY: api_backend(sample_db),
                 CONFIG_KEY: config,
                 RATE_LIMITER_KEY: PerChatRateLimiter(limit=config.rate_limit_per_minute),
                 REJECT_LIMITER_KEY: PerChatRateLimiter(limit=config.rate_limit_per_minute),
@@ -692,11 +681,11 @@ def test_term_command_blank_llm_output_returns_unavailable_notice(
 def test_blank_short_miss_does_not_append_dict_miss(monkeypatch, sample_db, llm_output):
     calls = []
     enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: llm_output)
-    service = TermService(sample_db)
     translator = SentenceTranslator(sample_db)
 
     reply = asyncio.run(
-        telegram_translation_reply(service, translator, TranslationRequest("foobar"))
+        _http_translation_reply(
+            api_backend(sample_db, translator), TranslationRequest("foobar"))
     )
 
     assert reply.text == TRANSLATION_UNAVAILABLE_NOTICE
@@ -808,10 +797,9 @@ def test_telegram_tr_keeps_comparators_and_spoilersafe_hashtag(monkeypatch, samp
     ]
 
 
-def test_telegram_translation_reply_strips_wrappers_on_the_plain_route_only(
+def test__http_translation_reply_strips_wrappers_on_the_plain_route_only(
     monkeypatch, sample_db
 ):
-    from wuwaterm.lookup import TermService
     from wuwaterm.sentence import SentenceTranslator
 
     captured: list[tuple[str, bool]] = []
@@ -834,16 +822,13 @@ def test_telegram_translation_reply_strips_wrappers_on_the_plain_route_only(
     monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
     monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
-    service = TermService(sample_db)
     translator = SentenceTranslator(sample_db)
 
     # 1. HTML-mode requests bypass the wrapper strip so structural brackets and
     #    the author's own markup reach the model unchanged.
     html_reply = asyncio.run(
-        telegram_translation_reply(
-            service,
-            translator,
-            TranslationRequest(
+        _http_translation_reply(
+            api_backend(sample_db, translator), TranslationRequest(
                 text="[Wuthering Waves 3.7]\n\n[spoiler] 今汐登场",
                 html="<b>[Wuthering Waves 3.7]</b>\n\n[spoiler] 今汐登场",
             ),
@@ -856,10 +841,8 @@ def test_telegram_translation_reply_strips_wrappers_on_the_plain_route_only(
     # 2. The plain route strips the wrapper markers; both paragraphs survive.
     captured.clear()
     plain_reply = asyncio.run(
-        telegram_translation_reply(
-            service,
-            translator,
-            TranslationRequest(
+        _http_translation_reply(
+            api_backend(sample_db, translator), TranslationRequest(
                 text="[Wuthering Waves 3.7]\n[spoiler]\n> 今汐登场\n\n> 声骸很强",
                 html=None,
             ),
@@ -1201,11 +1184,10 @@ def test_llm_concurrency_limit_bounds_inflight_calls(monkeypatch, sample_db):
 
         monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
         translator = SentenceTranslator(sample_db, llm_max_concurrency=2)
-        service = TermService(sample_db)
         tasks = [
             asyncio.create_task(
-                telegram_translation_reply(
-                    service, translator, TranslationRequest("今汐说声骸很强")
+                _http_translation_reply(
+            api_backend(sample_db, translator), TranslationRequest("今汐说声骸很强")
                 )
             )
             for _ in range(5)
@@ -1288,7 +1270,7 @@ def test_group_owner_bypasses_member_status_rate_limit_and_2000_input(
 
     assert long_message.replies == [("T" * 2500, 601)]
     assert second_message.replies == [("Echo", 602)]
-    assert calls == ["测" * 2500]
+    assert calls == ["测" * 1800, "测" * 700]
     assert context.bot.member_calls == []
 
 
@@ -1327,7 +1309,7 @@ def test_group_admin_bypasses_rate_limit_and_2000_input(monkeypatch, sample_db):
 
     assert long_message.replies == [("T" * 2500, 603)]
     assert second_message.replies == [("Echo", 604)]
-    assert calls == ["测" * 2500]
+    assert calls == ["测" * 1800, "测" * 700]
 
 
 def test_public_member_keeps_2000_input_limit(monkeypatch, sample_db):
@@ -1376,14 +1358,14 @@ def test_commandhandler_accepts_bot_username(sample_db):
     assert handler.check_update(update)
 
 
-def test_create_application_wires_llm_timeout(sample_db):
+def test_create_application_wires_http_timeout(sample_db):
     app = create_application(
-        "123:ABC", sample_db, config=BotConfig(llm_timeout_seconds=12.5)
+        "123:ABC", sample_db, config=BotConfig(core_api_timeout_seconds=12.5)
     )
 
-    translator = app.bot_data[TRANSLATOR_KEY]
+    translator = app.bot_data[CORE_BACKEND_KEY]
 
-    assert translator.llm_timeout_seconds == 12.5
+    assert translator.timeout_seconds == 12.5
 
 
 def test_reply_retries_once_after_flood_wait(caplog, sample_db):
@@ -1514,7 +1496,7 @@ def test_tr_html_invalid_api_response_gets_notice_without_plain_retry(
     # Envelope/gateway outages fail identically on a retry: one call, notice.
     assert len(calls) == 1
     assert message.replies == [(TRANSLATION_UNAVAILABLE_NOTICE, None)]
-    assert "tr html translation failed reason=invalid_api_response" in caplog.text
+    assert "llm translation failed reason=invalid_api_response" in caplog.text
 
 
 def test_tr_flood_retry_aborts_when_gate_closes_during_wait(
@@ -1570,7 +1552,7 @@ def test_tr_html_transport_failure_logs_reason(monkeypatch, caplog, sample_db):
         asyncio.run(term_command(update, context))
 
     assert message.replies == [(TRANSLATION_UNAVAILABLE_NOTICE, None)]
-    assert "tr html translation failed reason=timeout" in caplog.text
+    assert "llm translation failed reason=timeout" in caplog.text
 
 
 def test_swallowed_llm_failure_logs_reason(monkeypatch, caplog, sample_db):
@@ -1691,9 +1673,9 @@ def test_update_error_handler_tolerates_missing_error(caplog):
     assert "update processing failed error_type=NoneType" in caplog.text
 
 
-def test_create_application_shutdown_closes_translator(monkeypatch, sample_db):
+def test_create_application_shutdown_closes_backend(monkeypatch, sample_db):
     app = create_application("123:ABC", sample_db, config=BotConfig())
-    translator = app.bot_data[TRANSLATOR_KEY]
+    translator = app.bot_data[CORE_BACKEND_KEY]
     closed = []
 
     async def fake_aclose():
@@ -1721,11 +1703,11 @@ def test_create_application_shutdown_flushes_reply_index(monkeypatch, sample_db)
     assert flushed == [True]
 
 
-def test_create_application_shutdown_flushes_even_if_translator_close_fails(
+def test_create_application_shutdown_flushes_even_if_backend_close_fails(
     monkeypatch, sample_db
 ):
     app = create_application("123:ABC", sample_db, config=BotConfig())
-    translator = app.bot_data[TRANSLATOR_KEY]
+    translator = app.bot_data[CORE_BACKEND_KEY]
     reply_index = app.bot_data[CHANNEL_REPLY_INDEX_KEY]
     flushed = []
 
@@ -1757,7 +1739,7 @@ def test_state_dir_keeps_runtime_state_writable_when_db_parent_is_read_only(
         settings = app.bot_data[CHAT_SETTINGS_KEY]
         reply_index = app.bot_data[CHANNEL_REPLY_INDEX_KEY]
 
-        assert app.bot_data[SERVICE_KEY].term_text("声骸") == "Echo"
+        assert app.bot_data[CORE_BACKEND_KEY]
         assert settings.allow(-2001) is True
         reply_index.remember_many(-2001, 4001, (5001,))
     finally:
@@ -2483,24 +2465,24 @@ def test_from_env_owner_valid_int_no_warning(monkeypatch, caplog):
     assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
 
 
-def test_default_llm_timeout_has_gateway_margin(monkeypatch):
+def test_default_http_timeout_has_gateway_margin(monkeypatch):
     monkeypatch.setenv("OWNER_USER_ID", "11")
-    monkeypatch.delenv("WUWATERM_LLM_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("WUWATERM_CORE_API_TIMEOUT_SECONDS", raising=False)
 
     config = BotConfig.from_env()
 
-    assert BotConfig().llm_timeout_seconds == 45.0
-    assert config.llm_timeout_seconds == 45.0
+    assert BotConfig().core_api_timeout_seconds == 45.0
+    assert config.core_api_timeout_seconds == 45.0
 
 
-def test_from_env_parses_llm_timeout_and_concurrency(monkeypatch):
+def test_from_env_parses_http_timeout_and_concurrency(monkeypatch):
     monkeypatch.setenv("OWNER_USER_ID", "11")
-    monkeypatch.setenv("WUWATERM_LLM_TIMEOUT_SECONDS", "7.5")
+    monkeypatch.setenv("WUWATERM_CORE_API_TIMEOUT_SECONDS", "7.5")
     monkeypatch.setenv("WUWATERM_LLM_MAX_CONCURRENCY", "2")
 
     config = BotConfig.from_env()
 
-    assert config.llm_timeout_seconds == 7.5
+    assert config.core_api_timeout_seconds == 7.5
     assert config.llm_max_concurrency == 2
 
 
@@ -2514,52 +2496,12 @@ def test_long_query_never_enters_fuzzy_table_scan(sample_db, monkeypatch):
     monkeypatch.setattr(service, "_fuzzy", fail_fuzzy)
 
     result = asyncio.run(
-        telegram_translation_reply(
-            service, translator, TranslationRequest("中" * (LLM_INPUT_CHAR_LIMIT + 1))
+        _http_translation_reply(
+            api_backend(sample_db, translator), TranslationRequest("中" * (LLM_INPUT_CHAR_LIMIT + 1))
         )
     )
 
     assert "too long" in result.text
-
-
-def test_llm_config_requires_complete_stripped_http_values(monkeypatch):
-    clear_bot_config_env(monkeypatch)
-    monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", " https://gateway.example/v1 ")
-    monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", " secret ")
-    monkeypatch.setenv("WUWATERM_OPENAI_MODEL", " model ")
-
-    _validate_llm_config_env()
-
-
-@pytest.mark.parametrize(
-    "values",
-    [
-        {"WUWATERM_OPENAI_BASE_URL": "https://gateway.example/v1"},
-        {
-            "WUWATERM_OPENAI_BASE_URL": "gateway.example/v1",
-            "WUWATERM_OPENAI_API_KEY": "secret",
-            "WUWATERM_OPENAI_MODEL": "model",
-        },
-        {
-            "WUWATERM_OPENAI_BASE_URL": "   ",
-            "WUWATERM_OPENAI_API_KEY": "secret",
-            "WUWATERM_OPENAI_MODEL": "model",
-        },
-    ],
-)
-def test_llm_config_rejects_partial_or_invalid_without_leaking_values(
-    monkeypatch, values
-):
-    clear_bot_config_env(monkeypatch)
-    for name, value in values.items():
-        monkeypatch.setenv(name, value)
-
-    with pytest.raises(BotConfigError) as caught:
-        _validate_llm_config_env()
-
-    formatted = str(caught.value)
-    assert "secret" not in formatted
-    assert "gateway.example/v1" not in formatted
 
 
 def test_from_env_defaults_match_programmatic_defaults(monkeypatch):
@@ -2582,7 +2524,7 @@ def test_from_env_defaults_match_programmatic_defaults(monkeypatch):
             "WUWATERM_CHANNEL_LLM_CALLS_PER_MINUTE",
             "channel_llm_calls_per_minute",
         ),
-        ("WUWATERM_LLM_TIMEOUT_SECONDS", "llm_timeout_seconds"),
+        ("WUWATERM_CORE_API_TIMEOUT_SECONDS", "core_api_timeout_seconds"),
         ("WUWATERM_LLM_MAX_CONCURRENCY", "llm_max_concurrency"),
     ],
 )
@@ -2612,7 +2554,7 @@ def test_from_env_empty_numeric_values_use_defaults(monkeypatch, name, attribute
             "1",
             "10000",
         ),
-        ("WUWATERM_LLM_TIMEOUT_SECONDS", "llm_timeout_seconds", "0.1", "300"),
+        ("WUWATERM_CORE_API_TIMEOUT_SECONDS", "core_api_timeout_seconds", "0.5", "300"),
         ("WUWATERM_LLM_MAX_CONCURRENCY", "llm_max_concurrency", "1", "64"),
     ],
 )
@@ -2642,10 +2584,10 @@ def test_from_env_accepts_numeric_boundaries(
         ("WUWATERM_CHANNEL_MAX_PENDING", "1025"),
         ("WUWATERM_CHANNEL_LLM_CALLS_PER_MINUTE", "0"),
         ("WUWATERM_CHANNEL_LLM_CALLS_PER_MINUTE", "10001"),
-        ("WUWATERM_LLM_TIMEOUT_SECONDS", "nan"),
-        ("WUWATERM_LLM_TIMEOUT_SECONDS", "inf"),
-        ("WUWATERM_LLM_TIMEOUT_SECONDS", "-inf"),
-        ("WUWATERM_LLM_TIMEOUT_SECONDS", "300.1"),
+        ("WUWATERM_CORE_API_TIMEOUT_SECONDS", "nan"),
+        ("WUWATERM_CORE_API_TIMEOUT_SECONDS", "inf"),
+        ("WUWATERM_CORE_API_TIMEOUT_SECONDS", "-inf"),
+        ("WUWATERM_CORE_API_TIMEOUT_SECONDS", "300.1"),
         ("WUWATERM_LLM_MAX_CONCURRENCY", "0"),
         ("WUWATERM_LLM_MAX_CONCURRENCY", "65"),
     ],
@@ -3221,11 +3163,11 @@ def test_tr_inline_formatted_text_uses_html_pipeline(monkeypatch, sample_db):
 def test_tr_inline_command_hands_core_the_raw_text(monkeypatch, sample_db):
     captured = []
 
-    async def capture(_service, _translator, request, *, input_limit, progress=None):
+    async def capture(_backend, request, *, input_limit, progress=None):
         captured.append(request)
         return TranslationReply(text="translated")
 
-    monkeypatch.setattr("wuwaterm_telegram.bot.telegram_translation_reply", capture)
+    monkeypatch.setattr("wuwaterm_telegram.bot._http_translation_reply", capture)
     update, message = fake_update()
     message.text = "/tr --to EN 第一段\n\n第二段  结束"
     # context.args is Telegram's tokenization of the same text: it has already
@@ -3359,24 +3301,18 @@ def test_term_service_metadata_and_count(sample_db):
 def test_about_returns_expected_fields(monkeypatch, sample_db):
     update, message = fake_update()
     context = fake_context(sample_db, [])
-    service = context.application.bot_data[SERVICE_KEY]
-    monkeypatch.setattr(
-        service,
-        "metadata",
-        lambda: {
-            "source_profile": "arikatsu",
-            "source_repo_url": "https://example.test/repo.git",
-            "wutheringdata_commit": "abc123def456",
-        },
-    )
-    monkeypatch.setattr(service, "term_count", lambda: 4242)
+    backend = context.application.bot_data[CORE_BACKEND_KEY]
+    from wuwaterm_telegram.core_backend import CoreMeta
+    async def probe():
+        return CoreMeta("http", "0.33.0", "v1", source_profile="arikatsu",
+                        source_commit="abc123def456", term_count=4242)
+    monkeypatch.setattr(backend, "probe_capabilities", probe)
 
     asyncio.run(about_command(update, context))
 
     assert len(message.replies) == 1
     reply = message.replies[0][0]
     assert "arikatsu" in reply
-    assert "https://example.test/repo.git" in reply
     assert "abc123def456" in reply
     assert "4242" in reply
     assert "10/min" in reply  # fake_context default rate limit
@@ -3413,9 +3349,11 @@ def test_about_has_no_auth_gate(sample_db):
 def test_about_flags_missing_commit_metadata(monkeypatch, sample_db):
     update, message = fake_update()
     context = fake_context(sample_db, [])
-    service = context.application.bot_data[SERVICE_KEY]
-    monkeypatch.setattr(service, "metadata", lambda: {})
-    monkeypatch.setattr(service, "term_count", lambda: 0)
+    backend = context.application.bot_data[CORE_BACKEND_KEY]
+    from wuwaterm_telegram.core_backend import CoreMeta
+    async def probe():
+        return CoreMeta("http", "0.33.0", "v1")
+    monkeypatch.setattr(backend, "probe_capabilities", probe)
 
     asyncio.run(about_command(update, context))
 
@@ -3498,24 +3436,6 @@ def test_kb_lists_official_term_and_reports_knowledge_unavailable(sample_db):
     assert "知识库不可用，以上仅为词典结果。" in text
     assert "未收录" not in text
     assert message.reply_kwargs[0]["parse_mode"] == "HTML"
-
-
-def test_kb_without_knowledge_inspect_uses_the_dictionary_reply(
-    monkeypatch, sample_db
-):
-    from wuwaterm_telegram import core_backend
-
-    monkeypatch.setattr(core_backend, "_local_knowledge_inspect", lambda: None)
-    update, message = fake_update()
-    context = fake_context(sample_db, ["Echo"])
-
-    asyncio.run(kb_command(update, context))
-
-    text = message.replies[0][0]
-    assert "官方收录" in text and "声骸" in text and "Echo" in text
-    assert "知识库当前不可用" in text
-    # The inspect-only heading is not used on the dictionary reply.
-    assert "知识库暂不可用 Knowledge base unavailable" not in text
 
 
 def test_kb_keeps_prefix_candidates_when_the_knowledge_base_is_unavailable(
@@ -3621,6 +3541,9 @@ def test_kb_long_query_with_failed_knowledge_reports_failure(sample_db):
     context = fake_context(sample_db, ["x" * 201])
 
     class FailingKnowledgeBackend:
+        async def inspect_knowledge(self, *_args, **_kwargs):
+            return None
+
         async def lookup_localized_terms(self, *_args, **_kwargs):
             return ()
 
@@ -3642,6 +3565,9 @@ def test_kb_short_query_with_failed_knowledge_claims_only_the_dictionary(sample_
     context = fake_context(sample_db, ["qqqqzzzz"])
 
     class FailingKnowledgeBackend:
+        async def inspect_knowledge(self, *_args, **_kwargs):
+            return None
+
         async def lookup_localized_terms(self, *_args, **_kwargs):
             return ()
 
@@ -3670,6 +3596,9 @@ def test_kb_does_not_deliver_after_authorization_is_revoked_during_lookup(sample
     settings = context.application.bot_data[CHAT_SETTINGS_KEY]
 
     class RevokingBackend:
+        async def inspect_knowledge(self, *_args, **_kwargs):
+            return None
+
         async def lookup_localized_terms(self, *_args, **_kwargs):
             return ()
 
@@ -3686,36 +3615,6 @@ def test_kb_does_not_deliver_after_authorization_is_revoked_during_lookup(sample
     asyncio.run(kb_command(update, context))
 
     assert message.replies == []
-
-
-def test_shutdown_closes_local_backend_and_its_translator_once(
-    monkeypatch, sample_db
-):
-    closed: list[str] = []
-    translator = SentenceTranslator(sample_db)
-    backend = LocalCoreBackend(TermService(sample_db), translator)
-
-    async def close_translator() -> None:
-        closed.append("translator")
-
-    monkeypatch.setattr(translator, "aclose", close_translator)
-    backend._knowledge = SimpleNamespace(close=lambda: closed.append("knowledge"))
-    application = SimpleNamespace(
-        bot_data={
-            CORE_BACKEND_KEY: backend,
-            TRANSLATOR_KEY: translator,
-            CHANNEL_REPLY_INDEX_KEY: ChannelReplyIndex(ttl_seconds=60.0),
-        }
-    )
-
-    asyncio.run(_close_translator_on_shutdown(application))
-
-    # The knowledge SQLite handle is closed, and the translator is closed once
-    # even though both the backend and the app hold it.
-    assert closed == ["knowledge", "translator"]
-
-
-# --- /status owner diagnostics ---
 
 
 def test_status_owner_gets_sanitized_counts(monkeypatch, sample_db):
@@ -3749,7 +3648,8 @@ def test_status_owner_gets_sanitized_counts(monkeypatch, sample_db):
     assert "-2001" not in reply
     assert "5001" not in reply
     assert "test-key" not in reply
-    assert re.search(r"[0-9a-f]{40}", reply) is None
+    # Dictionary revision is an independent public content digest.
+    assert re.search(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", reply) is None
 
 
 def test_status_reports_channel_reply_persistence_health_without_paths(
@@ -4909,7 +4809,7 @@ def test_shutdown_pre_start_without_post_stop_still_stops_queue_and_flushes(
 
     app = create_application("123:ABC", sample_db, config=BotConfig())
     queue = app.bot_data[CHANNEL_QUEUE_KEY]
-    translator = app.bot_data[TRANSLATOR_KEY]
+    translator = app.bot_data[CORE_BACKEND_KEY]
     reply_index = app.bot_data[CHANNEL_REPLY_INDEX_KEY]
 
     events: list[str] = []
@@ -4920,7 +4820,7 @@ def test_shutdown_pre_start_without_post_stop_still_stops_queue_and_flushes(
         await orig_stop()
 
     async def tracked_aclose():
-        events.append("translator.aclose")
+        events.append("backend.aclose")
 
     async def tracked_aflush():
         events.append("reply_index.aflush")
@@ -4931,7 +4831,7 @@ def test_shutdown_pre_start_without_post_stop_still_stops_queue_and_flushes(
 
     asyncio.run(app.post_shutdown(app))
 
-    assert events == ["queue.stop", "translator.aclose", "reply_index.aflush"]
+    assert events == ["queue.stop", "backend.aclose", "reply_index.aflush"]
 
 
 def test_shutdown_continues_all_cleanup_steps_when_earlier_step_fails(
@@ -5534,15 +5434,8 @@ def test_progress_replaces_the_placeholder_when_delete_fails(sample_db):
     assert context.bot.edits == [(1, 999, "（翻译完成）")]
 
 
-def test_long_text_segment_total_mirrors_each_backend_window():
+def test_long_text_segment_total_matches_http_window():
     from wuwaterm_telegram.bot import _long_text_segment_total
 
-    # A short request is one call on both paths.
-    assert _long_text_segment_total("short", http=True) == 0
-    assert _long_text_segment_total("short", http=False) == 0
-    # The HTTP path slices at the cross-end 1800-unit limit.
-    assert _long_text_segment_total("A" * 2500, http=True) == 2
-    # The embedded pipeline slices at its wider long-text window, so a long
-    # text can still be one segment (and then sends no progress at all).
-    assert _long_text_segment_total("A" * 2001, http=False) == 1
-    assert _long_text_segment_total("A" * 5000, http=False) == 2
+    assert _long_text_segment_total("short") == 0
+    assert _long_text_segment_total("A" * 2500) == 2

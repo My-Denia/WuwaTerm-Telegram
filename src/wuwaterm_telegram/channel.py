@@ -27,13 +27,10 @@ from wuwaterm.application import (
     LLM_INPUT_CHAR_LIMIT,
     LLMTranslationError,
     OperationExecutionBudget,
-    SentenceTranslator,
-    TermService,
     TRANSLATION_UNAVAILABLE_NOTICE,
     TranslationContext,
     count_cjk,
     count_latin,
-    llm_configured,
 )
 from wuwaterm.logging_utils import redact_id, safe_error_type, safe_text_len
 from wuwaterm.normalize import normalize_prose_text
@@ -68,7 +65,6 @@ from .core_backend import (
     HttpCoreBackend,
 )
 from .core_compat import (
-    installed_core_version,
     source_to_chinese,
     strip_telegram_wrapper_noise,
 )
@@ -80,8 +76,6 @@ from .runtime_keys import (
     CHAT_SETTINGS_KEY,
     CONFIG_KEY,
     CORE_BACKEND_KEY,
-    SERVICE_KEY,
-    TRANSLATOR_KEY,
 )
 from .settings import ChatSettings
 from .telegram_html import (
@@ -91,7 +85,6 @@ from .telegram_html import (
     split_telegram_html_segments,
     strip_telegram_html,
     telegram_html_has_tags,
-    translate_html_async,
     validate_telegram_html,
 )
 from .telegram_text import (
@@ -695,11 +688,6 @@ def _channel_queue(
     return queue
 
 
-def _http_core_backend(context: ContextTypes.DEFAULT_TYPE) -> HttpCoreBackend | None:
-    backend = context.application.bot_data.get(CORE_BACKEND_KEY)
-    return backend if isinstance(backend, HttpCoreBackend) else None
-
-
 def _channel_operations(
     context: ContextTypes.DEFAULT_TYPE,
 ) -> ChannelOperationRegistry:
@@ -1128,11 +1116,8 @@ def _record_channel_sample(
             else None
         )
         backend = state.http_backend
-        if backend is None:
-            core_version = installed_core_version()
-        else:
-            meta = backend.cached_meta
-            core_version = meta.service_version if meta is not None else "unknown"
+        meta = backend.cached_meta
+        core_version = meta.service_version if meta is not None else "unknown"
         record = {
             "schema": "channel-sample-v1",
             "origin": "production",
@@ -1196,7 +1181,7 @@ class _PostState:
     context: ContextTypes.DEFAULT_TYPE
     config: "BotConfig"
     runtime: ChannelRuntime
-    http_backend: HttpCoreBackend | None
+    http_backend: HttpCoreBackend
     reply_index: ChannelReplyIndex
     queue: ChannelTaskQueue
     op_registry: ChannelOperationRegistry
@@ -1515,16 +1500,11 @@ def _plan_operation(state: _PostState) -> None:
     state.planned_html_segments = plan.html_segments
     state.planned_plain_segments = plan.plain_segments
     http_backend = state.http_backend
-    per_call_timeout = (
-        http_backend.timeout_seconds
-        if http_backend is not None
-        else float(state.config.llm_timeout_seconds)
-    )
+    per_call_timeout = http_backend.timeout_seconds
     op_registry = state.op_registry
     op_clock = op_registry.clock
     if (
         op_clock is time.monotonic
-        and http_backend is not None
         and getattr(http_backend, "_clock", time.monotonic) is not time.monotonic
     ):
         op_clock = http_backend._clock
@@ -1588,14 +1568,6 @@ async def _lookup_official(
     # the dictionary instead of the translator.
     query = state.pipeline_plain.strip()
     http_backend = state.http_backend
-    if http_backend is None:
-        service: TermService = state.context.application.bot_data[SERVICE_KEY]
-        lookup_result = service.lookup_exact(query)
-        if lookup_result.exact and lookup_result.best:
-            return (
-                lookup_result.best.entry.zh if state.to_chinese else lookup_result.best.entry.en
-            ), None
-        return None, await _require_llm(state)
 
     if not (
         len(query) <= HTTP_TERM_QUERY_MAX_CHARS
@@ -1619,8 +1591,6 @@ async def _lookup_official(
 async def _require_llm(state: _PostState) -> ChannelPostOutcome | None:
     """Fail closed when no LLM is reachable; ``None`` when translation may run."""
     http_backend = state.http_backend
-    if http_backend is None:
-        return None if llm_configured() else state.exit("skipped", "llm_not_configured", "permanent_skip")
     try:
         remote_llm_ok = await http_backend.llm_available(execution_budget=state.op_budget)
     except CoreBackendError as exc:
@@ -1724,7 +1694,7 @@ async def _start_admission(state: _PostState) -> tuple[object, ChannelPostOutcom
 
 
 async def _translate(
-    state: _PostState, admission, translator: SentenceTranslator | None
+    state: _PostState, admission
 ) -> tuple[tuple[str, str | None, str] | None, ChannelPostOutcome | None]:
     """Enter admission, translate with budget cancel, and record the LLM events."""
     op_budget = state.op_budget
@@ -1762,8 +1732,7 @@ async def _translate(
             return None, gated
         try:
             with op_budget.activate():
-                translate_coro = _translate_channel_input(
-                    translator,
+                translated = await _translate_channel_input(
                     state.pipeline_plain,
                     state.html_text,
                     to_chinese=state.to_chinese,
@@ -1774,12 +1743,6 @@ async def _translate(
                     planned_plain_segments=state.planned_plain_segments,
                     http_backend=state.http_backend,
                 )
-                if state.http_backend is not None:
-                    translated = await translate_coro
-                else:
-                    translated = await _run_coro_with_budget_cancel(
-                        translate_coro, op_budget
-                    )
         except LLMTranslationError as exc:
             return None, _translation_failed(state, exc, started_calls)
         state.event("llm", "success", mode=translated[2])
@@ -1863,7 +1826,7 @@ async def _handle_channel_post(
 ) -> ChannelPostOutcome:
     config: BotConfig = context.application.bot_data[CONFIG_KEY]
     runtime = _channel_runtime(context, config)
-    http_backend = _http_core_backend(context)
+    http_backend = context.application.bot_data[CORE_BACKEND_KEY]
     message = update.effective_message
     if message is None:
         _channel_event(runtime, stage="skipped", reason="no_message")
@@ -1986,15 +1949,10 @@ async def _translate_and_deliver(state: _PostState) -> ChannelPostOutcome:
     rejected = await _pre_translation_gates(state)
     if rejected is not None:
         return rejected
-    translator: SentenceTranslator | None = (
-        None
-        if state.http_backend is not None
-        else state.context.application.bot_data[TRANSLATOR_KEY]
-    )
     admission, rejected = await _start_admission(state)
     if rejected is not None:
         return rejected
-    translated, rejected = await _translate(state, admission, translator)
+    translated, rejected = await _translate(state, admission)
     if rejected is not None:
         return rejected
     text, parse_mode, mode = translated
@@ -2187,7 +2145,6 @@ async def _short_html_attempt(
 
 
 async def _translate_channel_input(
-    translator: SentenceTranslator | None,
     plain: str,
     html_text: str | None,
     *,
@@ -2197,7 +2154,7 @@ async def _translate_channel_input(
     execution_budget: OperationExecutionBudget | None = None,
     planned_html_segments: list[tuple[str, str, str]] | None = None,
     planned_plain_segments: list[object] | None = None,
-    http_backend: HttpCoreBackend | None = None,
+    http_backend: HttpCoreBackend,
 ) -> tuple[str, str | None, str]:
     """Translate one post; LLMTranslationError carries a ``failure_stage``
     attribute (html-attempt / plain-fallback / plain-no-html /
@@ -2226,37 +2183,21 @@ async def _translate_channel_input(
         context: TranslationContext | None = None,
         budget: OperationExecutionBudget | None = None,
     ) -> str:
-        if http_backend is not None:
-            outcome = await http_backend.translate_text(
-                text,
-                to_chinese=to_chinese,
-                context=context,
-                before_llm_call=before_llm_call,
-                execution_budget=budget,
+        outcome = await http_backend.translate_text(
+            text,
+            to_chinese=to_chinese,
+            context=context,
+            before_llm_call=before_llm_call,
+            execution_budget=budget,
+        )
+        if outcome.failed:
+            exc = LLMTranslationError(
+                outcome.text or TRANSLATION_UNAVAILABLE_NOTICE,
+                reason=outcome.error_code or "upstream",
             )
-            if outcome.failed:
-                exc = LLMTranslationError(
-                    outcome.text or TRANSLATION_UNAVAILABLE_NOTICE,
-                    reason=outcome.error_code or "upstream",
-                )
-                exc.failure_stage = stage
-                raise exc
-            return outcome.text
-        assert translator is not None
-        try:
-            kwargs = {
-                "to_chinese": to_chinese,
-                "before_llm_call": before_llm_call,
-                "propagate_errors": True,
-            }
-            if context is not None:
-                kwargs["context"] = context
-            if budget is not None:
-                kwargs["execution_budget"] = budget
-            return await translator.translate_async(text, **kwargs)
-        except LLMTranslationError as exc:
             exc.failure_stage = stage
-            raise
+            raise exc
+        return outcome.text
 
     async def _call_html(
         seg_html: str,
@@ -2264,25 +2205,14 @@ async def _translate_channel_input(
         context: TranslationContext | None = None,
         budget: OperationExecutionBudget | None = None,
     ) -> tuple[str, bool]:
-        if http_backend is not None:
-            outcome = await http_backend.translate_protected_html(
-                seg_html,
-                to_chinese=to_chinese,
-                context=context,
-                before_llm_call=before_llm_call,
-                execution_budget=budget,
-            )
-            return outcome.text, outcome.markup_used
-        assert translator is not None
-        translated_seg = await translate_html_async(
-            translator,
+        outcome = await http_backend.translate_protected_html(
             seg_html,
             to_chinese=to_chinese,
+            context=context,
             before_llm_call=before_llm_call,
             execution_budget=budget,
-            context=context,
         )
-        return translated_seg, True
+        return outcome.text, outcome.markup_used
 
     with budget_cm as active_budget:
         if not is_long:
