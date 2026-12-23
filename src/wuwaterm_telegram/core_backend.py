@@ -2326,7 +2326,11 @@ class HttpCoreBackend:
             "direction": direction,
         }
         try:
-            resp = await self._client.post("/v1/reviews", json=payload)
+            resp = await self._client.post(
+                "/v1/reviews",
+                json=payload,
+                headers={"X-WuwaTerm-Review-Features": "reason-v1"},
+            )
         except httpx.HTTPError as exc:
             raise ReviewBackendError(CODE_UNAVAILABLE) from exc
         if resp.status_code != 200:

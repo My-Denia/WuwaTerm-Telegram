@@ -72,8 +72,26 @@ def test_the_dictionary_track_runs_on_the_real_core(sample_db):
 
 
 def test_real_core_not_evaluated_ambiguous_repeat_is_preserved(sample_db):
-    backend = live(sample_db)
-    outcome = asyncio.run(backend.term_review("今汐和今汐都来了。", "Jinhsi arrived.", "en"))
+    from wuwaterm.application import project_review_report, review_pair
+    from wuwaterm_telegram.core_backend import HttpCoreBackend
+
+    def respond(request):
+        assert request.headers["X-WuwaTerm-Review-Features"] == "reason-v1"
+        body = json.loads(request.content)
+        report = review_pair(
+            TermService(sample_db), body["source"], body["target"], body["direction"],
+            review_version=body["review_version"],
+        )
+        return httpx.Response(200, json=project_review_report(report, "test", include_reason=True))
+
+    async def review():
+        backend = HttpCoreBackend("https://core.invalid", transport=httpx.MockTransport(respond))
+        try:
+            return await backend.term_review("今汐和今汐都来了。", "Jinhsi arrived.", "en")
+        finally:
+            await backend.aclose()
+
+    outcome = asyncio.run(review())
     assert outcome.verified == 0
     assert len(outcome.findings) == 2
     assert all(f.verdict == VERDICT_NOT_EVALUATED for f in outcome.findings)
