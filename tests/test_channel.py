@@ -62,6 +62,8 @@ CN_LOCK_TEXT_HTML = (
 )
 
 
+pytestmark = pytest.mark.usefixtures("core_url")
+
 def telegram_text_units(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 

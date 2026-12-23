@@ -128,6 +128,8 @@ _BOT_CONFIG_ENV_NAMES = (
 )
 
 
+pytestmark = pytest.mark.usefixtures("core_url")
+
 def clear_bot_config_env(monkeypatch):
     for name in _BOT_CONFIG_ENV_NAMES:
         monkeypatch.delenv(name, raising=False)
@@ -1269,7 +1271,7 @@ def test_group_owner_bypasses_member_status_rate_limit_and_2000_input(
 
     assert long_message.replies == [("T" * 2500, 601)]
     assert second_message.replies == [("Echo", 602)]
-    assert calls == ["测" * 2500]
+    assert calls == ["测" * 1800, "测" * 700]
     assert context.bot.member_calls == []
 
 
@@ -1308,7 +1310,7 @@ def test_group_admin_bypasses_rate_limit_and_2000_input(monkeypatch, sample_db):
 
     assert long_message.replies == [("T" * 2500, 603)]
     assert second_message.replies == [("Echo", 604)]
-    assert calls == ["测" * 2500]
+    assert calls == ["测" * 1800, "测" * 700]
 
 
 def test_public_member_keeps_2000_input_limit(monkeypatch, sample_db):
@@ -1495,7 +1497,7 @@ def test_tr_html_invalid_api_response_gets_notice_without_plain_retry(
     # Envelope/gateway outages fail identically on a retry: one call, notice.
     assert len(calls) == 1
     assert message.replies == [(TRANSLATION_UNAVAILABLE_NOTICE, None)]
-    assert "tr html translation failed reason=invalid_api_response" in caplog.text
+    assert "llm translation failed reason=invalid_api_response" in caplog.text
 
 
 def test_tr_flood_retry_aborts_when_gate_closes_during_wait(
@@ -1551,7 +1553,7 @@ def test_tr_html_transport_failure_logs_reason(monkeypatch, caplog, sample_db):
         asyncio.run(term_command(update, context))
 
     assert message.replies == [(TRANSLATION_UNAVAILABLE_NOTICE, None)]
-    assert "tr html translation failed reason=timeout" in caplog.text
+    assert "llm translation failed reason=timeout" in caplog.text
 
 
 def test_swallowed_llm_failure_logs_reason(monkeypatch, caplog, sample_db):
@@ -3638,7 +3640,8 @@ def test_status_owner_gets_sanitized_counts(monkeypatch, sample_db):
     assert "-2001" not in reply
     assert "5001" not in reply
     assert "test-key" not in reply
-    assert re.search(r"[0-9a-f]{40}", reply) is None
+    # Dictionary revision is an independent public content digest.
+    assert re.search(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", reply) is None
 
 
 def test_status_reports_channel_reply_persistence_health_without_paths(

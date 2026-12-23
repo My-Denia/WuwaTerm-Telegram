@@ -162,7 +162,9 @@ def test_upstream_failure_is_reduced_to_a_code(monkeypatch, sample_db):
 
 
 @pytest.mark.parametrize("kind, calls, code", [
-    ("rate", 2, "rate_limited"),  # a bare 429 after one success
+    # Core 0.33.0 exposes a provider 429 as llm_unavailable. After one
+    # success the same consecutive-failure cap as any outage applies.
+    ("rate", 3, "llm_unavailable"),
     ("budget", 1, "llm_budget_exhausted"),
     ("upstream", 2, "internal"),  # two failed segments in a row end the run
 ])

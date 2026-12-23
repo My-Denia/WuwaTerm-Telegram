@@ -305,8 +305,8 @@ def test_real_model_protects_html_and_content_fallback(monkeypatch, sample_db):
             backend = ChannelCore(sample_db, translator)
 
             async def translate_html_async(translator, html, to_chinese=False):
-                result, _ = await backend.translate_protected_html(html, to_chinese=to_chinese)
-                return result
+                result = await backend.translate_protected_html(html, to_chinese=to_chinese)
+                return result.text
 
             try:
                 source = '<b>天地 今汐</b> &amp; <a href="https://example.invalid/?x=1&amp;y=2">你好</a>'

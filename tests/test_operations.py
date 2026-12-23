@@ -15,6 +15,8 @@ import pytest
 from wuwaterm_telegram import bot
 
 
+pytestmark = pytest.mark.usefixtures("core_url")
+
 @pytest.fixture(autouse=True)
 def no_state_overrides(monkeypatch):
     for key in ("WUWATERM_STATE_DIR", "WUWATERM_SETTINGS_PATH", "WUWATERM_CHANNEL_REPLY_INDEX_PATH"):

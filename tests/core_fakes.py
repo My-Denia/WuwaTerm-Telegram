@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import httpx
 from wuwaterm.application import (
-    KIND_LLM, LLMTranslationError, SentenceTranslator, TermService, TranslationOutcome,
+    KIND_ERROR, KIND_LLM, LLMTranslationError, SentenceTranslator, TermService, TranslationOutcome,
     TRANSLATION_UNAVAILABLE_NOTICE, llm_configured,
 )
 from wuwaterm_telegram.core_backend import HttpCoreBackend, HttpReviewBackend
@@ -63,14 +63,20 @@ class ChannelCore:
 
         call = self.translator.translate_async(text, propagate_errors=True, **kwargs)
         budget = kwargs.get("execution_budget")
-        result = await _run_coro_with_budget_cancel(call, budget) if budget else await call
+        try:
+            result = await _run_coro_with_budget_cancel(call, budget) if budget else await call
+        except LLMTranslationError as exc:
+            return TranslationOutcome(kind=KIND_ERROR, text=exc.user_message, error_code=exc.reason)
         return TranslationOutcome(kind=KIND_LLM, text=result, to_chinese=kwargs["to_chinese"])
 
     async def translate_protected_html(self, html, **kwargs):
         source = protect_telegram_html(html)
         try:
             result = await self.translator.translate_protected_async(source, **kwargs)
-            return restore_telegram_html(list(result.visible_segments), source), True
+            return TranslationOutcome(
+                kind=KIND_LLM, text=restore_telegram_html(list(result.visible_segments), source),
+                markup_used=True, to_chinese=kwargs["to_chinese"],
+            )
         except (TelegramHTMLIntegrityError, LLMTranslationError) as exc:
             if isinstance(exc, LLMTranslationError) and exc.reason != "protected_text_integrity":
                 raise

@@ -696,7 +696,7 @@ def test_channel_queue_recovers_post_after_transient_llm_failure_and_reports_sta
     )
     asyncio.run(status_command(status_update, context))
     reply = status_msg.replies[0][0]
-    assert "Core backend: local" in reply
+    assert "Core backend: http" in reply
     assert "Channel queue persistence: off" in reply
     assert "Channel queue pending: 0" in reply
     assert "Channel queue completed: 1" in reply
@@ -2532,7 +2532,7 @@ from wuwaterm_telegram.channel import execute_queued_channel_task
 from wuwaterm_telegram.channel_queue import ChannelTaskQueue
 from wuwaterm_telegram.channel_reply_index import ChannelReplyIndex
 from wuwaterm_telegram.settings import ChatSettings
-from wuwaterm.application import SentenceTranslator
+from wuwaterm_telegram.runtime_keys import CORE_BACKEND_KEY
 
 mode = sys.argv[1]
 crash_point = sys.argv[2]
@@ -2542,10 +2542,6 @@ bot_url = sys.argv[4]
 queue_path = os.path.join(state_dir, "channel_queue.json")
 reply_path = os.path.join(state_dir, "channel_replies.json")
 settings_path = os.path.join(state_dir, "chat_settings.json")
-
-os.environ["WUWATERM_OPENAI_BASE_URL"] = "http://127.0.0.1:4000/v1"
-os.environ["WUWATERM_OPENAI_API_KEY"] = "test-key"
-os.environ["WUWATERM_OPENAI_MODEL"] = "test-model"
 
 class HttpFakeBot:
     def _post(self, method, payload):
@@ -2586,18 +2582,22 @@ queue = ChannelTaskQueue(
     reply_index=reply_index,
 )
 
-class FakeTranslator:
-    async def translate_async(self, text, **kwargs):
-        before = kwargs.get("before_llm_call")
-        if before:
-            before()
-        if crash_point == "after_partial_reply_index_save":
-            return ("A" * 3000) + "\\n\\n" + ("B" * 3000)
-        return "Translated crash test."
+class FakeCore:
+    timeout_seconds = 45
+    cached_meta = None
 
-class FakeTermService:
-    def lookup_exact(self, text):
-        return SimpleNamespace(exact=False, best=None)
+    async def lookup_exact(self, text, **kwargs):
+        return None
+
+    async def llm_available(self, **kwargs):
+        return True
+
+    async def translate_text(self, text, **kwargs):
+        kwargs["before_llm_call"]()
+        translated = "Translated crash test."
+        if crash_point == "after_partial_reply_index_save":
+            translated = ("A" * 3000) + "\\n\\n" + ("B" * 3000)
+        return SimpleNamespace(failed=False, text=translated)
 
 bot = HttpFakeBot()
 app = SimpleNamespace(
@@ -2610,8 +2610,7 @@ app = SimpleNamespace(
         RATE_LIMITER_KEY: PerChatRateLimiter(limit=10),
         REJECT_LIMITER_KEY: PerChatRateLimiter(limit=10),
         ADMIN_CACHE_KEY: AdminStatusCache(),
-        "wuwaterm_service": FakeTermService(),
-        "wuwaterm_translator": FakeTranslator(),
+        CORE_BACKEND_KEY: FakeCore(),
     },
 )
 
