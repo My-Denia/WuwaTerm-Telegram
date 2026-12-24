@@ -5519,6 +5519,53 @@ def test_document_disconnect_replays_checked_spans_and_charges_full_reservation(
     asyncio.run(run())
 
 
+def test_document_time_limit_before_first_segment_is_retried_and_delivered_once(sample_db):
+    from wuwaterm_telegram.channel import _handle_channel_post, execute_queued_channel_task
+    from wuwaterm_telegram.channel_queue import ChannelTaskQueue
+
+    source = "风" * 2400
+    span = dict(start=0, end=2400, core_start=0, core_end=2400)
+    requests = []
+
+    def frame(event, **data):
+        return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+    def handler(request):
+        if request.url.path == "/v1/meta":
+            return httpx.Response(200, json={"llm_configured": True})
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={"capabilities": ["document-translation-v1"]})
+        assert request.url.path == "/v1/documents/translations"
+        requests.append(request)
+        stream = frame("start", direction="en", units=1) + frame("unit", **span)
+        if len(requests) == 1:
+            stream += frame("complete", status="partial", reason="time_limit", usage=dict(model_calls=1))
+        else:
+            stream += frame("segment", **span, text="Wind.", kind="llm", dictionary_miss=False)
+            stream += frame("complete", status="done", usage=dict(model_calls=1))
+        return httpx.Response(200, text=stream)
+
+    async def run():
+        queue = ChannelTaskQueue(base_backoff_seconds=0)
+        ctx, backend = _make_http_channel_context(sample_db, httpx.MockTransport(handler), queue=queue)
+        update, message = channel_update(text=source, date=datetime.now(timezone.utc), update_id=1)
+        try:
+            first = await _handle_channel_post(update, ctx)
+            assert (first.kind, first.reason) == ("retryable_failure", "timeout")
+            assert not message.replies and not ctx.bot.sent_messages
+            assert await queue.process_once(lambda task: execute_queued_channel_task(ctx.application, task))
+            await _handle_channel_post(update, ctx)
+            assert len(requests) == 2
+            # Each attempt is charged the calls Core reported, not the whole reservation.
+            assert ctx.application.bot_data[CHANNEL_RUNTIME_KEY].budget_remaining() == 18
+            assert ctx.bot.sent_messages == [(-2001, "Wind.")]
+            assert not message.replies
+        finally:
+            await backend.aclose()
+
+    asyncio.run(run())
+
+
 def test_unsupported_document_waits_until_edit_removes_translatable_text(sample_db):
     from wuwaterm_telegram.bot import _missed_post_lines
     from wuwaterm_telegram.channel import _handle_channel_post
