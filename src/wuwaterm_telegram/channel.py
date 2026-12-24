@@ -1083,7 +1083,9 @@ def _record_channel_sample(
             "mode": mode,
             # What Core was asked: a term hit sends only the stripped query.
             "source": (
-                state.pipeline_plain if mode == "dictionary" else state.document.source
+                state.pipeline_plain.strip()
+                if mode == "dictionary"
+                else state.document.source
             ),
             "translation": (
                 strip_telegram_html(text) if parse_mode == "HTML" else text

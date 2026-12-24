@@ -635,7 +635,9 @@ def test_channel_dictionary_hit_ignores_a_wrapper_prefix_with_rendered_html(
     # lookup must not depend on the "no rendered HTML" fallback branch.
     disable_llm(monkeypatch)
     llm_calls = forbid_llm_call(monkeypatch)
-    update, message = channel_update(text="[spoiler]\n声骸", message_id=4045)
+    update, message = channel_update(
+        text="[spoiler]\n声骸", text_html="<b>[spoiler]</b>\n声骸", message_id=4045
+    )
     samples = sample_db.parent / "channel_samples.jsonl"
     context = make_context(
         sample_db,
