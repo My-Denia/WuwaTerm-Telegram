@@ -170,6 +170,7 @@ _CAPACITY_MISS_REASONS = frozenset(
     {
         "llm_budget",
         "queue_full",
+        "rate_limited",
         "operation_budget",
         "edit_yield",
         "stale_after_wait",
