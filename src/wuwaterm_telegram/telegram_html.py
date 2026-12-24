@@ -46,6 +46,7 @@ _ENTITY_RE = re.compile(
     r"&(?:#[xX][0-9A-Fa-f]+|#[0-9]+|[A-Za-z][A-Za-z0-9]+);"
 )
 _TAG_NAME_RE = re.compile(r"^<\s*(/?)\s*([A-Za-z][A-Za-z0-9-]*)")
+_LINK = re.compile(r"(?:https?://|tg://|www\.)[^\s<>]+", re.IGNORECASE)
 _HTML_TAG_PRESENT_RE = re.compile(r"</?[A-Za-z][^>]*>")
 _CODE_LANG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_+#.-]{1,64}\Z")
 _TG_TIME_UNIX_RE = re.compile(r"^-?[0-9]{1,16}\Z")
@@ -115,13 +116,12 @@ def normalize_telegram_html(html_text: str) -> str:
     return "".join(parts)
 
 
-# Retry without formatting only for unusable model content, never for quota,
-# network, authorization or freshness failures.
-HTML_CONTENT_FAILURE_REASONS = frozenset({"invalid_response", "html_integrity"})
-
-
 class TelegramHTMLIntegrityError(ValueError):
     """Translated HTML no longer contains the protected source structure."""
+
+
+def contains_link(text: str) -> bool:
+    return bool(_LINK.search(text))
 
 
 def telegram_html_has_tags(html_text: str | None) -> bool:
@@ -158,7 +158,7 @@ def _tag_end(text: str, start: int) -> int | None:
     return None
 
 
-def _structural_spans(html_text: str) -> tuple[tuple[int, int], ...]:
+def _structural_spans(html_text: str, *, links: bool = False) -> tuple[tuple[int, int], ...]:
     spans: list[tuple[int, int]] = []
     index = 0
     while index < len(html_text):
@@ -168,6 +168,10 @@ def _structural_spans(html_text: str) -> tuple[tuple[int, int], ...]:
                 spans.append((index, end))
                 index = end
                 continue
+        if links and (url := _LINK.match(html_text, index)):
+            spans.append(url.span())
+            index = url.end()
+            continue
         if html_text[index] == "&":
             match = _ENTITY_RE.match(html_text, index)
             if match is not None:
@@ -179,7 +183,7 @@ def _structural_spans(html_text: str) -> tuple[tuple[int, int], ...]:
 
 
 def _structural_tokens(html_text: str) -> tuple[str, ...]:
-    return tuple(html_text[start:end] for start, end in _structural_spans(html_text))
+    return tuple(html_text[start:end] for start, end in _structural_spans(html_text, links=True))
 
 
 def protect_telegram_html(html_text: str) -> ProtectedText:
@@ -189,7 +193,7 @@ def protect_telegram_html(html_text: str) -> ProtectedText:
     segments: list[str] = []
     structures: list[ProtectedStructure] = []
     cursor = 0
-    for start, end in _structural_spans(normalized):
+    for start, end in _structural_spans(normalized, links=True):
         segments.append(normalized[cursor:start])
         raw = normalized[start:end]
         structures.append(ProtectedStructure(raw, unescape(raw) if raw.startswith("&") else ""))
@@ -696,111 +700,3 @@ def split_telegram_html(
     if "".join(rebuilt_visible_parts) != original_visible:
         return None
     return chunks
-
-
-def _extract_outer_whitespace(html_chunk: str) -> tuple[str, str, str]:
-    """Split pure leading/trailing top-level whitespace outside any tags."""
-    length = len(html_chunk)
-    start = 0
-    while start < length and html_chunk[start] in " \t\r\n":
-        start += 1
-    end = length
-    while end > start and html_chunk[end - 1] in " \t\r\n":
-        end -= 1
-    return html_chunk[:start], html_chunk[start:end], html_chunk[end:]
-
-
-def _extract_boundary_whitespace(html_chunk: str) -> tuple[str, str, str]:
-    """Extract leading/trailing whitespace outside tags AND at spanning tag edges.
-
-    When a single tag such as ``<b>...\\n\\n...</b>`` spans a segment split
-    boundary, ``split_telegram_html`` emits ``<b>para1\\n\\n</b>`` and
-    ``<b>para2</b>``. Extracting the ``\\n\\n`` sitting immediately before the
-    trailing closing tags (or right after leading opening tags) preserves
-    inter-segment blank lines verbatim even if the translator strips edge
-    whitespace from translated segments.
-    """
-    outer_lead, middle, outer_trail = _extract_outer_whitespace(html_chunk)
-    if not middle:
-        return outer_lead, "", outer_trail
-
-    tokens = _tokenize_html(middle)
-    if not tokens:
-        return outer_lead, middle, outer_trail
-
-    inner_lead = ""
-    inner_trail = ""
-
-    # Leading whitespace immediately after pure opening tags (e.g. <b>\n\nText).
-    lead_idx = 0
-    while (
-        lead_idx < len(tokens)
-        and tokens[lead_idx][0] == "open"
-        and tokens[lead_idx][2] not in _ATOMIC_TAGS
-    ):
-        lead_idx += 1
-    if lead_idx < len(tokens) and tokens[lead_idx][0] == "text":
-        raw_text = tokens[lead_idx][1]
-        ws_end = 0
-        while ws_end < len(raw_text) and raw_text[ws_end] in " \t\r\n":
-            ws_end += 1
-        if ws_end > 0:
-            inner_lead = raw_text[:ws_end]
-            rest = raw_text[ws_end:]
-            tokens[lead_idx] = ("text", rest, rest)
-
-    # Trailing whitespace immediately before pure closing tags (e.g. Text\n\n</b>).
-    trail_idx = len(tokens) - 1
-    while (
-        trail_idx >= 0
-        and tokens[trail_idx][0] == "close"
-        and tokens[trail_idx][2] not in _ATOMIC_TAGS
-    ):
-        trail_idx -= 1
-    if trail_idx >= 0 and tokens[trail_idx][0] == "text":
-        raw_text = tokens[trail_idx][1]
-        ws_start = len(raw_text)
-        while ws_start > 0 and raw_text[ws_start - 1] in " \t\r\n":
-            ws_start -= 1
-        if ws_start < len(raw_text):
-            inner_trail = raw_text[ws_start:]
-            rest = raw_text[:ws_start]
-            tokens[trail_idx] = ("text", rest, rest)
-
-    if not inner_lead and not inner_trail:
-        return outer_lead, middle, outer_trail
-
-    core = "".join(raw for _kind, raw, _extra in tokens if raw)
-    lead = outer_lead + inner_lead
-    trail = inner_trail + outer_trail
-    if not strip_telegram_html(core):
-        return lead, "", trail
-    if not validate_telegram_html(core):
-        return outer_lead, middle, outer_trail
-    if lead + strip_telegram_html(core) + trail != strip_telegram_html(html_chunk):
-        return outer_lead, middle, outer_trail
-    return lead, core, trail
-
-
-def split_telegram_html_segments(
-    html_text: str,
-    *,
-    limit: int,
-) -> list[tuple[str, str, str]] | None:
-    """Split long HTML for translation, isolating inter-segment whitespace.
-
-    Returns ``[(leading_ws, core_html, trailing_ws), ...]`` so callers can
-    translate ``core_html`` and reattach the exact original blank lines and
-    separators verbatim even if the model strips trailing newlines.
-    """
-    normalized = normalize_telegram_html(html_text)
-    chunks = split_telegram_html(normalized, limit=limit, unit_counter=len)
-    if not chunks:
-        return None
-    result: list[tuple[str, str, str]] = []
-    for chunk in chunks:
-        lead, core, trail = _extract_boundary_whitespace(chunk)
-        if core and not validate_telegram_html(core):
-            return None
-        result.append((lead, core, trail))
-    return result

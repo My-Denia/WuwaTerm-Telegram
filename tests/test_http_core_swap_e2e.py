@@ -38,10 +38,9 @@ from wuwaterm_telegram.channel import channel_post_handler, execute_queued_chann
 from wuwaterm_telegram.core_backend import (
     CAP_DICTIONARY_IDENTITY,
     CAP_KNOWLEDGE_RETRIEVAL,
-    CAP_PROTECTED_TRANSLATION,
+    CAP_DOCUMENT,
     CAP_SEMANTIC_REVIEW,
     CAP_STRUCTURE_CHECK,
-    CAP_TRANSLATION_CONTEXT,
     HttpCoreBackend,
     HttpReviewBackend,
 )
@@ -74,10 +73,9 @@ class _SwappableCoreState:
             self.source_commit = "1111111111111111111111111111111111111111"
             self.term_count = 100
             self.capabilities = [
-                CAP_TRANSLATION_CONTEXT,
                 CAP_STRUCTURE_CHECK,
                 CAP_DICTIONARY_IDENTITY,
-                CAP_PROTECTED_TRANSLATION,
+                CAP_DOCUMENT,
                 CAP_SEMANTIC_REVIEW,
             ]
         elif version == "v2":
@@ -86,10 +84,9 @@ class _SwappableCoreState:
             self.source_commit = "2222222222222222222222222222222222222222"
             self.term_count = 128
             self.capabilities = [
-                CAP_TRANSLATION_CONTEXT,
                 CAP_STRUCTURE_CHECK,
                 CAP_DICTIONARY_IDENTITY,
-                CAP_PROTECTED_TRANSLATION,
+                CAP_DOCUMENT,
                 CAP_SEMANTIC_REVIEW,
                 CAP_KNOWLEDGE_RETRIEVAL,
             ]
@@ -274,7 +271,7 @@ def swappable_core_http_server(*, required_token: str | None = None):
                     }
                 )
                 force_503 = state.force_503
-                fail_once = state.fail_translations_once and path == "/v1/translations"
+                fail_once = state.fail_translations_once and path.endswith("/translations")
                 if fail_once:
                     state.fail_translations_once = False
 
@@ -284,10 +281,19 @@ def swappable_core_http_server(*, required_token: str | None = None):
                 self._send_json(503, {"error": {"code": "llm_unavailable"}})
                 return
 
+            if path == "/v1/documents/translations":
+                from core_fakes import document_stream
+                raw = document_stream(body, state.translate_segment).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
             if path == "/v1/translations":
                 text = str(body.get("text", ""))
                 direction = str(body.get("to") or "en")
-                if text == "声骸" and "protected" not in body:
+                if text == "声骸":
                     self._send_json(
                         200,
                         {
@@ -299,28 +305,7 @@ def swappable_core_http_server(*, required_token: str | None = None):
                         },
                     )
                     return
-                if "protected" in body:
-                    segs = list(body["protected"]["visible_segments"])
-                    translated_segs = [state.translate_segment(seg) for seg in segs]
-                    self._send_json(
-                        200,
-                        {
-                            "kind": "llm",
-                            "text": "".join(translated_segs),
-                            "direction": direction,
-                            "dictionary_miss": False,
-                            "request_id": f"req-tr-html-{version}",
-                            "translated_segments": translated_segs,
-                        },
-                    )
-                    return
-                has_ctx = "context" in body and "before" in (body.get("context") or {})
-                ctx_tag = " [ctx]" if has_ctx else ""
-                translated = (
-                    f"{state.translate_segment(text)}{ctx_tag}"
-                    if len(text) <= 80
-                    else f"[{version}]{ctx_tag} Translated segment ({len(text)} chars) with Jinhsi."
-                )
+                translated = state.translate_segment(text)
                 self._send_json(
                     200,
                     {
@@ -562,7 +547,7 @@ def test_pure_http_mode_full_pipeline_without_local_db(monkeypatch, tmp_path, ca
         assert health_result["poll_checked"] is False
         assert health_result["service_version"] == "0.16.0"
         assert health_result["dictionary_revision"] == "rev_1"
-        assert CAP_PROTECTED_TRANSLATION in health_result["capabilities"]
+        assert CAP_DOCUMENT in health_result["capabilities"]
         assert secret_token not in json.dumps(health_result)
 
         cli_env = {**os.environ}
@@ -696,7 +681,7 @@ def test_pure_http_mode_full_pipeline_without_local_db(monkeypatch, tmp_path, ca
                     ("<b>Jinhsi</b> in <u>Gorges of Spirits</u> triggered <i>Resonance Circuit</i>.", "HTML")
                 ]
 
-                # 3f. Long channel post (>2000 chars) forwards cross-segment context.before
+                # 3f. Long channel post (>2000 chars) uses one document request
                 long_para = "今汐在云陵谷释放共鸣回路并强化队伍伤害。" * 65
                 long_text = f"{long_para}\n\n{long_para}"
                 assert len(long_text) > 2000
@@ -709,7 +694,7 @@ def test_pure_http_mode_full_pipeline_without_local_db(monkeypatch, tmp_path, ca
                 )
                 await channel_post_handler(long_update, ch_ctx)
                 assert len(long_msg.replies) >= 1
-                assert any("[ctx]" in reply for reply, _ in long_msg.replies)
+                assert server_state.requests[-1]["body"]["source"] == long_text
 
                 # 3g. Transient Core 503 enqueues into ChannelTaskQueue and recovers via replay
                 server_state.fail_translations_once = True

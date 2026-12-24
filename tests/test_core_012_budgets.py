@@ -1,22 +1,19 @@
 """Integration tests against the real pinned Core: execution budgets (since 0.12.0) & compat."""
 
 from __future__ import annotations
-from core_fakes import ChannelCore, api_backend
+from core_fakes import ChannelCore
 from core_fakes import review_backend
 
 import asyncio
 import json
-import re
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from wuwaterm.application import (
-    LLM_INPUT_CHAR_LIMIT,
     OperationExecutionBudget,
     SentenceTranslator,
-    TRANSLATION_UNAVAILABLE_NOTICE,
 )
 from wuwaterm_telegram.bot import (
     ADMIN_CACHE_KEY,
@@ -30,8 +27,6 @@ from wuwaterm_telegram.bot import (
     BotConfig,
     ChannelReplyIndex,
     PerChatRateLimiter,
-    TranslationRequest,
-    _http_translation_reply,
 )
 from wuwaterm_telegram.channel import channel_post_handler
 from wuwaterm_telegram.review_backend import (
@@ -148,79 +143,6 @@ def _mock_chat_completion(content: str) -> httpx.Response:
     return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
 
 
-def test_single_segment_budget():
-    budget = OperationExecutionBudget.for_segments(1)
-    assert budget.max_total_calls == 2
-    assert budget.max_corrective_calls == 1
-
-
-def test_tr_rich_html_auto_fallback_capped_at_two_calls(monkeypatch, sample_db) -> None:
-    _configure_llm(monkeypatch)
-    seen: list[dict] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        payload = json.loads(request.content)
-        seen.append(payload)
-        if len(seen) == 1:
-            # Valid Chinese, missing only the HTML markers. English terms
-            # are soft references, so no term placeholders need restoring.
-            return _mock_chat_completion("云陵谷今天有很强的声骸。")
-        # Call 2 (plain fallback under auto/low thinking) times out; the corrective budget is
-        # already spent on the HTML->plain fallback, so _retry_without_thinking must NOT make call 3.
-        raise httpx.ReadTimeout("timeout", request=request)
-
-    translator = SentenceTranslator(
-        sample_db,
-        llm_transport=httpx.MockTransport(handler),
-        en_zh_protocol=True,
-    )
-    reply = asyncio.run(
-        _http_translation_reply(
-            api_backend(sample_db, translator),
-            TranslationRequest(
-                text="Gorges of Spirits has strong Echo today.",
-                html="<b>Gorges of Spirits</b> has strong Echo today.",
-                forced_to_chinese=True,
-            ),
-        )
-    )
-    assert len(seen) == 2
-    assert "__WUWA_HTML_" in seen[0]["messages"][-1]["content"]
-    assert "__WUWA_HTML_" not in seen[1]["messages"][-1]["content"]
-    assert seen[1].get("thinking") != {"type": "disabled"}
-    assert reply.text == TRANSLATION_UNAVAILABLE_NOTICE
-    assert reply.parse_mode is None
-
-    # When HTML breaks once, plain fallback succeeds cleanly within the 2-call budget.
-    seen_recover: list[dict] = []
-
-    def recover_handler(request: httpx.Request) -> httpx.Response:
-        payload = json.loads(request.content)
-        seen_recover.append(payload)
-        return _mock_chat_completion("云陵谷今天有很强的声骸。")
-
-    recover_translator = SentenceTranslator(
-        sample_db,
-        llm_transport=httpx.MockTransport(recover_handler),
-        en_zh_protocol=True,
-    )
-    ok_reply = asyncio.run(
-        _http_translation_reply(
-            api_backend(sample_db, recover_translator),
-            TranslationRequest(
-                text="Gorges of Spirits has strong Echo today.",
-                html="<b>Gorges of Spirits</b> has strong Echo today.",
-                forced_to_chinese=True,
-            ),
-        )
-    )
-    assert len(seen_recover) == 2
-    assert "__WUWA_HTML_" in seen_recover[0]["messages"][-1]["content"]
-    assert "__WUWA_HTML_" not in seen_recover[1]["messages"][-1]["content"]
-    assert ok_reply.parse_mode is None
-    assert "云陵谷今天有很强的声骸。" in ok_reply.text
-
-
 def test_channel_plain_single_segment_auto_never_blows_admission(monkeypatch, sample_db) -> None:
     _configure_llm(monkeypatch)
     seen: list[dict] = []
@@ -258,132 +180,6 @@ def test_channel_plain_single_segment_auto_never_blows_admission(monkeypatch, sa
 
     assert len(ok_seen) == 1
     assert ok_message.replies == [("云陵谷今天有很强的声骸。", None, 4002)]
-
-
-def test_channel_html_auto_fallback_capped_at_two_calls(monkeypatch, sample_db) -> None:
-    _configure_llm(monkeypatch)
-
-    # Budget of 1: required_calls=1, allow_plain_fallback=False -> never makes a 2nd call,
-    # whether Call 1 breaks HTML integrity or times out under auto/low thinking.
-    seen_one_broken: list[dict] = []
-
-    def broken_handler_one(request: httpx.Request) -> httpx.Response:
-        seen_one_broken.append(json.loads(request.content))
-        return _mock_chat_completion("云陵谷今天有很强的声骸。")
-
-    update1a, msg1a = _channel_update(
-        text="Gorges of Spirits has strong Echo today.",
-        text_html="<b>Gorges of Spirits</b> has strong Echo today.",
-        message_id=4100,
-    )
-    ctx1a = _channel_context(sample_db, broken_handler_one, calls_per_minute=1)
-    asyncio.run(channel_post_handler(update1a, ctx1a))
-    assert len(seen_one_broken) == 1
-    assert msg1a.replies == []
-
-    seen_one_timeout: list[dict] = []
-
-    def timeout_handler_one(request: httpx.Request) -> httpx.Response:
-        seen_one_timeout.append(json.loads(request.content))
-        raise httpx.ReadTimeout("timeout", request=request)
-
-    update1b, msg1b = _channel_update(
-        text="Gorges of Spirits has strong Echo today.",
-        text_html="<b>Gorges of Spirits</b> has strong Echo today.",
-        message_id=4101,
-    )
-    ctx1b = _channel_context(sample_db, timeout_handler_one, calls_per_minute=1)
-    asyncio.run(channel_post_handler(update1b, ctx1b))
-    assert len(seen_one_timeout) == 1
-    assert seen_one_timeout[0].get("thinking") != {"type": "disabled"}
-    assert msg1b.replies == []
-
-    # Budget >= 2: required_calls=2, allow_plain_fallback=True -> HTML failure falls back to
-    # plain, whose timeout must NOT trigger a 3rd corrective call.
-    seen_two: list[dict] = []
-
-    def html_then_timeout_handler(request: httpx.Request) -> httpx.Response:
-        seen_two.append(json.loads(request.content))
-        if len(seen_two) == 1:
-            return _mock_chat_completion("云陵谷今天有很强的声骸。")
-        raise httpx.ReadTimeout("timeout", request=request)
-
-    update2, msg2 = _channel_update(
-        text="Gorges of Spirits has strong Echo today.",
-        text_html="<b>Gorges of Spirits</b> has strong Echo today.",
-        message_id=4102,
-    )
-    ctx2 = _channel_context(sample_db, html_then_timeout_handler, calls_per_minute=4)
-    asyncio.run(channel_post_handler(update2, ctx2))
-    assert len(seen_two) <= 2
-    assert len(seen_two) == 2
-    assert seen_two[1].get("thinking") != {"type": "disabled"}
-    assert msg2.replies == []
-
-
-def test_channel_long_split_post_with_html_disables_corrective_calls(
-    monkeypatch, sample_db
-) -> None:
-    _configure_llm(monkeypatch)
-    # Build > LLM_INPUT_CHAR_LIMIT text in 2 chunks where chunk 1 contains "Gorges of Spirits".
-    filler = "a " * ((LLM_INPUT_CHAR_LIMIT - 40) // 2)
-    first_line = f"Gorges of Spirits is peaceful today. {filler}".strip()
-    second_line = "Echo resonance looks steady across every zone."
-    plain = f"{first_line}\n{second_line}"
-    assert len(plain) > LLM_INPUT_CHAR_LIMIT
-
-    seen_fail: list[dict] = []
-
-    def timeout_first_chunk(request: httpx.Request) -> httpx.Response:
-        seen_fail.append(json.loads(request.content))
-        # Split post with HTML still forces max_corrective_calls=0, so chunk 1 timeout under
-        # auto/low thinking must NOT trigger _retry_without_thinking.
-        raise httpx.ReadTimeout("timeout", request=request)
-
-    update_fail, msg_fail = _channel_update(
-        text=plain,
-        text_html=f"<b>{first_line}</b>\n<i>{second_line}</i>",
-        message_id=4201,
-    )
-    ctx_fail = _channel_context(sample_db, timeout_first_chunk, calls_per_minute=10)
-    asyncio.run(channel_post_handler(update_fail, ctx_fail))
-
-    assert len(seen_fail) == 1
-    assert seen_fail[0].get("thinking") != {"type": "disabled"}
-    assert msg_fail.replies == []
-
-    # When chunks keep placeholders valid, split executes 1 call per chunk and
-    # preserves balanced HTML formatting instead of stripping everything to plain.
-    seen_ok: list[dict] = []
-
-    def ok_split_handler(request: httpx.Request) -> httpx.Response:
-        payload = json.loads(request.content)
-        seen_ok.append(payload)
-        user_content = payload["messages"][-1]["content"]
-        html_tokens = re.findall(r"__WUWA_HTML_[0-9a-f]{16}_[0-9]{4,}__", user_content)
-        if len(html_tokens) == 2:
-            return _mock_chat_completion(f"{html_tokens[0]}云陵谷状态稳定。{html_tokens[1]}")
-        assert len(html_tokens) == 4
-        return _mock_chat_completion(
-            f"{html_tokens[0]}续段{html_tokens[1]}\n"
-            f"{html_tokens[2]}声骸状态稳定。{html_tokens[3]}"
-        )
-
-    update_ok, msg_ok = _channel_update(
-        text=plain,
-        text_html=f"<b>{first_line}</b>\n<i>{second_line}</i>",
-        message_id=4202,
-    )
-    ctx_ok = _channel_context(sample_db, ok_split_handler, calls_per_minute=10)
-    asyncio.run(channel_post_handler(update_ok, ctx_ok))
-
-    assert len(seen_ok) == 2
-    assert len(msg_ok.replies) == 1
-    reply_text, reply_mode, reply_to = msg_ok.replies[0]
-    assert reply_to == 4202
-    assert reply_mode == "HTML"
-    assert "<b>云陵谷状态稳定。</b>" in reply_text
-    assert "<i>声骸状态稳定。</i>" in reply_text
 
 
 def test_review_run_budget_and_cancellation_boundaries(monkeypatch, sample_db) -> None:

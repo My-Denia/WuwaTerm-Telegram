@@ -15,10 +15,8 @@ import pytest
 from telegram.error import RetryAfter
 
 from wuwaterm.application import (
-    LLM_INPUT_CHAR_LIMIT,
     LLMTranslationError,
     SentenceTranslator,
-    TranslationContext,
 )
 from wuwaterm_telegram.bot import (
     ADMIN_CACHE_KEY,
@@ -336,60 +334,6 @@ def _install_partial_delivery_translator(monkeypatch):
     monkeypatch.setattr(SentenceTranslator, "translate_async", fake_translate_async)
 
 
-def test_long_plain_channel_post_passes_context_before_and_keeps_paragraphs(
-    monkeypatch, sample_db
-):
-    monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
-    monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
-
-    captured_contexts: list[TranslationContext | None] = []
-    idx = 0
-
-    async def fake_translate_async(
-        self,
-        text,
-        *,
-        to_chinese=False,
-        before_llm_call=None,
-        propagate_errors=False,
-        context=None,
-        execution_budget=None,
-    ):
-        nonlocal idx
-        if before_llm_call is not None:
-            before_llm_call()
-        captured_contexts.append(context)
-        idx += 1
-        return f"Translated paragraph {idx}."
-
-    monkeypatch.setattr(SentenceTranslator, "translate_async", fake_translate_async)
-    para1 = "今汐在第一段释放技能。" * 140
-    para2 = "声骸在第二段提供增益。" * 100
-    full_text = f"{para1}\n\n{para2}"
-    assert len(full_text) > LLM_INPUT_CHAR_LIMIT
-
-    msg = _FakeMessage(5001, full_text)
-    update = SimpleNamespace(
-        update_id=5001,
-        effective_message=msg,
-        effective_chat=SimpleNamespace(id=-2001, type="supergroup"),
-        effective_user=None,
-    )
-    context = _make_context(sample_db)
-    asyncio.run(channel_post_handler(update, context))
-
-    assert len(captured_contexts) == 2
-    assert isinstance(captured_contexts[0], TranslationContext)
-    assert captured_contexts[0].before is None
-    assert isinstance(captured_contexts[1], TranslationContext)
-    assert captured_contexts[1].before is not None
-    assert captured_contexts[1].before.target == "Translated paragraph 1."
-    assert msg.replies == [
-        ("Translated paragraph 1.\n\nTranslated paragraph 2.", None, 5001)
-    ]
-
-
 def test_long_html_output_preserves_balanced_html_across_multiple_chunks(
     monkeypatch, sample_db
 ):
@@ -445,18 +389,16 @@ def test_channel_blocks_leaked_placeholder_and_enqueues_for_recovery(
     monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
 
-    async def fake_translate_protected_async(
-        self, protected, *, to_chinese=False, before_llm_call=None, execution_budget=None, context=None
+    async def fake_translate_async(
+        self, text, *, before_llm_call=None, **kwargs
     ):
         if before_llm_call is not None:
             before_llm_call()
         # Simulate a leaked internal token inside visible output.
-        return type(protected)(
-            ("__WUWA_TERM_0123456789abcdef_0001__ leaked.",), ()
-        )
+        return "__WUWA_TERM_0123456789abcdef_0001__ leaked."
 
     monkeypatch.setattr(
-        SentenceTranslator, "translate_protected_async", fake_translate_protected_async
+        SentenceTranslator, "translate_async", fake_translate_async
     )
     queue = ChannelTaskQueue(base_backoff_seconds=1.0)
     msg = _FakeMessage(5003, "机密频道原帖内容今汐")
@@ -645,18 +587,18 @@ def test_channel_queue_recovers_post_after_transient_llm_failure_and_reports_sta
 
     attempts = [0]
 
-    async def flaky_protected(
-        self, protected, *, to_chinese=False, before_llm_call=None, execution_budget=None, context=None
+    async def flaky_translate(
+        self, text, *, before_llm_call=None, **kwargs
     ):
         if before_llm_call is not None:
             before_llm_call()
         attempts[0] += 1
         if attempts[0] == 1:
             raise LLMTranslationError("unavailable", reason="timeout")
-        return type(protected)(("Recovered translation.",), ())
+        return "Recovered translation."
 
     monkeypatch.setattr(
-        SentenceTranslator, "translate_protected_async", flaky_protected
+        SentenceTranslator, "translate_async", flaky_translate
     )
     now = [2000.0]
     queue = ChannelTaskQueue(base_backoff_seconds=2.0, clock=lambda: now[0])
@@ -978,76 +920,6 @@ def test_channel_queue_separates_post_max_age_from_queue_ttl_and_enforces_inflig
     assert queue2.stats().expired >= 1
 
 
-def test_long_html_post_recovers_segment_integrity_via_plain_fallback_and_keeps_blank_lines(
-    monkeypatch, sample_db
-):
-    monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
-    monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
-
-    protected_calls = [0]
-    fallback_contexts: list[TranslationContext | None] = []
-
-    async def fake_translate_protected_async(
-        self, protected, *, to_chinese=False, before_llm_call=None, execution_budget=None, context=None
-    ):
-        if before_llm_call is not None:
-            before_llm_call()
-        protected_calls[0] += 1
-        if protected_calls[0] == 1:
-            new_segments = list(protected.visible_segments)
-            new_segments[1] = "First rich segment."
-            return type(protected)(tuple(new_segments), protected.structures)
-        # Second segment breaks placeholder integrity -> triggers budgeted plain fallback.
-        raise LLMTranslationError("placeholder broken", reason="html_integrity")
-
-    async def fake_translate_async(
-        self,
-        text,
-        *,
-        to_chinese=False,
-        before_llm_call=None,
-        propagate_errors=False,
-        context=None,
-        execution_budget=None,
-    ):
-        if before_llm_call is not None:
-            before_llm_call()
-        fallback_contexts.append(context)
-        return "Second segment plain fallback <safe>."
-
-    monkeypatch.setattr(
-        SentenceTranslator, "translate_protected_async", fake_translate_protected_async
-    )
-    monkeypatch.setattr(SentenceTranslator, "translate_async", fake_translate_async)
-
-    seg1_plain = "今汐在第一段展示技能。" * 130
-    seg2_plain = "声骸在第二段提供效果。" * 110
-    full_plain = f"{seg1_plain}\n\n{seg2_plain}"
-    full_html = f"<b>{seg1_plain}</b>\n\n<i>{seg2_plain}</i>"
-    assert len(full_plain) > LLM_INPUT_CHAR_LIMIT
-
-    msg = _FakeMessage(5500, full_plain, text_html=full_html)
-    update = SimpleNamespace(
-        update_id=5500,
-        effective_message=msg,
-        effective_chat=SimpleNamespace(id=-2001, type="supergroup"),
-        effective_user=None,
-    )
-    context = _make_context(sample_db)
-    asyncio.run(channel_post_handler(update, context))
-
-    assert len(msg.replies) == 1
-    delivered_text, parse_mode, _ = msg.replies[0]
-    assert parse_mode == "HTML"
-    assert validate_telegram_html(delivered_text)
-    assert delivered_text == "<b>First rich segment.</b>\n\nSecond segment plain fallback &lt;safe&gt;."
-    assert len(fallback_contexts) == 1
-    assert fallback_contexts[0] is not None
-    assert fallback_contexts[0].before is not None
-    assert fallback_contexts[0].before.target == "First rich segment."
-
-
 def test_subsequent_html_chunk_badrequest_rechecks_delivery_gate_before_plain_fallback(
     monkeypatch, sample_db
 ):
@@ -1338,56 +1210,6 @@ def test_channel_queue_lease_id_prevents_old_cancelled_task_from_expiring_promot
         assert "v2-newer-edit" in storage.read_text(encoding="utf-8")
 
     asyncio.run(exercise())
-
-
-def test_long_html_spanning_tag_preserves_inner_blank_line_at_split_boundary(
-    monkeypatch, sample_db
-):
-    monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
-    monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
-
-    call_idx = [0]
-
-    async def stripping_protected(
-        self, protected, *, to_chinese=False, before_llm_call=None, execution_budget=None, context=None
-    ):
-        if before_llm_call is not None:
-            before_llm_call()
-        call_idx[0] += 1
-        # Simulate an LLM/translator that trims edge whitespace inside tags.
-        new_segments = tuple(
-            f"Paragraph {call_idx[0]}." if seg.strip() else ""
-            for seg in protected.visible_segments
-        )
-        return type(protected)(new_segments, protected.structures)
-
-    monkeypatch.setattr(
-        SentenceTranslator, "translate_protected_async", stripping_protected
-    )
-
-    p1 = "今汐在第一段展示技能效果。" * 120
-    p2 = "声骸在第二段提供增益效果。" * 100
-    full_plain = f"{p1}\n\n{p2}"
-    # Single <b> tag spans BOTH paragraphs across the segment split boundary!
-    full_html = f"<b>{p1}\n\n{p2}</b>"
-    assert len(full_plain) > LLM_INPUT_CHAR_LIMIT
-
-    msg = _FakeMessage(5900, full_plain, text_html=full_html)
-    update = SimpleNamespace(
-        update_id=5900,
-        effective_message=msg,
-        effective_chat=SimpleNamespace(id=-2001, type="supergroup"),
-        effective_user=None,
-    )
-    context = _make_context(sample_db)
-    asyncio.run(channel_post_handler(update, context))
-
-    assert len(msg.replies) == 1
-    delivered, parse_mode, _ = msg.replies[0]
-    assert parse_mode == "HTML"
-    assert validate_telegram_html(delivered)
-    assert delivered == "<b>Paragraph 1.</b>\n\n<b>Paragraph 2.</b>"
 
 
 def test_partial_delivery_persists_across_restart_and_completes_only_after_remaining_chunk(

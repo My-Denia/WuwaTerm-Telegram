@@ -1,5 +1,5 @@
 from __future__ import annotations
-from core_fakes import api_backend
+from core_fakes import api_backend, document_stream, ChannelCore
 
 import asyncio
 import inspect
@@ -292,6 +292,16 @@ def fake_member_update(
     )
 
 
+def command_backend(db, translator=None):
+    # The pinned helper wheel predates the remote document route.
+    backend = api_backend(db, translator)
+    async def translate_document(doc, **kwargs):
+        return await ChannelCore(db, translator).translate_document(doc, **kwargs)
+
+    backend.translate_document = translate_document
+    return backend
+
+
 def fake_context(
     sample_db,
     args,
@@ -317,7 +327,7 @@ def fake_context(
         bot=bot,
         application=SimpleNamespace(
             bot_data={
-                CORE_BACKEND_KEY: api_backend(sample_db),
+                CORE_BACKEND_KEY: command_backend(sample_db),
                 CONFIG_KEY: config,
                 RATE_LIMITER_KEY: PerChatRateLimiter(limit=config.rate_limit_per_minute),
                 REJECT_LIMITER_KEY: PerChatRateLimiter(limit=config.rate_limit_per_minute),
@@ -828,7 +838,7 @@ def test__http_translation_reply_strips_wrappers_on_the_plain_route_only(
     #    the author's own markup reach the model unchanged.
     html_reply = asyncio.run(
         _http_translation_reply(
-            api_backend(sample_db, translator), TranslationRequest(
+            command_backend(sample_db, translator), TranslationRequest(
                 text="[Wuthering Waves 3.7]\n\n[spoiler] 今汐登场",
                 html="<b>[Wuthering Waves 3.7]</b>\n\n[spoiler] 今汐登场",
             ),
@@ -842,7 +852,7 @@ def test__http_translation_reply_strips_wrappers_on_the_plain_route_only(
     captured.clear()
     plain_reply = asyncio.run(
         _http_translation_reply(
-            api_backend(sample_db, translator), TranslationRequest(
+            command_backend(sample_db, translator), TranslationRequest(
                 text="[Wuthering Waves 3.7]\n[spoiler]\n> 今汐登场\n\n> 声骸很强",
                 html=None,
             ),
@@ -1270,7 +1280,7 @@ def test_group_owner_bypasses_member_status_rate_limit_and_2000_input(
 
     assert long_message.replies == [("T" * 2500, 601)]
     assert second_message.replies == [("Echo", 602)]
-    assert calls == ["测" * 1800, "测" * 700]
+    assert calls == ["测" * 2500]
     assert context.bot.member_calls == []
 
 
@@ -1309,7 +1319,7 @@ def test_group_admin_bypasses_rate_limit_and_2000_input(monkeypatch, sample_db):
 
     assert long_message.replies == [("T" * 2500, 603)]
     assert second_message.replies == [("Echo", 604)]
-    assert calls == ["测" * 1800, "测" * 700]
+    assert calls == ["测" * 2500]
 
 
 def test_public_member_keeps_2000_input_limit(monkeypatch, sample_db):
@@ -2935,47 +2945,6 @@ def test_formatted_reply_without_llm_uses_plain_fallback(monkeypatch, sample_db)
     asyncio.run(term_command(update, context))
 
     assert message.replies == [("不存在词条", None)]
-    assert message.reply_kwargs == [{"do_quote": False}]
-
-
-def test_formatted_reply_structural_drift_falls_back_to_plain(monkeypatch, sample_db):
-    monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
-    monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
-    modes = []
-
-    async def fake_call(
-        _locked_text,
-        _locks,
-        html_mode=False,
-        to_chinese=False,
-        timeout_seconds=45.0,
-        transport=None,
-        **_kwargs,
-    ):
-        modes.append(html_mode)
-        if html_mode:
-            # Broken structure: the HTML placeholders are gone entirely.
-            return "<script>translated</script>"
-        return "This sentence needs translating."
-
-    monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
-    replied = SimpleNamespace(
-        text="这是一个需要翻译的句子。",
-        caption=None,
-        text_html="<b>这是一个需要翻译的句子。</b>",
-        caption_html=None,
-        entities=[SimpleNamespace(type="bold")],
-    )
-    update, message = fake_update(reply_to=replied)
-    context = fake_context(sample_db, [])
-
-    asyncio.run(term_command(update, context))
-
-    # The broken HTML attempt is followed by a plain retry whose output is
-    # delivered, instead of replying with the unavailable notice.
-    assert modes == [True, False]
-    assert message.replies == [("This sentence needs translating.", None)]
     assert message.reply_kwargs == [{"do_quote": False}]
 
 
@@ -4676,66 +4645,6 @@ def test_bad_request_is_html_parse_error_ignores_non_parse_errors(error_message)
     assert _bad_request_is_html_parse_error(BadRequest(error_message)) is False
 
 
-def test_tr_formatted_html_fallback_and_overlength_split_strip_wrapper_noise(
-    monkeypatch, sample_db
-):
-    monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
-    monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
-    captured = []
-
-    async def fake_call(locked_text, _locks, html_mode=False, **_kwargs):
-        captured.append((locked_text, html_mode))
-        if html_mode:
-            return "<script>broken</script>"
-        if "这是一个需要翻译的句子。" in locked_text:
-            return "Translated."
-        return locked_text.replace("甲", "A").replace("乙", "B")
-
-    monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
-
-    # 1. HTML-mode failure falls back to plain text with wrapper markers stripped.
-    replied = SimpleNamespace(
-        text="[Wuthering Waves 3.7]\n[spoiler]\n> 这是一个需要翻译的句子。",
-        caption=None,
-        text_html="<b>[Wuthering Waves 3.7]</b>\n[spoiler]\n&gt; 这是一个需要翻译的句子。",
-        caption_html=None,
-        entities=[SimpleNamespace(type="bold")],
-    )
-    update, message = fake_update(reply_to=replied)
-    context = fake_context(sample_db, [])
-    asyncio.run(term_command(update, context))
-
-    assert [mode for _, mode in captured] == [True, False]
-    assert "Wuthering Waves" not in captured[1][0]
-    assert "spoiler" not in captured[1][0].casefold()
-    assert not captured[1][0].lstrip().startswith(">")
-    assert "这是一个需要翻译的句子。" in captured[1][0]
-    assert message.replies == [("Translated.", None)]
-
-    # 2. Over-length formatted message (> LLM_INPUT_CHAR_LIMIT) splits the
-    #    stripped text without sending wrapper markers to the LLM.
-    monkeypatch.setenv("WUWATERM_TRANSLATION_SEGMENT_LIMIT", "1800")
-    captured.clear()
-    body_a = "甲" * 1200
-    body_b = "乙" * 1200
-    long_replied = SimpleNamespace(
-        text=f"[Wuthering Waves 3.7]\n[spoiler]\n> {body_a}\n\n> {body_b}",
-        caption=None,
-        text_html=f"<b>[Wuthering Waves 3.7]</b>\n[spoiler]\n&gt; {body_a}\n\n&gt; {body_b}",
-        caption_html=None,
-        entities=[SimpleNamespace(type="bold")],
-    )
-    long_update, long_message = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=810, user_id=42, reply_to=long_replied
-    )
-    long_context = fake_context(sample_db, [], member_status="administrator")
-    asyncio.run(term_command(long_update, long_context))
-
-    assert captured == [(body_a, False), (body_b, False)]
-    assert long_message.replies == [("A" * 1200 + "\n\n" + "B" * 1200, 810)]
-
-
 # ---------------------------------------------------------------------------
 # T1: Shutdown order (post_stop -> post_shutdown), idempotency & error resilience
 # ---------------------------------------------------------------------------
@@ -5295,11 +5204,13 @@ def _http_translation_backend(requests: list[dict]):
         if request.url.path == "/v1/capabilities":
             return httpx.Response(
                 200,
-                json={"api_version": "v1", "capabilities": [], "request_id": "r"},
+                json={"api_version": "v1", "capabilities": ["document-translation-v1"], "request_id": "r"},
             )
-        assert request.url.path == "/v1/translations"
         body = json.loads(request.content)
         requests.append(body)
+        if request.url.path == "/v1/documents/translations":
+            return httpx.Response(200, text=document_stream(body, lambda _: "译文", units=2))
+        assert request.url.path == "/v1/translations"
         return httpx.Response(
             200,
             json={
@@ -5324,8 +5235,7 @@ def test_long_http_translation_sends_progress_and_cleans_it_up(sample_db):
 
     asyncio.run(term_command(update, context))
 
-    # 2500 chars is two 1800-char HTTP segments.
-    assert len(requests) == 2
+    assert len(requests) == 1 and requests[0]["source"] == "A" * 2500
     assert context.bot.sent_messages == [(1, "正在翻译长文（1/2 段）…")]
     assert context.bot.deleted == [(1, 999)]
     assert len(message.replies) == 1
@@ -5432,10 +5342,3 @@ def test_progress_replaces_the_placeholder_when_delete_fails(sample_db):
     # No "translating" orphan survives a failed delete.
     assert context.bot.deleted == []
     assert context.bot.edits == [(1, 999, "（翻译完成）")]
-
-
-def test_long_text_segment_total_matches_http_window():
-    from wuwaterm_telegram.bot import _long_text_segment_total
-
-    assert _long_text_segment_total("short") == 0
-    assert _long_text_segment_total("A" * 2500) == 2
