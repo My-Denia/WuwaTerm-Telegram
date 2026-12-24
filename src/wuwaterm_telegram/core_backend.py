@@ -759,6 +759,7 @@ class HttpCoreBackend:
             0.0, float(capability_retry_cooldown_seconds)
         )
         self._clock = clock
+        self._retry_not_before = 0.0
         headers = {"Accept": "application/json"}
         if self._api_token:
             headers["Authorization"] = f"Bearer {self._api_token}"
@@ -767,6 +768,7 @@ class HttpCoreBackend:
             headers=headers,
             timeout=timeout_seconds,
             transport=transport,
+            event_hooks={"response": [self._note_retry_after]},
         )
         self._cached_meta: CoreMeta | None = None
         self._cached_at: float | None = None
@@ -776,6 +778,15 @@ class HttpCoreBackend:
         self._inflight_probe: asyncio.Task[CoreMeta] | None = None
         self._inflight_probe_waiters: dict[asyncio.Task[CoreMeta], set[object]] = {}
         self._probe_generation = 0
+
+    async def _note_retry_after(self, response: httpx.Response) -> None:
+        value = response.headers.get("Retry-After", "")
+        if response.status_code == 429 and value.isdecimal():
+            self._retry_not_before = self._clock() + int(value)
+
+    def retry_after_seconds(self) -> float:
+        """Seconds left of the wait Core last asked for with a 429."""
+        return max(0.0, self._retry_not_before - self._clock())
 
     @property
     def backend_kind(self) -> Literal["http"]:

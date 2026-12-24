@@ -58,6 +58,9 @@ class ChannelCore:
     async def llm_available(self, **kwargs):
         return llm_configured()
 
+    def retry_after_seconds(self):
+        return 0.0
+
     async def translate_text(self, text, **kwargs):
         from wuwaterm_telegram.channel import _run_coro_with_budget_cancel
 
