@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import logging
@@ -15,30 +16,22 @@ import httpx
 
 from wuwaterm import llm_transport
 from wuwaterm.application import (
-    ContextBefore,
     KIND_ERROR,
     KIND_LLM,
-    LLM_INPUT_CHAR_LIMIT,
     LLMTranslationError,
     OperationExecutionBudget,
     TRANSLATION_ERROR_CODES,
     TRANSLATION_UNAVAILABLE_NOTICE,
-    TranslationContext,
     TranslationOutcome,
 )
-from wuwaterm.normalize import normalize_prose_text
 from wuwaterm.segmentation import (
     SEGMENT_LIMIT,
-    WHITESPACE as _SEGMENT_WHITESPACE,
     pair_segments,
-    segment_text,
 )
 from wuwaterm.sentence import BUDGET_EXHAUSTED_NOTICE
 from wuwaterm.structural_checks import check_segment_structure
 
-from .core_compat import (
-    source_to_chinese,
-)
+from .document import Document
 from .review_backend import (
     CODE_INTERNAL,
     CODE_UNAVAILABLE,
@@ -47,13 +40,6 @@ from .review_backend import (
     enforce_pair_limits,
 )
 from .review_model import PairInfo, Span, TermFinding, VERDICT_VERIFIED
-from .telegram_html import (
-    normalize_telegram_html,
-    protect_telegram_html,
-    strip_telegram_html,
-    restore_telegram_html,
-    TelegramHTMLIntegrityError,
-)
 
 
 LOGGER = logging.getLogger(__name__)
@@ -61,13 +47,12 @@ LOGGER = logging.getLogger(__name__)
 # Capability tokens follow kebab-case + version suffix (^[a-z0-9][a-z0-9.-]{0,63}$).
 CAPABILITY_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,63}\Z")
 
-CAP_TRANSLATION_CONTEXT = "translation-context-v1"
+CAP_DOCUMENT = "document-translation-v1"
 CAP_STRUCTURE_CHECK = "structure-check-v1"
 CAP_SEMANTIC_REVIEW = "semantic-review-v1"
 CAP_DICTIONARY_IDENTITY = "dictionary-identity-v1"
 CAP_AMBIGUOUS_MENTION = "ambiguous-mention-v1"
 # Opt-in Core HTTP capabilities negotiated via GET /v1/capabilities.
-CAP_PROTECTED_TRANSLATION = "protected-translation-v1"
 CAP_DICTIONARY_FALLBACK = "dictionary-fallback-v1"
 CAP_KNOWLEDGE_RETRIEVAL = "knowledge-retrieval-v1"
 CAP_HYBRID_RAG = "hybrid-rag-v1"
@@ -418,36 +403,6 @@ class CoreStructureSegmentResult:
     target_lines: int
 
 
-def _serialize_translation_context(
-    context: TranslationContext | None,
-) -> dict[str, Any] | None:
-    if context is None:
-        return None
-    payload: dict[str, Any] = {}
-    if context.before is not None:
-        payload["before"] = {
-            "source": context.before.source,
-            "target": context.before.target,
-        }
-    if context.precedents:
-        payload["precedents"] = [
-            {
-                "surface": item.surface,
-                "choice": item.choice,
-                "rendering": item.rendering,
-                "snippet": item.snippet,
-                "anchor": {
-                    "segment_index": item.segment_index,
-                    "source_start": item.source_start,
-                    "source_end": item.source_end,
-                },
-                "scope": "occurrence",
-            }
-            for item in context.precedents
-        ]
-    return payload
-
-
 # Allowlist of upstream Core API error codes safe to propagate and log.
 # Reuses Core's published contract codes as the single source of truth, plus
 # fixed standard HTTP/service codes that proxies or newer Core builds may emit.
@@ -462,6 +417,22 @@ _ALLOWED_UPSTREAM_ERROR_CODES = TRANSLATION_ERROR_CODES | frozenset(
         "timeout",
     }
 )
+
+
+async def _document_frames(response: httpx.Response):
+    """Ignore keepalives and incomplete events at EOF."""
+    event = ""
+    data = []
+    async for line in response.aiter_lines():
+        if line.startswith("event:"):
+            event = line[6:].strip()
+        elif line.startswith("data:"):
+            data.append(line[5:])
+        elif not line:
+            if data:
+                yield event, json.loads("\n".join(data))
+            event = ""
+            data.clear()
 
 
 def _extract_error_code(response: httpx.Response) -> str:
@@ -731,10 +702,7 @@ class HttpCoreBackend:
     """Service-consumption backend talking to WuwaTerm Core HTTP API (v1).
 
     Negotiates optional capabilities via GET /v1/capabilities.
-    Opt-in extension fields on ``POST /v1/translations`` such as ``context``
-    (``translation-context-v1``) and ``protected``
-    (``protected-translation-v1``) are sent only when negotiated, and degrade
-    cleanly otherwise.
+    Long and formatted translations require the document protocol.
     """
 
     def __init__(
@@ -1105,6 +1073,9 @@ class HttpCoreBackend:
             LOGGER.warning(
                 "core capabilities probe returned status=%s", caps_resp.status_code
             )
+
+        if not caps_probe_ok and self._cached_meta is not None:
+            caps.update(self._cached_meta.capabilities)
 
         dictionary_revision: str | None = None
         if CAP_DICTIONARY_IDENTITY in caps:
@@ -1486,7 +1457,6 @@ class HttpCoreBackend:
         *,
         meta: CoreMeta,
         to_chinese: bool | None = None,
-        context: TranslationContext | None = None,
         allow_dictionary_fallback: bool = False,
         before_llm_call=None,
         execution_budget: OperationExecutionBudget | None = None,
@@ -1510,10 +1480,6 @@ class HttpCoreBackend:
         body: dict[str, Any] = {"text": text}
         if to_chinese is not None:
             body["to"] = "zh" if to_chinese else "en"
-        if context is not None and CAP_TRANSLATION_CONTEXT in meta.capabilities:
-            serialized = _serialize_translation_context(context)
-            if serialized is not None:
-                body["context"] = serialized
         if allow_dictionary_fallback and CAP_DICTIONARY_FALLBACK in meta.capabilities:
             body["fallback"] = "dictionary"
 
@@ -1594,8 +1560,9 @@ class HttpCoreBackend:
         text: str,
         *,
         to_chinese: bool | None = None,
-        context: TranslationContext | None = None,
         allow_dictionary_fallback: bool = False,
+        html: str | None = None,
+        progress=None,
         before_llm_call=None,
         execution_budget: OperationExecutionBudget | None = None,
     ) -> TranslationOutcome:
@@ -1609,193 +1576,127 @@ class HttpCoreBackend:
                 to_chinese=bool(to_chinese),
                 error_code=exc.code,
             )
-        if len(text) <= LLM_INPUT_CHAR_LIMIT:
-            # Short text: no whole-text pre-judgment. The single call resolves
-            # direction (when None) from Core's normalized prose view.
+        doc = Document(text, html if meta.llm_configured else None, to_chinese)
+        if doc.required_calls == 1:
             return await self._translate_single_text(
                 text,
                 meta=meta,
                 to_chinese=to_chinese,
-                context=context,
                 allow_dictionary_fallback=allow_dictionary_fallback,
                 before_llm_call=before_llm_call,
                 execution_budget=budget,
             )
-        segments = segment_text(text, limit=SEGMENT_LIMIT)
-        pieces: list[str] = []
-        before = context.before if context is not None else None
-        # Resolve once on the whole text (Core's shared rule, on the same
-        # normalized prose view the dictionary stage uses), then force that
-        # direction on every segment: a segment on its own could legitimately
-        # flip the ratio.
-        resolved_to_chinese = (
-            source_to_chinese(normalize_prose_text(text))
-            if to_chinese is None
-            else to_chinese
-        )
-        for seg in segments:
-            core = text[seg.core_start : seg.core_end]
-            if not core:
-                pieces.append(text[seg.start : seg.end])
-                continue
-            seg_ctx = TranslationContext(before=before) if before is not None or context is not None else None
-            outcome = await self._translate_single_text(
-                core,
-                meta=meta,
-                to_chinese=resolved_to_chinese,
-                context=seg_ctx,
-                allow_dictionary_fallback=allow_dictionary_fallback,
-                before_llm_call=before_llm_call,
-                execution_budget=budget,
-            )
-            if outcome.failed:
-                return outcome
-            translated = outcome.text
-            start, end = 0, len(translated)
-            while start < end and translated[start] in _SEGMENT_WHITESPACE:
-                start += 1
-            while end > start and translated[end - 1] in _SEGMENT_WHITESPACE:
-                end -= 1
-            translated = translated[start:end]
-            pieces.append(
-                text[seg.start : seg.core_start]
-                + translated
-                + text[seg.core_end : seg.end]
-            )
-            before = ContextBefore(source=core[-400:], target=translated[-400:])
-        return TranslationOutcome(
-            kind=KIND_LLM,
-            text="".join(pieces),
-            to_chinese=bool(resolved_to_chinese),
-        )
-
-    async def translate_protected_html(
-        self,
-        html_text: str,
-        *,
-        to_chinese: bool = False,
-        context: TranslationContext | None = None,
-        before_llm_call=None,
-        execution_budget: OperationExecutionBudget | None = None,
-        fallback_text: str | None = None,
-    ) -> TranslationOutcome:
-        """Translate Telegram HTML using negotiated Core HTTP capabilities.
-
-        When the Core server advertises ``protected-translation-v1`` via
-        ``GET /v1/capabilities``, sends the opt-in ``protected`` payload
-        (plus ``context`` when ``translation-context-v1`` is also advertised)
-        and restores/validates the returned segments. When absent, degrades
-        safely to plain text via ``POST /v1/translations`` and reports
-        ``markup_used=False``.
-        """
-        budget = _resolve_execution_budget(execution_budget)
         try:
-            meta = await self.probe_capabilities(execution_budget=budget)
-        except CoreBackendError as exc:
-            raise LLMTranslationError(
-                TRANSLATION_UNAVAILABLE_NOTICE, reason=exc.code
-            ) from exc
-        normalized_html = normalize_telegram_html(html_text)
-        if CAP_PROTECTED_TRANSLATION in meta.capabilities and meta.llm_configured:
-            protected = protect_telegram_html(normalized_html)
-            _check_budget_before_call(budget, consume_slot=True)
-            if before_llm_call is not None:
-                result = before_llm_call()
-                if asyncio.iscoroutine(result):
-                    await result
-            body: dict[str, Any] = {
-                "text": fallback_text or strip_telegram_html(normalized_html),
-                "to": "zh" if to_chinese else "en",
-                "protected": {
-                    "fallback_to_plain": fallback_text is not None,
-                    "visible_segments": list(protected.visible_segments),
-                    "structures": [
-                        {"visible_context": s.visible_context}
-                        for s in protected.structures
-                    ],
-                },
-            }
-            if context is not None and CAP_TRANSLATION_CONTEXT in meta.capabilities:
-                serialized = _serialize_translation_context(context)
-                if serialized is not None:
-                    body["context"] = serialized
-            try:
-                with _budget_call_attempt(budget):
-                    resp = await self._run_owned_request_with_budget(
-                        lambda req_timeout: self._client.post(
-                            "/v1/translations", json=body, timeout=req_timeout
-                        ),
-                        budget=budget,
-                    )
-            except httpx.TimeoutException as exc:
-                raise LLMTranslationError(
-                    TRANSLATION_UNAVAILABLE_NOTICE, reason="timeout"
-                ) from exc
-            except httpx.ConnectError as exc:
-                raise LLMTranslationError(
-                    TRANSLATION_UNAVAILABLE_NOTICE, reason="connect"
-                ) from exc
-            except httpx.HTTPError as exc:
-                raise LLMTranslationError(
-                    TRANSLATION_UNAVAILABLE_NOTICE, reason="request"
-                ) from exc
-            if resp.status_code == 200:
-                try:
-                    data = resp.json()
-                except ValueError as exc:
-                    raise LLMTranslationError(
-                        TRANSLATION_UNAVAILABLE_NOTICE, reason="invalid_response"
-                    ) from exc
-                returned_segments = data.get("translated_segments") if isinstance(data, Mapping) else None
-                if (
-                    isinstance(returned_segments, list)
-                    and len(returned_segments) == len(protected.visible_segments)
-                    and all(isinstance(seg, str) for seg in returned_segments)
-                ):
-                    try:
-                        return TranslationOutcome(
-                            kind=KIND_LLM, text=restore_telegram_html(returned_segments, protected),
-                            to_chinese=to_chinese, markup_used=True,
-                            dictionary_miss=data.get("dictionary_miss") is True,
-                        )
-                    except TelegramHTMLIntegrityError as exc:
-                        raise LLMTranslationError(
-                            TRANSLATION_UNAVAILABLE_NOTICE, reason="html_integrity"
-                        ) from exc
-                plain_text = data.get("text") if isinstance(data, Mapping) else None
-                if isinstance(plain_text, str) and plain_text.strip():
-                    return TranslationOutcome(
-                        kind=data.get("kind", KIND_LLM), text=strip_telegram_html(plain_text),
-                        to_chinese=to_chinese, dictionary_miss=data.get("dictionary_miss") is True,
-                    )
-                raise LLMTranslationError(
-                    TRANSLATION_UNAVAILABLE_NOTICE, reason="html_integrity"
+            while True:
+                outcome = await self.translate_document(
+                    doc,
+                    budget=budget,
+                    progress=progress,
+                    dictionary=allow_dictionary_fallback,
                 )
-            code = _extract_error_code(resp)
-            if fallback_text is not None and code == "llm_budget_exhausted":
-                raise LLMTranslationError(BUDGET_EXHAUSTED_NOTICE, reason=code)
-            if resp.status_code >= 500:
-                code = "upstream"
-            if code != "invalid_request":
-                raise LLMTranslationError(
-                    TRANSLATION_UNAVAILABLE_NOTICE, reason=code
-                )
-
-        plain_source = fallback_text or strip_telegram_html(normalized_html)
-        outcome = await self.translate_text(
-            plain_source,
-            allow_dictionary_fallback=fallback_text is not None,
-            to_chinese=to_chinese,
-            context=context,
-            before_llm_call=before_llm_call,
-            execution_budget=budget,
-        )
-        if outcome.failed:
-            raise LLMTranslationError(
-                outcome.text or TRANSLATION_UNAVAILABLE_NOTICE,
-                reason=outcome.error_code or "upstream",
+                if outcome is not None:
+                    return outcome
+        except (CoreBackendError, LLMTranslationError) as exc:
+            return TranslationOutcome(
+                KIND_ERROR,
+                TRANSLATION_UNAVAILABLE_NOTICE,
+                error_code=exc.code
+                if isinstance(exc, CoreBackendError)
+                else exc.diagnostic.reason,
             )
-        return outcome
+
+    async def translate_document(
+        self,
+        doc: Document,
+        *,
+        budget=None,
+        progress=None,
+        dictionary=False,
+        before_request=None,
+    ) -> TranslationOutcome | None:
+        """Run one stream. Only a productive Core limit permits immediate continuation."""
+        meta = await self.probe_capabilities(execution_budget=budget)
+        if CAP_DOCUMENT not in meta.capabilities:
+            raise CoreBackendError("document_unavailable")
+        if not doc.source:
+            return doc.finish()
+        body = doc.request(dictionary)
+        previous = len(doc.segments)
+
+        async def stream(timeout):
+            if before_request:
+                before_request()
+            doc.used = doc.limit  # No terminal frame means no refund.
+            async with self._client.stream(
+                "POST",
+                "/v1/documents/translations",
+                json=body,
+                timeout=timeout,
+                headers={"Accept": "text/event-stream"},
+            ) as response:
+                if response.status_code in (404, 405):
+                    raise CoreBackendError("document_unavailable")
+                if response.status_code != 200:
+                    await response.aread()
+                    raise CoreBackendError(
+                        "upstream"
+                        if response.status_code >= 500
+                        else _extract_error_code(response)
+                    )
+                async for event, frame in _document_frames(response):
+                    if event == "start":
+                        if frame["direction"] not in (
+                            "en",
+                            "zh",
+                        ) or doc.direction not in (None, frame["direction"]):
+                            raise ValueError("unexpected direction")
+                        doc.direction = frame["direction"]
+                        if progress:
+                            progress.expect(frame["units"])
+                    elif event == "unit":
+                        if before_request:
+                            before_request()
+                        if progress:
+                            await progress.before_llm_call()
+                    elif event == "segment":
+                        doc.segments[frame["start"]] = frame
+                    elif event in ("complete", "error"):
+                        calls = frame["usage"]["model_calls"]
+                        if type(calls) is not int or not 0 <= calls <= doc.limit:
+                            raise ValueError("invalid usage")
+                        doc.used = calls
+                        if event == "error":
+                            code = frame["code"]
+                            raise CoreBackendError(
+                                code
+                                if code in _ALLOWED_UPSTREAM_ERROR_CODES
+                                else "upstream"
+                            )
+                        if frame["status"] == "done":
+                            return doc.finish()
+                        if frame["reason"] == "rate_limited":
+                            self._retry_not_before = max(
+                                self._retry_not_before,
+                                self._clock() + frame.get("retry_after", 0),
+                            )
+                            raise CoreBackendError("rate_limited")
+                        if (
+                            frame["reason"]
+                            in ("unit_limit", "call_limit", "time_limit")
+                            and len(doc.segments) > previous
+                        ):
+                            return None
+                        raise CoreBackendError("invalid_response")
+                raise CoreBackendError("request")
+
+        try:
+            return await self._run_owned_request_with_budget(stream, budget=budget)
+        except httpx.TimeoutException as exc:
+            raise CoreBackendError("timeout") from exc
+        except httpx.HTTPError as exc:
+            raise CoreBackendError("request") from exc
+        except (ValueError, TypeError, IndexError, KeyError, AttributeError) as exc:
+            raise CoreBackendError("invalid_response") from exc
 
     async def check_structure(
         self, segments: Sequence[tuple[str, str]]

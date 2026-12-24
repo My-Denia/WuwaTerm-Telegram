@@ -48,6 +48,7 @@ from typing import TYPE_CHECKING, Awaitable, Callable
 from wuwaterm.logging_utils import redact_id, safe_error_type
 
 if TYPE_CHECKING:
+    from .document import Document
     from .channel_reply_index import ChannelReplyIndex
 
 
@@ -192,6 +193,7 @@ class ChannelTask:
     expires_at: float
     last_reason: str = ""
     lease_id: int | None = None
+    document: Document | None = None  # Process-local only, excluded from _serialize_task.
 
     @property
     def post_key(self) -> tuple[int, int]:
@@ -282,6 +284,7 @@ def _wipe_task(task: ChannelTask, terminal_state: ChannelTaskState) -> None:
     task.state = terminal_state
     task.plain = ""
     task.html = None
+    task.document = None
 
 
 class ChannelTaskQueue:
@@ -967,6 +970,7 @@ class ChannelTaskQueue:
                         redact_id(message_id),
                     )
                     return existing
+                existing.document = None
                 existing.plain = plain
                 existing.html = html
                 existing.is_edit = existing.is_edit or is_edit
@@ -1096,7 +1100,7 @@ class ChannelTaskQueue:
     def cancel_pending(
         self, chat_id: int, message_id: int, *, update_id: int | None = None
     ) -> bool:
-        """Remove a pending (or buffered) task when the post was delivered directly."""
+        """Remove a pending (or buffered) task after delivery or an edit."""
         key = (chat_id, message_id)
         removed = False
         buffered = self._pending_supersede.get(key)
@@ -1163,6 +1167,7 @@ class ChannelTaskQueue:
                 if task.plain or task.html is not None:
                     task.plain = ""
                     task.html = None
+                    task.document = None
                 continue
             self._wipe_and_remove(key, ChannelTaskState.EXPIRED, count_key="expired")
             expired_count += 1

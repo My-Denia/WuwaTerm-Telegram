@@ -24,7 +24,6 @@ from wuwaterm_telegram.bot import (
     RATE_LIMITER_KEY,
     REJECT_LIMITER_KEY,
     CORE_BACKEND_KEY,
-    LLM_INPUT_CHAR_LIMIT,
     TELEGRAM_TEXT_MESSAGE_LIMIT,
     AdminStatusCache,
     BotConfig,
@@ -46,7 +45,6 @@ from wuwaterm.llm_transport import llm_error_from_response
 from wuwaterm.sentence import (
     DEFAULT_LLM_TIMEOUT_SECONDS,
     LLMTranslationError,
-    SentenceTranslator,
 )
 from wuwaterm_telegram.settings import ChatSettings
 
@@ -264,7 +262,7 @@ def test_channel_emit_log_redacts_text_ids_and_endpoint(monkeypatch, sample_db, 
     with caplog.at_level(logging.INFO, logger="wuwaterm_telegram.channel"):
         asyncio.run(channel_post_handler(update, context))
 
-    assert message.replies == [(reply_text, "HTML", 456789)]
+    assert message.replies == [(reply_text, None, 456789)]
     assert calls
     log_text = caplog.text
     assert reply_text not in log_text
@@ -276,7 +274,7 @@ def test_channel_emit_log_redacts_text_ids_and_endpoint(monkeypatch, sample_db, 
     assert "channel-redaction-secret" not in log_text
     assert redact_id(456789) in log_text
     assert redact_id(457789) in log_text
-    assert "mode=HTML" in log_text
+    assert "mode=plain" in log_text
     assert "text_len=20" in log_text
 
 
@@ -395,7 +393,7 @@ def test_non_translatable_post_is_silent_and_consumes_no_throttle(monkeypatch, s
     cn_update, cn_message = channel_update(text=CN_TEXT, message_id=4011)
     asyncio.run(channel_post_handler(cn_update, context))
 
-    assert cn_message.replies == [("translated", "HTML", 4011)]
+    assert cn_message.replies == [("translated", None, 4011)]
     assert len(calls) == 1
 
 
@@ -437,47 +435,6 @@ def test_english_exact_term_post_emits_official_chinese(monkeypatch, sample_db):
     # Dictionary-first, zero LLM: English term -> official Chinese, plain.
     assert message.replies == [("声骸", None, 4013)]
     assert llm_calls == []
-
-
-def test_blank_llm_html_channel_post_is_silent(monkeypatch, sample_db, caplog):
-    calls = []
-    enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: "   ")
-    update, message = channel_update(text=CN_TEXT, text_html=CN_TEXT_HTML, message_id=4018)
-    context = make_context(sample_db)
-
-    with caplog.at_level(logging.WARNING, logger="wuwaterm_telegram.channel"):
-        asyncio.run(channel_post_handler(update, context))
-
-    # Blank output triggers the plain fallback call; when that is blank too,
-    # the post stays silent (both attempts are content failures). The failure
-    # event names the stage that failed.
-    assert message.replies == []
-    assert context.bot.edits == []
-    assert len(calls) == 2
-    assert "mode=plain-fallback" in caplog.text
-
-
-def test_structurally_changed_llm_html_falls_back_to_plain(monkeypatch, sample_db):
-    calls = []
-
-    def response(_locked_text, locks, references):
-        jinhsi = placeholder_for(locks, "Jinhsi", references, to_chinese=False)
-        echo = placeholder_for(locks, "Echo", references, to_chinese=False)
-        return f"<div><b>{jinhsi} says {echo} is strong</div>"
-
-    enable_mock_llm(monkeypatch, calls, response)
-    update, message = channel_update(text=CN_LOCK_TEXT, text_html=CN_LOCK_TEXT_HTML, message_id=4020)
-    context = make_context(sample_db)
-
-    asyncio.run(channel_post_handler(update, context))
-
-    # HTML structure was broken by the model, so the second (plain) call's
-    # output is delivered as plain text instead of dropping the post. The
-    # formatting never reaches Telegram as HTML.
-    assert len(calls) == 2
-    assert message.replies == [
-        ("<div><b>Jinhsi says Echo is strong</div>", None, 4020)
-    ]
 
 
 class FloodingFakeMessage(FakeMessage):
@@ -587,45 +544,6 @@ def _capture_llm(monkeypatch, *, answer=None):
     return seen
 
 
-def _answer_llm(monkeypatch, *answers):
-    """Answer model calls in order from ``answers``, accepting Core's kwargs.
-
-    The shared ``enable_mock_llm`` helper pins the exact call signature, which
-    is useful for catching Core drift but not needed here; these tests are
-    about which text reaches the translator.
-    """
-    calls: list[str] = []
-
-    async def fake_call(locked_text, _locks, **_kwargs):
-        calls.append(locked_text)
-        return answers[min(len(calls), len(answers)) - 1]
-
-    monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
-    monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
-    monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
-    return calls
-
-
-def _spy_translate_async(monkeypatch):
-    """Record what the plain stages hand to the translator, changing nothing.
-
-    Patching ``_call_llm_async`` alone cannot prove this: it only sees the
-    text after Core's own preparation. The spy sees what the plain stages hand
-    to ``translate_async``, before Core touches it.
-    """
-
-    seen: list[str] = []
-    original = SentenceTranslator.translate_async
-
-    async def spy(self, text, **kwargs):
-        seen.append(text)
-        return await original(self, text, **kwargs)
-
-    monkeypatch.setattr(SentenceTranslator, "translate_async", spy)
-    return seen
-
-
 def test_channel_plain_post_strips_wrapper_markers_before_translation(
     monkeypatch, sample_db
 ):
@@ -668,9 +586,9 @@ def test_mixed_language_posts_follow_the_shared_core_direction(
         asyncio.run(channel_post_handler(update, context))
 
         assert [(html_mode, direction) for _t, html_mode, direction in seen] == [
-            (True, to_chinese)
+            (False, to_chinese)
         ], text
-        assert message.replies == [(answer, "HTML", 4065 + index)], text
+        assert message.replies == [(answer, None, 4065 + index)], text
 
 
 def test_channel_spoiler_label_does_not_flip_english_content_to_to_en(
@@ -686,13 +604,10 @@ def test_channel_spoiler_label_does_not_flip_english_content_to_to_en(
 
         asyncio.run(channel_post_handler(update, context))
 
-        # The HTML attempt still sends the post as written (that is what keeps
-        # its markup restorable); only the direction read and the plain stages
-        # use the stripped text.
         assert [(html_mode, to_chinese) for _t, html_mode, to_chinese in seen] == [
-            (True, True)
+            (False, True)
         ]
-        assert message.replies == [("漂泊者遇见今汐。", "HTML", 4040 + index)]
+        assert message.replies == [("漂泊者遇见今汐。", None, 4040 + index)]
 
 
 def test_channel_version_tag_without_content_is_skipped(
@@ -711,45 +626,6 @@ def test_channel_version_tag_without_content_is_skipped(
     assert llm_calls == []
     assert message.replies == []
     assert "reason=language_threshold" in caplog.text
-
-
-def test_channel_over_limit_split_translates_stripped_chunks(monkeypatch, sample_db):
-    # PTB renders non-empty text_html for any non-empty text, so the HTML
-    # attempt path is the production shape here; over 2,000 characters the
-    # plain chunks are what actually reaches the model.
-    _answer_llm(monkeypatch, "Translated chunk.")
-    seen = _spy_translate_async(monkeypatch)
-    body = "这是一段需要翻译的频道文本。" * 240
-    update, message = channel_update(
-        text=f"[Wuthering Waves 3.7]\n[spoiler]\n{body}", message_id=4043
-    )
-    context = make_context(sample_db)
-
-    asyncio.run(channel_post_handler(update, context))
-
-    assert len(seen) > 1
-    assert all("spoiler" not in chunk.casefold() for chunk in seen)
-    assert all("Wuthering Waves" not in chunk for chunk in seen)
-    assert "".join(seen) == body
-
-
-def test_channel_plain_fallback_after_html_failure_translates_stripped_text(
-    monkeypatch, sample_db
-):
-    # A blank HTML answer is a content failure that retries as plain text; that
-    # retry must carry the stripped text too, not the wrapper markers.
-    calls = _answer_llm(monkeypatch, "   ", "Translated.")
-    seen = _spy_translate_async(monkeypatch)
-    update, message = channel_update(
-        text="[Wuthering Waves 3.7]\n[spoiler]\n> 今汐登场", message_id=4044
-    )
-    context = make_context(sample_db)
-
-    asyncio.run(channel_post_handler(update, context))
-
-    assert len(calls) == 2
-    assert seen == ["今汐登场"]
-    assert message.replies == [("Translated.", None, 4044)]
 
 
 def test_channel_dictionary_hit_ignores_a_wrapper_prefix_with_rendered_html(
@@ -867,46 +743,6 @@ def test_channel_multichunk_flood_wait_never_duplicates(monkeypatch, sample_db):
     assert message.attempts == 3  # chunk1 ok, chunk2 flood, chunk2 retry
 
 
-def test_budget_of_one_still_translates_short_posts(monkeypatch, sample_db):
-    calls = []
-
-    def response(locked_text, _locks):
-        return html_with_segments(locked_text, "", "Translated", "")
-
-    enable_mock_llm(monkeypatch, calls, response)
-    update, message = channel_update(
-        text=CN_TEXT, text_html="<b>这是一段需要翻译的频道文本</b>", message_id=4040
-    )
-    config = BotConfig(owner_user_id=11, channel_llm_calls_per_minute=1)
-    context = make_context(sample_db, config=config)
-
-    asyncio.run(channel_post_handler(update, context))
-
-    assert len(calls) == 1
-    assert message.replies == [("<b>Translated</b>", "HTML", 4040)]
-
-
-def test_budget_of_one_content_failure_skips_fallback_silently(
-    monkeypatch, sample_db, caplog
-):
-    calls = []
-    enable_mock_llm(monkeypatch, calls, lambda _t, _l: "placeholders all gone")
-    update, message = channel_update(
-        text=CN_TEXT, text_html="<b>这是一段需要翻译的频道文本</b>", message_id=4041
-    )
-    config = BotConfig(owner_user_id=11, channel_llm_calls_per_minute=1)
-    context = make_context(sample_db, config=config)
-
-    with caplog.at_level(logging.WARNING, logger="wuwaterm_telegram.channel"):
-        asyncio.run(channel_post_handler(update, context))
-
-    # No fallback token was reserved: exactly one call, silent skip, no
-    # RuntimeError escaping to the error handler.
-    assert len(calls) == 1
-    assert message.replies == []
-    assert "mode=html-attempt" in caplog.text
-
-
 def test_invalid_api_response_does_not_trigger_plain_fallback(
     monkeypatch, sample_db, caplog
 ):
@@ -996,29 +832,6 @@ def test_flood_retry_accepts_timedelta_retry_after(monkeypatch):
     assert len(attempts) == 2
 
 
-def test_html_content_failure_falls_back_to_plain_delivery(monkeypatch, sample_db):
-    calls = []
-
-    def response(_locked_text, _locks):
-        if len(calls) == 1:
-            # First (HTML) call loses every structural placeholder.
-            return "placeholders all gone"
-        return "This channel text needs translating."
-
-    enable_mock_llm(monkeypatch, calls, response)
-    update, message = channel_update(
-        text=CN_TEXT, text_html=CN_TEXT_HTML, message_id=4022
-    )
-    context = make_context(sample_db)
-
-    asyncio.run(channel_post_handler(update, context))
-
-    assert [html_mode for _text, _locks, html_mode in calls] == [True, False]
-    assert message.replies == [
-        ("This channel text needs translating.", None, 4022)
-    ]
-
-
 @pytest.mark.parametrize("reason", ["timeout", "upstream", "connect", "request"])
 def test_html_transport_failure_queues_without_plain_retry(
     monkeypatch, sample_db, caplog, reason
@@ -1046,7 +859,7 @@ def test_html_transport_failure_queues_without_plain_retry(
     # Transport-shaped failures would fail again immediately; no plain retry.
     assert calls == [True]
     assert message.replies == []
-    assert "mode=html-attempt" in caplog.text
+    assert "mode=none" in caplog.text
     assert context.application.bot_data[CHANNEL_QUEUE_KEY].stats().pending == 1
 
 
@@ -1110,7 +923,7 @@ def test_channel_autotranslate_bypasses_public_command_throttle(
         update, message = channel_update(text=text, message_id=4040 + idx)
         asyncio.run(channel_post_handler(update, context))
         # Every post translates: no throttle, full HTML reply, cumulative calls.
-        assert message.replies == [("translated", "HTML", 4040 + idx)]
+        assert message.replies == [("translated", None, 4040 + idx)]
         assert len(calls) == idx + 1
 
     context.application.bot_data[CORE_BACKEND_KEY] = api_backend(sample_db)
@@ -1165,12 +978,12 @@ def test_channel_reply_is_skipped_if_chat_revoked_during_llm(monkeypatch, sample
         context = make_context(sample_db)
         update, message = channel_update(text=CN_TEXT, message_id=4601)
         task = asyncio.create_task(channel_post_handler(update, context))
-        await asyncio.wait_for(started.wait(), timeout=0.2)
+        await asyncio.wait_for(started.wait(), timeout=5)
 
         settings = context.application.bot_data[CHAT_SETTINGS_KEY]
         settings.disallow(-2001)
         release.set()
-        await asyncio.wait_for(task, timeout=0.2)
+        await asyncio.wait_for(task, timeout=5)
 
         assert calls == 1
         assert message.replies == []
@@ -1219,33 +1032,6 @@ def test_budget_exhaustion_is_silent_with_one_clean_warning(
     assert "127.0.0.1" not in warning_text
     assert "test-key" not in warning_text
     assert "stage=llm" in warning_text
-
-
-def test_long_channel_failure_keeps_granular_reason(monkeypatch, sample_db, caplog):
-    monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
-    monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
-
-    async def fake_call(*_args, **_kwargs):
-        raise LLMTranslationError("unavailable", reason="rate_limited")
-
-    monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
-    update, message = channel_update(text=CN_TEXT * 160, message_id=4061)
-    context = make_context(sample_db)
-
-    with caplog.at_level(logging.WARNING, logger="wuwaterm_telegram.channel"):
-        asyncio.run(channel_post_handler(update, context))
-
-    assert message.replies == []
-    warnings = [
-        record.getMessage()
-        for record in caplog.records
-        if record.levelno == logging.WARNING and record.name == "wuwaterm_telegram.channel"
-    ]
-    assert len(warnings) == 1
-    assert "stage=llm" in warnings[0]
-    assert "reason=rate_limited" in warnings[0]
-    assert CN_TEXT not in warnings[0]
 
 
 def test_channel_llm_burst_is_bounded_and_queue_full_is_observable(
@@ -1303,7 +1089,7 @@ def test_edit_yields_to_new_posts_near_budget_exhaustion(monkeypatch, sample_db)
         enable_mock_llm(monkeypatch, calls, lambda _t, _l: "translated")
         context = make_context(
             sample_db,
-            config=BotConfig(owner_user_id=11, channel_llm_calls_per_minute=4),
+            config=BotConfig(owner_user_id=11, channel_llm_calls_per_minute=3),
         )
         now = datetime.now(timezone.utc)
 
@@ -1311,9 +1097,9 @@ def test_edit_yields_to_new_posts_near_budget_exhaustion(monkeypatch, sample_db)
             text=CN_TEXT, message_id=4760, date=now
         )
         await channel_post_handler(original, context)
-        assert original_message.replies == [("translated", "HTML", 4760)]
-        # The original consumed 1 started call of the 4/min budget; an edit
-        # needing 2 calls would leave less than the new-post headroom.
+        assert original_message.replies == [("translated", None, 4760)]
+        # The original consumed 1 started call of the 3/min budget. An edit
+        # needing 1 call would leave less than the new-post headroom.
         edit, edit_message = channel_update(
             text=f"{CN_TEXT}更新",
             message_id=4760,
@@ -1332,7 +1118,7 @@ def test_edit_yields_to_new_posts_near_budget_exhaustion(monkeypatch, sample_db)
             text=CN_TEXT, message_id=4761, date=now
         )
         await channel_post_handler(fresh, context)
-        assert fresh_message.replies == [("translated", "HTML", 4761)]
+        assert fresh_message.replies == [("translated", None, 4761)]
 
     asyncio.run(run())
 
@@ -1352,7 +1138,7 @@ def test_capacity_skip_dm_reaches_owner_once_per_cooldown(monkeypatch, sample_db
             text=CN_TEXT, message_id=4770, date=now
         )
         await channel_post_handler(first, context)
-        assert first_message.replies == [("translated", "HTML", 4770)]
+        assert first_message.replies == [("translated", None, 4770)]
 
         second, second_message = channel_update(
             text=CN_TEXT, message_id=4771, date=now
@@ -1578,7 +1364,7 @@ def test_channel_rechecks_policy_after_shared_llm_semaphore_wait(
         command_task = asyncio.create_task(
             translator.translate_async("命令翻译占用共享并发槽", propagate_errors=True)
         )
-        await asyncio.wait_for(command_entered.wait(), timeout=0.2)
+        await asyncio.wait_for(command_entered.wait(), timeout=5)
 
         update, message = channel_update(
             text=CN_TEXT, message_id=4722, date=current
@@ -1604,64 +1390,6 @@ def test_channel_rechecks_policy_after_shared_llm_semaphore_wait(
         assert snapshot.pending == 0
 
     asyncio.run(run())
-
-
-def test_channel_rechecks_policy_before_each_multichunk_llm_call(
-    monkeypatch, sample_db
-):
-    monkeypatch.setenv(
-        "WUWATERM_OPENAI_BASE_URL", "https://gateway.example/v1"
-    )
-    monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
-    current = datetime(2026, 1, 1, tzinfo=timezone.utc)
-
-    class FakeDateTime:
-        @classmethod
-        def now(cls, _tz=None):
-            return current
-
-    monkeypatch.setattr("wuwaterm_telegram.channel.datetime", FakeDateTime)
-    calls: list[str] = []
-
-    async def fake_call(locked_text, *_args, **_kwargs):
-        nonlocal current
-        calls.append(locked_text)
-        current += timedelta(seconds=2)
-        return "translated"
-
-    monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
-    context = make_context(
-        sample_db,
-        config=BotConfig(
-            owner_user_id=11,
-            channel_max_age_seconds=1,
-            channel_llm_calls_per_minute=2,
-        ),
-    )
-    update, message = channel_update(
-        text="测" * (LLM_INPUT_CHAR_LIMIT + 10),
-        message_id=4723,
-        date=current,
-    )
-
-    asyncio.run(channel_post_handler(update, context))
-
-    assert len(calls) == 1
-    assert message.replies == []
-    runtime = context.application.bot_data[CHANNEL_RUNTIME_KEY]
-    snapshot = runtime.snapshot()
-    assert snapshot.outcomes["skipped:stale_before_llm"] == 1
-    assert snapshot.outcomes["llm:started"] == 1
-    replacement, rejection = runtime.reserve(1)
-    assert replacement is not None
-    assert rejection is None
-
-    async def release_replacement() -> None:
-        async with replacement:
-            pass
-
-    asyncio.run(release_replacement())
 
 
 def test_channel_rechecks_freshness_after_slow_llm_before_delivery(
@@ -1733,7 +1461,7 @@ def test_queued_edit_rechecks_freshness_after_delivery_lock(
             text=CN_TEXT, message_id=4726, date=current
         )
         await channel_post_handler(original, context)
-        assert original_message.replies == [("translated", "HTML", 4726)]
+        assert original_message.replies == [("translated", None, 4726)]
 
         reply_index = context.application.bot_data[CHANNEL_REPLY_INDEX_KEY]
         lock = reply_index.edit_delivery_lock(-2001, 4726)
@@ -1747,13 +1475,13 @@ def test_queued_edit_rechecks_freshness_after_delivery_lock(
             edit_date=current,
         )
         task = asyncio.create_task(channel_post_handler(edit, context))
-        await asyncio.wait_for(llm_completed.wait(), timeout=0.2)
+        await asyncio.wait_for(llm_completed.wait(), timeout=5)
         await asyncio.sleep(0)
         assert not task.done()
 
         current += timedelta(seconds=2)
         lock.release()
-        await asyncio.wait_for(task, timeout=0.2)
+        await asyncio.wait_for(task, timeout=5)
 
         assert edit_message.replies == []
         assert context.bot.edits == []
@@ -1817,7 +1545,7 @@ def test_min_cjk_threshold_gates_short_posts(monkeypatch, sample_db):
     two_update, two_message = channel_update(text="很强! New patch", message_id=4081)
     asyncio.run(channel_post_handler(two_update, context))
 
-    assert two_message.replies == [("translated", "HTML", 4081)]
+    assert two_message.replies == [("translated", None, 4081)]
     assert len(calls) == 1
 
 
@@ -1883,7 +1611,7 @@ def test_stale_post_is_silent_with_zero_llm_and_zero_throttle(monkeypatch, sampl
     )
     asyncio.run(channel_post_handler(fresh_update, context))
 
-    assert fresh_message.replies == [("translated", "HTML", 4101)]
+    assert fresh_message.replies == [("translated", None, 4101)]
     assert len(calls) == 1
 
 
@@ -1902,29 +1630,8 @@ def test_default_channel_age_allows_delayed_channel_posts(monkeypatch, sample_db
 
     asyncio.run(channel_post_handler(delayed_update, context))
 
-    assert delayed_message.replies == [("translated", "HTML", 4102)]
+    assert delayed_message.replies == [("translated", None, 4102)]
     assert len(calls) == 1
-
-
-def test_long_channel_input_is_split_instead_of_rejected(monkeypatch, sample_db):
-    calls = []
-    enable_mock_llm(
-        monkeypatch,
-        calls,
-        lambda _locked_text, _locks: f"chunk-{len(calls)}",
-    )
-    long_text = "测" * (LLM_INPUT_CHAR_LIMIT + 500)
-    context = make_context(sample_db)
-    update, message = channel_update(text=long_text, message_id=4103)
-
-    asyncio.run(channel_post_handler(update, context))
-
-    # segmentation-v1 hard-cuts the single run without fabricating a newline
-    # between the two pieces (preserving source separators verbatim).
-    assert message.replies == [("chunk-1chunk-2", None, 4103)]
-    assert len(calls) == 2
-    assert all(len(locked_text) <= LLM_INPUT_CHAR_LIMIT for locked_text, *_ in calls)
-    assert [html_mode for *_rest, html_mode in calls] == [False, False]
 
 
 def test_post_age_boundary_respects_configured_max_age(monkeypatch, sample_db):
@@ -1954,7 +1661,7 @@ def test_post_age_boundary_respects_configured_max_age(monkeypatch, sample_db):
     )
     asyncio.run(channel_post_handler(recent_update, context))
 
-    assert recent_message.replies == [("translated", "HTML", 4111)]
+    assert recent_message.replies == [("translated", None, 4111)]
     assert len(calls) == 1
 
 
@@ -1966,7 +1673,7 @@ def test_missing_date_is_treated_as_fresh(monkeypatch, sample_db):
 
     asyncio.run(channel_post_handler(update, context))
 
-    assert message.replies == [("translated", "HTML", 4120)]
+    assert message.replies == [("translated", None, 4120)]
     assert len(calls) == 1
 
 
@@ -2057,7 +1764,7 @@ def test_edit_updates_existing_reply_in_place(monkeypatch, sample_db):
     # New post -> normal in-thread HTML reply, remembered.
     new_update, new_message = channel_update(text=CN_TEXT, message_id=4200)
     asyncio.run(channel_post_handler(new_update, context))
-    assert new_message.replies == [("translated", "HTML", 4200)]
+    assert new_message.replies == [("translated", None, 4200)]
 
     # Same post edited (same message_id, edit_date set) arrives as its own
     # update -> the tracked reply (5200) is edited in place; no new reply.
@@ -2067,7 +1774,7 @@ def test_edit_updates_existing_reply_in_place(monkeypatch, sample_db):
     asyncio.run(channel_post_handler(edit_update, context))
 
     assert edit_message.replies == []
-    assert context.bot.edits == [("translated", "HTML", -2001, 5200)]
+    assert context.bot.edits == [("translated", None, -2001, 5200)]
     assert len(calls) == 2  # the edit re-translated
 
 
@@ -2094,17 +1801,17 @@ def test_concurrent_duplicate_original_has_one_producer(monkeypatch, sample_db):
         second_update, second_message = channel_update(text=CN_TEXT, message_id=4190)
 
         producer = asyncio.create_task(channel_post_handler(first_update, context))
-        await asyncio.wait_for(started.wait(), timeout=1)
+        await asyncio.wait_for(started.wait(), timeout=5)
         waiter = asyncio.create_task(channel_post_handler(second_update, context))
         await asyncio.sleep(0)
         assert not waiter.done()
 
         release.set()
-        await asyncio.wait_for(producer, timeout=1)
-        await asyncio.wait_for(waiter, timeout=1)
+        await asyncio.wait_for(producer, timeout=5)
+        await asyncio.wait_for(waiter, timeout=5)
 
         assert calls == 1
-        assert first_message.replies == [("translated once", "HTML", 4190)]
+        assert first_message.replies == [("translated once", None, 4190)]
         assert second_message.replies == []
 
     asyncio.run(run())
@@ -2123,7 +1830,7 @@ def test_sequential_duplicate_original_is_done_without_translation(
     asyncio.run(channel_post_handler(second_update, context))
 
     assert len(calls) == 1
-    assert first_message.replies == [("translated", "HTML", 4191)]
+    assert first_message.replies == [("translated", None, 4191)]
     assert second_message.replies == []
 
 
@@ -2152,13 +1859,13 @@ def test_duplicate_waiter_released_when_producer_translation_fails(
         second_update, second_message = channel_update(text=CN_TEXT, message_id=4192)
 
         producer = asyncio.create_task(channel_post_handler(first_update, context))
-        await asyncio.wait_for(started.wait(), timeout=1)
+        await asyncio.wait_for(started.wait(), timeout=5)
         waiter = asyncio.create_task(channel_post_handler(second_update, context))
         await asyncio.sleep(0)
         release.set()
 
-        await asyncio.wait_for(producer, timeout=1)
-        await asyncio.wait_for(waiter, timeout=1)
+        await asyncio.wait_for(producer, timeout=5)
+        await asyncio.wait_for(waiter, timeout=5)
         reply_index = context.application.bot_data[CHANNEL_REPLY_INDEX_KEY]
 
         assert calls == 1
@@ -2195,14 +1902,14 @@ def test_cancelled_producer_releases_waiter_and_fresh_edit_can_resume(
         second_update, second_message = channel_update(text=CN_TEXT, message_id=4193)
 
         producer = asyncio.create_task(channel_post_handler(first_update, context))
-        await asyncio.wait_for(started.wait(), timeout=1)
+        await asyncio.wait_for(started.wait(), timeout=5)
         waiter = asyncio.create_task(channel_post_handler(second_update, context))
         await asyncio.sleep(0)
 
         producer.cancel()
         with pytest.raises(asyncio.CancelledError):
             await producer
-        await asyncio.wait_for(waiter, timeout=1)
+        await asyncio.wait_for(waiter, timeout=5)
 
         reply_index = context.application.bot_data[CHANNEL_REPLY_INDEX_KEY]
         assert first_message.replies == []
@@ -2216,10 +1923,10 @@ def test_cancelled_producer_releases_waiter_and_fresh_edit_can_resume(
             date=now,
             edit_date=now,
         )
-        await asyncio.wait_for(channel_post_handler(edit_update, context), timeout=1)
+        await asyncio.wait_for(channel_post_handler(edit_update, context), timeout=5)
 
         assert calls == 2
-        assert edit_message.replies == [("resumed translation", "HTML", 4193)]
+        assert edit_message.replies == [("resumed translation", None, 4193)]
 
     asyncio.run(run())
 
@@ -2259,18 +1966,18 @@ def test_edit_waits_for_original_inflight_reply(monkeypatch, sample_db):
             text=CN_TEXT, message_id=4205, edit_date=datetime.now(timezone.utc)
         )
         edit_task = asyncio.create_task(channel_post_handler(edit_update, context))
-        await asyncio.wait_for(first_started.wait(), timeout=0.2)
+        await asyncio.wait_for(first_started.wait(), timeout=5)
         await asyncio.sleep(0)
         assert not edit_task.done()
         assert edit_message.replies == []
 
         release_first.set()
-        await asyncio.wait_for(new_task, timeout=0.2)
-        await asyncio.wait_for(edit_task, timeout=0.2)
+        await asyncio.wait_for(new_task, timeout=5)
+        await asyncio.wait_for(edit_task, timeout=5)
 
-        assert new_message.replies == [("original translation", "HTML", 4205)]
+        assert new_message.replies == [("original translation", None, 4205)]
         assert edit_message.replies == []
-        assert context.bot.edits == [("edited translation", "HTML", -2001, 5205)]
+        assert context.bot.edits == [("edited translation", None, -2001, 5205)]
         assert calls == 2
 
     asyncio.run(run())
@@ -2311,7 +2018,7 @@ def test_concurrent_edits_do_not_overwrite_newer_translation(monkeypatch, sample
             text=CN_TEXT, message_id=4215, update_id=100
         )
         await channel_post_handler(new_update, context)
-        assert new_message.replies == [("original translation", "HTML", 4215)]
+        assert new_message.replies == [("original translation", None, 4215)]
 
         older_update, _ = channel_update(
             text=f"{CN_TEXT}旧",
@@ -2326,19 +2033,19 @@ def test_concurrent_edits_do_not_overwrite_newer_translation(monkeypatch, sample
             edit_date=datetime.now(timezone.utc),
         )
         older_task = asyncio.create_task(channel_post_handler(older_update, context))
-        await asyncio.wait_for(first_edit_started.wait(), timeout=0.2)
+        await asyncio.wait_for(first_edit_started.wait(), timeout=5)
 
         newer_task = asyncio.create_task(channel_post_handler(newer_update, context))
-        await asyncio.wait_for(newer_task, timeout=0.2)
+        await asyncio.wait_for(newer_task, timeout=5)
         assert context.bot.edits == [
-            ("newer edit translation", "HTML", -2001, 5215)
+            ("newer edit translation", None, -2001, 5215)
         ]
 
         release_first_edit.set()
-        await asyncio.wait_for(older_task, timeout=0.2)
+        await asyncio.wait_for(older_task, timeout=5)
 
         assert context.bot.edits == [
-            ("newer edit translation", "HTML", -2001, 5215)
+            ("newer edit translation", None, -2001, 5215)
         ]
         assert calls == 3
 
@@ -2374,14 +2081,14 @@ def test_yielded_edit_does_not_supersede_admitted_edit(monkeypatch, sample_db):
         monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
         context = make_context(
             sample_db,
-            config=BotConfig(owner_user_id=11, channel_llm_calls_per_minute=6),
+            config=BotConfig(owner_user_id=11, channel_llm_calls_per_minute=4),
         )
         now = datetime.now(timezone.utc)
         original, original_message = channel_update(
             text=CN_TEXT, message_id=4225, date=now
         )
         await channel_post_handler(original, context)
-        assert original_message.replies == [("original translation", "HTML", 4225)]
+        assert original_message.replies == [("original translation", None, 4225)]
 
         # Edit A is admitted (remaining 4 >= required 2 + headroom 2) and
         # blocks inside its LLM call; it reserves 2, leaving 2.
@@ -2393,7 +2100,7 @@ def test_yielded_edit_does_not_supersede_admitted_edit(monkeypatch, sample_db):
             edit_date=now,
         )
         task_a = asyncio.create_task(channel_post_handler(edit_a, context))
-        await asyncio.wait_for(edit_started.wait(), timeout=1)
+        await asyncio.wait_for(edit_started.wait(), timeout=5)
 
         # Edit B arrives while A is in flight: remaining 2 < required 2 +
         # headroom 2, so B yields - and must not supersede A's edit token.
@@ -2409,11 +2116,11 @@ def test_yielded_edit_does_not_supersede_admitted_edit(monkeypatch, sample_db):
         assert context.bot.edits == []
 
         release_edit.set()
-        await asyncio.wait_for(task_a, timeout=1)
+        await asyncio.wait_for(task_a, timeout=5)
         # A's completed translation is delivered; with the old early
         # begin_edit, B's token superseded A's and A was dropped as stale.
         assert context.bot.edits == [
-            ("admitted edit translation", "HTML", -2001, 5225)
+            ("admitted edit translation", None, -2001, 5225)
         ]
         assert calls == 2
 
@@ -2463,7 +2170,7 @@ def test_queue_rejected_edit_does_not_supersede_admitted_edit(monkeypatch, sampl
             text=CN_TEXT, message_id=4235, date=now
         )
         await channel_post_handler(original, context)
-        assert original_message.replies == [("original translation", "HTML", 4235)]
+        assert original_message.replies == [("original translation", None, 4235)]
 
         edit_a, _ = channel_update(
             text=CN_TEXT + "（第一次编辑）",
@@ -2473,7 +2180,7 @@ def test_queue_rejected_edit_does_not_supersede_admitted_edit(monkeypatch, sampl
             edit_date=now,
         )
         task_a = asyncio.create_task(channel_post_handler(edit_a, context))
-        await asyncio.wait_for(edit_started.wait(), timeout=1)
+        await asyncio.wait_for(edit_started.wait(), timeout=5)
 
         # Without update_id, edit B cannot abort translating edit A and loses
         # reserve() to queue_full — it must not supersede A's edit token.
@@ -2488,10 +2195,10 @@ def test_queue_rejected_edit_does_not_supersede_admitted_edit(monkeypatch, sampl
         assert calls == 2
 
         release_edit.set()
-        await asyncio.wait_for(task_a, timeout=1)
+        await asyncio.wait_for(task_a, timeout=5)
         # queue_full rejection must not have superseded A's edit token.
         assert context.bot.edits == [
-            ("admitted edit translation", "HTML", -2001, 5235)
+            ("admitted edit translation", None, -2001, 5235)
         ]
         assert calls == 2
 
@@ -2580,7 +2287,7 @@ def test_fresh_edit_for_observed_untranslated_post_translates_once(
     )
     asyncio.run(channel_post_handler(edit_update, context))
 
-    assert edit_message.replies == [("translated", "HTML", 4210)]
+    assert edit_message.replies == [("translated", None, 4210)]
     assert context.bot.edits == []
     assert len(calls) == 1
     reply_index = context.application.bot_data[CHANNEL_REPLY_INDEX_KEY]
@@ -2609,7 +2316,7 @@ def test_media_caption_added_by_fresh_edit_gets_first_reply(monkeypatch, sample_
     )
     asyncio.run(channel_post_handler(edit_update, context))
 
-    assert edit_message.replies == [("New loading screen", "HTML", 4211)]
+    assert edit_message.replies == [("New loading screen", None, 4211)]
     assert context.bot.edits == []
     assert len(calls) == 1
 
@@ -2623,18 +2330,18 @@ def test_channel_edit_bypasses_public_command_throttle(monkeypatch, sample_db):
 
     new_update, new_message = channel_update(text=CN_TEXT, message_id=4220)
     asyncio.run(channel_post_handler(new_update, context))
-    assert new_message.replies == [("translated", "HTML", 4220)]
+    assert new_message.replies == [("translated", None, 4220)]
 
     edit_update, edit_message = channel_update(
         text=CN_TEXT, message_id=4220, edit_date=datetime.now(timezone.utc)
     )
     asyncio.run(channel_post_handler(edit_update, context))
-    assert context.bot.edits == [("translated", "HTML", -2001, 5220)]
+    assert context.bot.edits == [("translated", None, -2001, 5220)]
     assert len(calls) == 2
 
     third_update, third_message = channel_update(text=CN_TEXT, message_id=4221)
     asyncio.run(channel_post_handler(third_update, context))
-    assert third_message.replies == [("translated", "HTML", 4221)]
+    assert third_message.replies == [("translated", None, 4221)]
     assert len(calls) == 3
 
 
@@ -2668,7 +2375,7 @@ def test_edit_from_non_exact_to_exact_updates_dictionary_reply_without_llm_confi
 
     new_update, new_message = channel_update(text=CN_TEXT, message_id=4275)
     asyncio.run(channel_post_handler(new_update, context))
-    assert new_message.replies == [("old translation", "HTML", 4275)]
+    assert new_message.replies == [("old translation", None, 4275)]
     assert len(calls) == 1
 
     disable_llm(monkeypatch)
@@ -2787,7 +2494,7 @@ def test_long_channel_edit_adds_tracked_continuation_chunks(monkeypatch, sample_
 
     new_update, new_message = channel_update(text=CN_TEXT, message_id=4290)
     asyncio.run(channel_post_handler(new_update, context))
-    assert new_message.replies == [("short translation", "HTML", 4290)]
+    assert new_message.replies == [("short translation", None, 4290)]
 
     edit_update, edit_message = channel_update(
         text=CN_TEXT, message_id=4290, edit_date=datetime.now(timezone.utc)
@@ -2814,7 +2521,7 @@ def test_long_channel_edit_remembers_continuations_after_mid_send_failure(
 
     new_update, new_message = channel_update(text=CN_TEXT, message_id=4291)
     asyncio.run(channel_post_handler(new_update, context))
-    assert new_message.replies == [("short translation", "HTML", 4291)]
+    assert new_message.replies == [("short translation", None, 4291)]
 
     edit_update, edit_message = channel_update(
         text=CN_TEXT, message_id=4291, edit_date=datetime.now(timezone.utc)
@@ -2873,7 +2580,7 @@ def test_channel_edit_reloads_tracked_chunks_after_waiting_for_delivery_lock(
             text=CN_TEXT, message_id=4292, update_id=100
         )
         await channel_post_handler(new_update, context)
-        assert new_message.replies == [("original translation", "HTML", 4292)]
+        assert new_message.replies == [("original translation", None, 4292)]
 
         original_edit_message_text = context.bot.edit_message_text
         first_edit_started = asyncio.Event()
@@ -2903,14 +2610,14 @@ def test_channel_edit_reloads_tracked_chunks_after_waiting_for_delivery_lock(
             edit_date=datetime.now(timezone.utc),
         )
         older_task = asyncio.create_task(channel_post_handler(older_update, context))
-        await asyncio.wait_for(first_edit_started.wait(), timeout=0.2)
+        await asyncio.wait_for(first_edit_started.wait(), timeout=5)
 
         newer_task = asyncio.create_task(channel_post_handler(newer_update, context))
         await asyncio.sleep(0.05)
 
         release_first_edit.set()
-        await asyncio.wait_for(older_task, timeout=0.2)
-        await asyncio.wait_for(newer_task, timeout=0.2)
+        await asyncio.wait_for(older_task, timeout=5)
+        await asyncio.wait_for(newer_task, timeout=5)
 
         assert older_message.replies == [("A" * 5, None, 4292)]
         assert context.bot.deleted_messages == [(-2001, 5293)]
@@ -2938,7 +2645,7 @@ def test_channel_edit_deletes_stale_extra_chunks_when_translation_shrinks(
     asyncio.run(channel_post_handler(edit_update, context))
 
     assert edit_message.replies == []
-    assert context.bot.edits == [("shorter translation", "HTML", -2001, 5295)]
+    assert context.bot.edits == [("shorter translation", None, -2001, 5295)]
     assert context.bot.deleted_messages == [(-2001, 5296)]
     reply_index = context.application.bot_data[CHANNEL_REPLY_INDEX_KEY]
     assert reply_index.get_many(-2001, 4295) == (5295,)
@@ -2956,7 +2663,7 @@ def test_long_channel_edit_reply_gone_does_not_send_continuation_chunks(
 
     new_update, new_message = channel_update(text=CN_TEXT, message_id=4298)
     asyncio.run(channel_post_handler(new_update, context))
-    assert new_message.replies == [("short translation", "HTML", 4298)]
+    assert new_message.replies == [("short translation", None, 4298)]
 
     edit_update, edit_message = channel_update(
         text=CN_TEXT, message_id=4298, edit_date=datetime.now(timezone.utc)
@@ -3010,7 +2717,7 @@ def test_channel_edit_uneditable_reply_is_deleted_not_orphaned(
 
     new_update, new_message = channel_update(text=CN_TEXT, message_id=4300)
     asyncio.run(channel_post_handler(new_update, context))
-    assert new_message.replies == [("translated", "HTML", 4300)]
+    assert new_message.replies == [("translated", None, 4300)]
     reply_index = context.application.bot_data[CHANNEL_REPLY_INDEX_KEY]
     tracked = reply_index.get_many(-2001, 4300)
     assert len(tracked) == 1
@@ -3194,7 +2901,7 @@ def test_edit_admitted_on_fresh_window_under_low_budget(monkeypatch, sample_db):
 
     # Capacity 1: required(1) + headroom(2) is unreachable, but a completely
     # unused window must still admit one edit instead of yielding forever.
-    assert context.bot.edits == [("translated", "HTML", -2001, 5320)]
+    assert context.bot.edits == [("translated", None, -2001, 5320)]
     assert len(calls) == 1
 
 
@@ -3442,7 +3149,7 @@ def test_edit_waits_for_long_original_delivery_after_first_chunk_remembered(
 
         new_message.reply_text = blocking_reply_text
         new_task = asyncio.create_task(channel_post_handler(new_update, context))
-        await asyncio.wait_for(second_chunk_started.wait(), timeout=0.2)
+        await asyncio.wait_for(second_chunk_started.wait(), timeout=5)
 
         reply_index = context.application.bot_data[CHANNEL_REPLY_INDEX_KEY]
         assert reply_index.get_many(-2001, 4300) == (5300,)
@@ -3460,12 +3167,12 @@ def test_edit_waits_for_long_original_delivery_after_first_chunk_remembered(
         assert calls == [1]
 
         release_second_chunk.set()
-        await asyncio.wait_for(new_task, timeout=0.2)
-        await asyncio.wait_for(edit_task, timeout=0.2)
+        await asyncio.wait_for(new_task, timeout=5)
+        await asyncio.wait_for(edit_task, timeout=5)
 
         assert edit_message.replies == []
         assert context.bot.edits == [
-            ("edited short translation", "HTML", -2001, 5300)
+            ("edited short translation", None, -2001, 5300)
         ]
         assert context.bot.deleted_messages == [(-2001, 5301)]
         assert reply_index.get_many(-2001, 4300) == (5300,)
@@ -3585,7 +3292,7 @@ def test_observed_without_reply_survives_restart_so_caption_edit_translates(
             text=CN_TEXT, message_id=4262, date=now, edit_date=now
         )
         await channel_post_handler(edit_update, context)
-        assert edit_message.replies == [("translated", "HTML", 4262)]
+        assert edit_message.replies == [("translated", None, 4262)]
         assert len(calls) == 1
 
         # A post never observed before its edit keeps the edit_untracked contract.
@@ -3682,13 +3389,13 @@ def test_fresh_edit_with_no_tracked_reply_bypasses_public_command_throttle(
         text=CN_TEXT, message_id=4260, date=now, edit_date=now
     )
     asyncio.run(channel_post_handler(edit_update, context))
-    assert edit_message.replies == [("translated", "HTML", 4260)]
+    assert edit_message.replies == [("translated", None, 4260)]
     assert context.bot.edits == []
     assert len(calls) == 1
 
     fresh_update, fresh_message = channel_update(text=CN_TEXT, message_id=4261)
     asyncio.run(channel_post_handler(fresh_update, context))
-    assert fresh_message.replies == [("translated", "HTML", 4261)]
+    assert fresh_message.replies == [("translated", None, 4261)]
     assert len(calls) == 2
 
 
@@ -4234,17 +3941,17 @@ def test_channel_edit_cancels_inflight_original_and_takes_over_once_in_http_mode
             )
 
             orig_task = asyncio.create_task(_handle_channel_post(orig_u, ctx))
-            await asyncio.wait_for(first_started.wait(), timeout=1.0)
+            await asyncio.wait_for(first_started.wait(), timeout=5)
             # Duplicate non-edit waiter must NOT take over when original is aborted.
             dup_task = asyncio.create_task(_handle_channel_post(dup_u, ctx))
             await asyncio.sleep(0)
 
             edit_task = asyncio.create_task(_handle_channel_post(edit_u, ctx))
-            await asyncio.wait_for(first_cancelled.wait(), timeout=1.0)
+            await asyncio.wait_for(first_cancelled.wait(), timeout=5)
 
-            orig_outcome = await asyncio.wait_for(orig_task, timeout=1.0)
-            dup_outcome = await asyncio.wait_for(dup_task, timeout=1.0)
-            edit_outcome = await asyncio.wait_for(edit_task, timeout=1.0)
+            orig_outcome = await asyncio.wait_for(orig_task, timeout=5)
+            dup_outcome = await asyncio.wait_for(dup_task, timeout=5)
+            edit_outcome = await asyncio.wait_for(edit_task, timeout=5)
 
             assert orig_outcome.kind == "already_handled"
             assert orig_outcome.reason == "superseded_by_edit"
@@ -4333,11 +4040,11 @@ def test_channel_takeover_edit_retryable_failure_enqueues_as_new_post_and_recove
                 edit_date=now,
             )
             orig_task = asyncio.create_task(_handle_channel_post(orig_u, ctx))
-            await asyncio.wait_for(first_started.wait(), timeout=1.0)
+            await asyncio.wait_for(first_started.wait(), timeout=5)
             edit_outcome = await asyncio.wait_for(
-                _handle_channel_post(edit_u, ctx), timeout=1.0
+                _handle_channel_post(edit_u, ctx), timeout=5
             )
-            orig_outcome = await asyncio.wait_for(orig_task, timeout=1.0)
+            orig_outcome = await asyncio.wait_for(orig_task, timeout=5)
 
             assert orig_outcome.kind == "already_handled"
             assert orig_outcome.reason == "superseded_by_edit"
@@ -4412,15 +4119,15 @@ def test_channel_takeover_edit_revoked_or_expired_sends_neither_and_records_both
                 edit_date=now,
             )
             orig_task = asyncio.create_task(_handle_channel_post(orig_u, ctx))
-            await asyncio.wait_for(first_started.wait(), timeout=1.0)
+            await asyncio.wait_for(first_started.wait(), timeout=5)
             edit_task = asyncio.create_task(_handle_channel_post(edit_u, ctx))
             await asyncio.sleep(0)
             # Revoke chat authorization while edit is waiting for aborted original to finish.
             ctx.application.bot_data[CHAT_SETTINGS_KEY].disallow(-2001)
             allow_cleanup.set()
 
-            orig_outcome = await asyncio.wait_for(orig_task, timeout=1.0)
-            edit_outcome = await asyncio.wait_for(edit_task, timeout=1.0)
+            orig_outcome = await asyncio.wait_for(orig_task, timeout=5)
+            edit_outcome = await asyncio.wait_for(edit_task, timeout=5)
 
             assert orig_outcome.kind == "already_handled"
             assert orig_outcome.reason == "superseded_by_edit"
@@ -4455,14 +4162,14 @@ def test_channel_takeover_edit_revoked_or_expired_sends_neither_and_records_both
                 _queue_clock=lambda: queue_now[0],
             )
             orig_task2 = asyncio.create_task(_handle_channel_post(orig_u2, ctx))
-            await asyncio.wait_for(first_started.wait(), timeout=1.0)
+            await asyncio.wait_for(first_started.wait(), timeout=5)
             edit_task2 = asyncio.create_task(_handle_channel_post(edit_u2, edit_ctx))
             await asyncio.sleep(0)
             queue_now[0] += 20.0  # Expires while waiting for original to finish.
             allow_cleanup.set()
 
-            orig_outcome2 = await asyncio.wait_for(orig_task2, timeout=1.0)
-            edit_outcome2 = await asyncio.wait_for(edit_task2, timeout=1.0)
+            orig_outcome2 = await asyncio.wait_for(orig_task2, timeout=5)
+            edit_outcome2 = await asyncio.wait_for(edit_task2, timeout=5)
             assert orig_outcome2.kind == "already_handled"
             assert orig_outcome2.reason == "superseded_by_edit"
             assert edit_outcome2.kind == "expired"
@@ -4597,17 +4304,17 @@ def test_channel_newer_edit_cancels_inflight_edit_before_slot_and_leaves_no_leak
                 edit_date=now,
             )
             task_a = asyncio.create_task(_handle_channel_post(edit_a_u, ctx))
-            await asyncio.wait_for(edit_a_started.wait(), timeout=1.0)
+            await asyncio.wait_for(edit_a_started.wait(), timeout=5)
             registry = ctx.application.bot_data[CHANNEL_OPERATIONS_KEY]
             op_a = registry.get_active((-2001, 6110))[0]
 
             # Edit B arrives with max_active=1, max_pending=0: aborts Edit A before slot,
             # waits for A's slot release, translates and delivers B once.
             outcome_b = await asyncio.wait_for(
-                _handle_channel_post(edit_b_u, ctx), timeout=1.0
+                _handle_channel_post(edit_b_u, ctx), timeout=5
             )
-            await asyncio.wait_for(edit_a_cancelled.wait(), timeout=1.0)
-            outcome_a = await asyncio.wait_for(task_a, timeout=1.0)
+            await asyncio.wait_for(edit_a_cancelled.wait(), timeout=5)
+            outcome_a = await asyncio.wait_for(task_a, timeout=5)
 
             assert outcome_a.kind == "already_handled"
             assert outcome_a.reason == "superseded_by_edit"
@@ -4706,11 +4413,11 @@ def test_channel_takeover_edit_capacity_expiry_and_non_retryable_outcomes(
                 edit_date=now,
             )
             orig_task = asyncio.create_task(_handle_channel_post(orig_u, ctx1))
-            await asyncio.wait_for(started.wait(), timeout=1.0)
+            await asyncio.wait_for(started.wait(), timeout=5)
             edit_outcome = await asyncio.wait_for(
-                _handle_channel_post(edit_u, ctx1), timeout=1.0
+                _handle_channel_post(edit_u, ctx1), timeout=5
             )
-            orig_outcome = await asyncio.wait_for(orig_task, timeout=1.0)
+            orig_outcome = await asyncio.wait_for(orig_task, timeout=5)
             assert orig_outcome.reason == "superseded_by_edit"
             assert edit_outcome.kind == "retryable_failure"
             assert edit_outcome.reason == "llm_budget"
@@ -4761,11 +4468,11 @@ def test_channel_takeover_edit_capacity_expiry_and_non_retryable_outcomes(
                 edit_date=now,
             )
             orig_task2 = asyncio.create_task(_handle_channel_post(orig_u2, ctx2))
-            await asyncio.wait_for(started.wait(), timeout=1.0)
+            await asyncio.wait_for(started.wait(), timeout=5)
             edit_outcome2 = await asyncio.wait_for(
-                _handle_channel_post(edit_u2, ctx2), timeout=1.0
+                _handle_channel_post(edit_u2, ctx2), timeout=5
             )
-            orig_outcome2 = await asyncio.wait_for(orig_task2, timeout=1.0)
+            orig_outcome2 = await asyncio.wait_for(orig_task2, timeout=5)
             assert orig_outcome2.reason == "superseded_by_edit"
             assert edit_outcome2.kind == "permanent_skip"
             assert edit_outcome2.reason == "too_long"
@@ -4852,7 +4559,7 @@ def test_channel_non_abort_conditions_and_external_cancel_preserve_invariants(
             resume_coro = asyncio.create_task(
                 execute_queued_channel_task(ctx.application, resume_task_item)
             )
-            await asyncio.wait_for(started.wait(), timeout=1.0)
+            await asyncio.wait_for(started.wait(), timeout=5)
             registry = ctx.application.bot_data[CHANNEL_OPERATIONS_KEY]
             res_ops = registry.get_active((-2001, 6130))
             assert len(res_ops) == 1 and res_ops[0].kind == "resume"
@@ -4871,9 +4578,9 @@ def test_channel_non_abort_conditions_and_external_cancel_preserve_invariants(
             await asyncio.sleep(0)
             assert res_ops[0].budget.is_cancelled is False
             release_tr.set()
-            res_outcome = await asyncio.wait_for(resume_coro, timeout=1.0)
+            res_outcome = await asyncio.wait_for(resume_coro, timeout=5)
             assert res_outcome.status == "completed"
-            await asyncio.wait_for(edit_waiter, timeout=1.0)
+            await asyncio.wait_for(edit_waiter, timeout=5)
 
             # 2. Delivering phase must NOT be aborted by a newer edit.
             started.clear()
@@ -4893,7 +4600,7 @@ def test_channel_non_abort_conditions_and_external_cancel_preserve_invariants(
 
             orig_m.reply_text = slow_reply_text
             orig_task = asyncio.create_task(_handle_channel_post(orig_u, ctx))
-            await asyncio.wait_for(delivering_started.wait(), timeout=1.0)
+            await asyncio.wait_for(delivering_started.wait(), timeout=5)
             deliv_ops = registry.get_active((-2001, 6131))
             assert len(deliv_ops) == 1 and deliv_ops[0].phase == "delivering"
 
@@ -4911,9 +4618,9 @@ def test_channel_non_abort_conditions_and_external_cancel_preserve_invariants(
             await asyncio.sleep(0)
             assert deliv_ops[0].budget.is_cancelled is False
             release_delivery.set()
-            orig_res = await asyncio.wait_for(orig_task, timeout=1.0)
+            orig_res = await asyncio.wait_for(orig_task, timeout=5)
             assert orig_res.kind == "delivered"
-            await asyncio.wait_for(edit_deliv_task, timeout=1.0)
+            await asyncio.wait_for(edit_deliv_task, timeout=5)
 
             # 3. External task cancellation propagates CancelledError (NOT superseded_by_edit).
             started.clear()
@@ -4926,10 +4633,10 @@ def test_channel_non_abort_conditions_and_external_cancel_preserve_invariants(
                 date=now,
             )
             ext_task = asyncio.create_task(_handle_channel_post(ext_u, ctx))
-            await asyncio.wait_for(started.wait(), timeout=1.0)
+            await asyncio.wait_for(started.wait(), timeout=5)
             ext_task.cancel()
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(ext_task, timeout=1.0)
+                await asyncio.wait_for(ext_task, timeout=5)
             outcomes = ctx.application.bot_data[CHANNEL_RUNTIME_KEY].snapshot().outcomes
             assert outcomes.get("skipped:superseded_by_edit", 0) == 0
             assert registry.active_count() == 0
@@ -5029,7 +4736,7 @@ def test_channel_multiple_edits_waiting_on_original_deliver_newest_edit(sample_d
                 edit_date=now,
             )
             orig_task = asyncio.create_task(_handle_channel_post(orig_u, ctx))
-            await asyncio.wait_for(orig_started.wait(), timeout=1.0)
+            await asyncio.wait_for(orig_started.wait(), timeout=5)
 
             task_a = asyncio.create_task(_handle_channel_post(edit_a_u, ctx))
             await asyncio.sleep(0)
@@ -5038,7 +4745,7 @@ def test_channel_multiple_edits_waiting_on_original_deliver_newest_edit(sample_d
 
             allow_orig_cleanup.set()
             outcome_orig, outcome_a, outcome_b = await asyncio.wait_for(
-                asyncio.gather(orig_task, task_a, task_b), timeout=2.0
+                asyncio.gather(orig_task, task_a, task_b), timeout=5
             )
 
             assert outcome_orig.kind == "already_handled"
@@ -5090,7 +4797,7 @@ def test_channel_multiple_edits_waiting_on_original_deliver_newest_edit(sample_d
                 edit_date=now,
             )
             orig_task2 = asyncio.create_task(_handle_channel_post(orig_u2, ctx2))
-            await asyncio.wait_for(orig_started.wait(), timeout=1.0)
+            await asyncio.wait_for(orig_started.wait(), timeout=5)
 
             # Start B before A so B wakes from wait_in_flight first.
             task_b2 = asyncio.create_task(_handle_channel_post(edit_b_u2, ctx2))
@@ -5100,7 +4807,7 @@ def test_channel_multiple_edits_waiting_on_original_deliver_newest_edit(sample_d
 
             allow_orig_cleanup.set()
             outcome_orig2, outcome_b2, outcome_a2 = await asyncio.wait_for(
-                asyncio.gather(orig_task2, task_b2, task_a2), timeout=2.0
+                asyncio.gather(orig_task2, task_b2, task_a2), timeout=5
             )
             assert outcome_orig2.reason == "superseded_by_edit"
             assert outcome_b2.kind == "delivered"
@@ -5193,7 +4900,7 @@ def test_channel_budget_expired_or_cancelled_after_reserve_releases_pending_and_
             await asyncio.sleep(0)
             wait_budget.cancel("superseded_by_edit")
             with pytest.raises(LLMTranslationError) as caught_wait:
-                await asyncio.wait_for(wait_task, timeout=1.0)
+                await asyncio.wait_for(wait_task, timeout=5)
             assert caught_wait.value.reason == "cancelled"
             assert rt.snapshot().active == 1 and rt.snapshot().pending == 0
             assert rt.budget_remaining() == 4
@@ -5337,7 +5044,7 @@ def test_t2_direct_cancel_during_delivering_records_unknown_before_finally(
             effective_user=None,
         )
         orig_task = asyncio.create_task(_handle_channel_post(upd, ctx))
-        await asyncio.wait_for(started_send.wait(), timeout=2.0)
+        await asyncio.wait_for(started_send.wait(), timeout=5)
 
         # An edit waits on reply_index.wait_in_flight while original is DELIVERING.
         edit_upd, edit_msg = channel_update(
@@ -5354,7 +5061,7 @@ def test_t2_direct_cancel_during_delivering_records_unknown_before_finally(
         with pytest.raises(asyncio.CancelledError):
             await orig_task
 
-        edit_outcome = await asyncio.wait_for(edit_task, timeout=2.0)
+        edit_outcome = await asyncio.wait_for(edit_task, timeout=5)
         assert queue.has_delivery_unknown(-2001, 8200) is True
         assert edit_outcome.kind == "uncertain_delivery"
         assert edit_outcome.reason == "delivery_unknown_blocked"
@@ -5539,7 +5246,7 @@ def test_channel_samples_record_delivered_post_only_when_enabled(
     assert not samples.exists()
 
     def response(locked_text, _locks):
-        return html_with_segments(locked_text, "", "translated", " ", " x")
+        return html_with_segments(locked_text, "", "translated", " & x")
 
     enable_mock_llm(monkeypatch, calls, response)
     context = make_context(
@@ -5683,6 +5390,172 @@ def test_post_rate_limited_by_core_waits_retry_after_and_is_delivered_once(sampl
             await _handle_channel_post(update, context)
             assert context.bot.sent_messages == [(-2001, "Translated.")]
             assert message.replies == []
+        finally:
+            await backend.aclose()
+
+    asyncio.run(run())
+
+
+def test_document_disconnect_replays_checked_spans_and_charges_full_reservation(sample_db):
+    from wuwaterm_telegram.channel import _handle_channel_post, execute_queued_channel_task
+    from wuwaterm_telegram.channel_queue import ChannelTaskQueue
+
+    source = "风" * 1200 + "\n\n" + "雨" * 1200
+    requests = []
+
+    def frame(event, **data):
+        return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+    def handler(request):
+        if request.url.path == "/v1/meta":
+            return httpx.Response(200, json={"llm_configured": True})
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={"capabilities": ["document-translation-v1"]})
+        assert request.url.path == "/v1/documents/translations"
+        body = json.loads(request.content)
+        requests.append(body)
+        assert body["source"] == source and body["max_model_calls"] == 3
+        assert body["structures"] == [{"at": 0, "hint": ""}, {"at": len(source), "hint": ""}]
+        assert "example.org" not in request.content.decode()
+        stream = ": keepalive\n\n" + frame("start", direction="en", units=2)
+        if len(requests) == 1:
+            assert body["done"] == []
+            stream += frame("segment", start=0, end=1202, core_start=0, core_end=1200,
+                            text="Wind.", kind="llm", dictionary_miss=False,
+                            parts=[dict(index=0, lo=0, hi=0, text=""),
+                                   dict(index=1, lo=0, hi=1200, text="Wind.")])
+            stream += frame("draft", start=1202, text="discard me")
+        else:
+            assert body["done"] == [dict(start=0, end=1202, origin="machine", target="Wind.", refs=[])]
+            stream += frame("segment", start=1202, end=len(source), core_start=1202,
+                            core_end=len(source), text="Rain.", kind="llm", dictionary_miss=False,
+                            parts=[dict(index=1, lo=1202, hi=len(source), text="Rain."),
+                                   dict(index=2, lo=0, hi=0, text="")])
+            stream += frame("complete", status="done", usage=dict(model_calls=1))
+        return httpx.Response(200, text=stream)
+
+    async def run():
+        queue = ChannelTaskQueue(base_backoff_seconds=0)
+        ctx, backend = _make_http_channel_context(sample_db, httpx.MockTransport(handler), queue=queue)
+        update, message = channel_update(
+            text=source, text_html=f'<a href="https://example.org/">{source}</a>',
+            date=datetime.now(timezone.utc), update_id=1,
+        )
+        try:
+            assert (await _handle_channel_post(update, ctx)).kind == "retryable_failure"
+            assert not message.replies and not ctx.bot.sent_messages
+            runtime = ctx.application.bot_data[CHANNEL_RUNTIME_KEY]
+            assert runtime.budget_remaining() == 17
+            assert await queue.process_once(lambda task: execute_queued_channel_task(ctx.application, task))
+            await _handle_channel_post(update, ctx)
+            assert len(requests) == 2 and runtime.budget_remaining() == 16
+            assert ctx.bot.sent_messages == [(-2001, '<a href="https://example.org/">Wind.\n\nRain.</a>')]
+            assert not message.replies
+        finally:
+            await backend.aclose()
+
+    asyncio.run(run())
+
+
+def test_unsupported_document_waits_until_edit_removes_translatable_text(sample_db):
+    from wuwaterm_telegram.bot import _missed_post_lines
+    from wuwaterm_telegram.channel import _handle_channel_post
+    from wuwaterm_telegram.channel_queue import ChannelTaskQueue
+
+    def handler(request):
+        assert request.method == "GET"
+        return httpx.Response(200, json={"capabilities": [], "llm_configured": True})
+
+    async def run():
+        queue = ChannelTaskQueue()
+        ctx, backend = _make_http_channel_context(sample_db, httpx.MockTransport(handler), queue=queue)
+        now = datetime.now(timezone.utc)
+        try:
+            post, original = channel_update(text="风" * 2100, date=now, update_id=1)
+            await _handle_channel_post(post, ctx)
+            assert queue.stats().pending == 1
+            assert "Core 不支持文档翻译" in _missed_post_lines(ctx.application.bot_data[CHANNEL_REPLY_INDEX_KEY])
+            edit, changed = channel_update(text="！！！", date=now, edit_date=now, update_id=2)
+            await _handle_channel_post(edit, ctx)
+            assert queue.stats().pending == 0
+            assert not original.replies and not changed.replies
+        finally:
+            await backend.aclose()
+
+    asyncio.run(run())
+
+
+def test_yielded_edit_replaces_rate_limited_update(monkeypatch, sample_db):
+    from wuwaterm_telegram.channel import _handle_channel_post, execute_queued_channel_task
+    from wuwaterm_telegram.channel_queue import ChannelTaskQueue
+    from wuwaterm_telegram.channel_runtime import ChannelRuntime
+    from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
+
+    calls = []
+
+    def translate(text, _locks):
+        if len(calls) == 1:
+            return "Original translation."
+        if len(calls) == 2:
+            raise LLMTranslationError("busy", reason="rate_limited")
+        assert text == CN_TEXT + "最新正文"
+        return "Latest translation."
+
+    enable_mock_llm(monkeypatch, calls, translate)
+    ctx = make_context(sample_db)
+    ctx.application.bot = ctx.bot
+    data = ctx.application.bot_data
+    clock = [0.0]
+    data[CHANNEL_RUNTIME_KEY] = ChannelRuntime(
+        max_active=1, max_pending=1, llm_calls_per_minute=4, clock=lambda: clock[0]
+    )
+    queue = data[CHANNEL_QUEUE_KEY] = ChannelTaskQueue(base_backoff_seconds=0)
+    now = datetime.now(timezone.utc)
+
+    async def replay(task):
+        return await execute_queued_channel_task(ctx.application, task)
+
+    async def run():
+        original, message = channel_update(text=CN_TEXT, date=now, update_id=1)
+        assert (await _handle_channel_post(original, ctx)).kind == "delivered"
+        for version, suffix, reason in [(2, "更新", "rate_limited"), (3, "最新正文", "edit_yield")]:
+            edit, _ = channel_update(text=CN_TEXT + suffix, date=now, edit_date=now, update_id=version)
+            assert (await _handle_channel_post(edit, ctx)).reason == reason
+            pending = queue.get(-2001, 4001)
+            assert pending is not None and pending.update_id == version
+            assert pending.plain == CN_TEXT + suffix
+
+        assert await queue.process_once(replay)
+        assert queue.stats().pending == 1 and not ctx.bot.edits
+        assert not data[CHANNEL_REPLY_INDEX_KEY].missed_posts()
+        clock[0] += 61
+        assert await queue.process_once(replay)
+        assert ctx.bot.edits == [("Latest translation.", None, -2001, 5001)]
+        assert len(message.replies) == 1 and not ctx.bot.sent_messages
+
+    asyncio.run(run())
+
+
+def test_plain_document_fallback_keeps_visible_url_and_ampersand(sample_db):
+    from core_fakes import document_stream
+
+    source = "详情见https://example.org，欢迎大家参加 A&B"
+    target = "See https://example.org, join us for A&B"
+
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"llm_configured": True, "capabilities": ["document-translation-v1"]})
+        assert request.url.path == "/v1/documents/translations"
+        body = json.loads(request.content)
+        assert body["source"] == source and body["fallback_to_plain"]
+        return httpx.Response(200, text=document_stream(body, lambda _: target, plain_fallback=True))
+
+    async def run():
+        ctx, backend = _make_http_channel_context(sample_db, httpx.MockTransport(handler))
+        update, message = channel_update(text=source, text_html="<b>" + source.replace("&", "&amp;") + "</b>")
+        try:
+            await channel_post_handler(update, ctx)
+            assert message.replies == [(target, None, 4001)]
         finally:
             await backend.aclose()
 

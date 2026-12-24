@@ -6,11 +6,11 @@ from unittest.mock import Mock
 import httpx
 from wuwaterm.application import (
     KIND_ERROR, KIND_LLM, LLMTranslationError, SentenceTranslator, TermService, TranslationOutcome,
-    TRANSLATION_UNAVAILABLE_NOTICE, llm_configured,
+    llm_configured,
 )
 from wuwaterm_telegram.core_backend import HttpCoreBackend, HttpReviewBackend
 from wuwaterm_telegram.telegram_html import (
-    TelegramHTMLIntegrityError, protect_telegram_html, restore_telegram_html,
+    restore_telegram_html,
 )
 
 
@@ -72,15 +72,42 @@ class ChannelCore:
             return TranslationOutcome(kind=KIND_ERROR, text=exc.user_message, error_code=exc.reason)
         return TranslationOutcome(kind=KIND_LLM, text=result, to_chinese=kwargs["to_chinese"])
 
-    async def translate_protected_html(self, html, **kwargs):
-        source = protect_telegram_html(html)
-        try:
-            result = await self.translator.translate_protected_async(source, **kwargs)
-            return TranslationOutcome(
-                kind=KIND_LLM, text=restore_telegram_html(list(result.visible_segments), source),
-                markup_used=True, to_chinese=kwargs["to_chinese"],
-            )
-        except (TelegramHTMLIntegrityError, LLMTranslationError) as exc:
-            if isinstance(exc, LLMTranslationError) and exc.reason != "protected_text_integrity":
-                raise
-            raise LLMTranslationError(TRANSLATION_UNAVAILABLE_NOTICE, reason="html_integrity") from exc
+    async def translate_document(self, doc, *, budget=None, before_request=None, **kwargs):
+        if before_request:
+            before_request()
+        doc.used = 1
+        if not doc.markup:
+            return await self.translate_text(doc.source, to_chinese=doc.direction == "zh")
+        result = await self.translator.translate_protected_async(
+            doc.markup, to_chinese=doc.direction == "zh", execution_budget=budget
+        )
+        return TranslationOutcome(
+            kind=KIND_LLM, text=restore_telegram_html(list(result.visible_segments), doc.markup),
+            markup_used=True, to_chinese=doc.direction == "zh",
+        )
+
+
+def document_stream(body, translate, *, units=1, plain_fallback=False):
+    """One checked SSE result for the fake HTTP servers."""
+    import json
+
+    source = body["source"]
+    offsets = [0, *(item["at"] for item in body.get("structures", [])), len(source)]
+    parts = [
+        dict(index=i, lo=0, hi=b-a, text=translate(source[a:b]))
+        for i, (a, b) in enumerate(zip(offsets, offsets[1:]))
+    ]
+    events = [("start", dict(direction=body.get("to") or "en", units=units))]
+    for i in range(units):
+        start, end = i * len(source) // units, (i + 1) * len(source) // units
+        bounds = dict(start=start, core_start=start, end=end, core_end=end)
+        events.append(("unit", bounds))
+        if plain_fallback:
+            events.append(("segment", dict(**bounds, text=translate(source), kind="llm", dictionary_miss=False)))
+            continue
+        events.append(("segment", dict(
+            **bounds, text="".join(p["text"] for p in parts) if units == 1 else translate(source[start:end]),
+            parts=parts if units == 1 else None, kind="llm", dictionary_miss=False,
+        )))
+    events.append(("complete", dict(status="done", usage=dict(model_calls=units))))
+    return "".join(f"event: {event}\ndata: {json.dumps(data)}\n\n" for event, data in events)

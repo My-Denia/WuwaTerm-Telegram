@@ -17,8 +17,6 @@ import pytest
 from wuwaterm.application import (
     EMPTY_INPUT_MESSAGE,
     KIND_LLM,
-    LLMTranslationError,
-    OperationExecutionBudget,
     TranslationOutcome,
 )
 from wuwaterm_telegram import bot as botmod
@@ -122,30 +120,3 @@ def test_channel_lookup_strips_the_query_copy():
         "声骸",
         "声骸",
     ]
-
-
-def test_long_html_fallback_never_translates_whitespace():
-    calls: list[str] = []
-
-    async def call_html(_html, **_kwargs):
-        raise LLMTranslationError("broken", reason="invalid_response")
-
-    async def call_plain(text, *, stage, **_kwargs):
-        calls.append(text)
-        return text
-
-    budget = OperationExecutionBudget.for_segments(
-        1, max_total_calls=2, max_corrective_calls=1
-    )
-    translated, parse_mode, mode = asyncio.run(
-        channelmod._long_html_stage(
-            call_html,
-            call_plain,
-            segments=[("", "[spoiler]\n\n[spoiler]", "")],
-            allow_plain_fallback=True,
-            budget=budget,
-        )
-    )
-    assert calls == ["[spoiler]\n\n[spoiler]"]
-    assert EMPTY_INPUT_MESSAGE not in translated
-    assert (parse_mode, mode) == (None, "plain-http-degraded")

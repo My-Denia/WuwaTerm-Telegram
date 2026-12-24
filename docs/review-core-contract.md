@@ -43,9 +43,10 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (minim
   a matcher revision composed from the base matcher and its Hant attribution;
   a Hant-free dictionary keeps `wuwaterm-cjk-matcher-v15`. The adapter requests `reason-v1` to explain unevaluated terms. It leaves
   `ambiguous-mention-v1` off.
-- `/tr` and rich HTML use `POST /v1/translations`. The client sends
-  `protected.visible_segments` and the visible context of each boundary.
-  It restores the original tags locally around `translated_segments`.
+- Short plain requests use `POST /v1/translations`. Long or formatted input uses
+  `POST /v1/documents/translations` (Core 0.39.0, `document-translation-v1`).
+  Core receives the full source, structure offsets and hints. The bot restores
+  local tags and links from indexed parts and validates the result.
   Core defaults to disabled thinking in both directions
   (`G4`, unchanged in `0.33.0`), so `auto` is opt-in only. Core `0.32.0`
   fixed the G4 translation policy: official `en->zh` terms are always soft
@@ -63,7 +64,7 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (minim
   input segments into two or more pieces, one placeholder is sent on the
   first segment and edited at most once every 1.5 s, then deleted when the
   answer arrives (edited to an interrupted/completed note if deletion fails).
-  The total comes from the same segmentation the active backend uses, and
+  The total comes from the Core stream’s `start` event, and
   every Telegram call is best-effort: a flood wait, a failed edit or a
   revoked authorization drops only that update, logged by `error_type`, and
   never touches the translation.
@@ -107,16 +108,13 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (minim
   `dictionary_unavailable`, `service_unavailable`, `timeout`). Any other
   upstream string is dropped in favour of the status-derived code, so an
   arbitrary server value is never echoed to the user or logged.
-- Linked-channel posts (`channel.py`): `channel_post_handler` aligns an outer
-  `OperationExecutionBudget` with `ChannelRuntime.reserve(...)` (`allow_plain_fallback`
-  gated on `len(plain) <= LLM_INPUT_CHAR_LIMIT` for short posts, and at most one
-  shared HTML-to-plain fallback slot for long rich HTML posts when per-minute
-  budget allows, while keeping per-segment corrective retries at 0). Long posts
-  (>2,000 chars) use paragraph-aware balanced HTML segmentation (preserving
-  inter-segment blank lines verbatim) when markup is present, or Core's
-  `segmentation-v1` + `TranslationContext(before=ContextBefore(...))` for plain
-  text. Protected segments include preceding context when Core
-  advertises both `protected-translation-v1` and `translation-context-v1`. Long
+- Linked-channel posts reserve one call for short plain input. Each document
+  stream reserves `ceil(source length / 1800) + 1` calls. A terminal frame
+  settles actual model usage. A lost stream consumes the reservation.
+  Productive limits start another reservation. Transient failures use the
+  recovery queue. Both paths replay checked segments in source order, with
+  direction, targets and references. Progress lives only in memory.
+  Telegram delivery requires a complete document and a current post version.
   HTML replies (>4,096 UTF-16 units) split into balanced HTML chunks rather
   than stripping all markup, falling back to plain text only when tag
   validation or Telegram delivery fails. Before delivery, zero-cost

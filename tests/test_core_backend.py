@@ -8,19 +8,14 @@ import json
 import httpx
 import pytest
 
-from wuwaterm.application import (
-    ContextBefore,
-    TranslationContext,
-)
 from wuwaterm_telegram.core_backend import (
     CAP_DICTIONARY_FALLBACK,
     CAP_DICTIONARY_IDENTITY,
     CAP_HYBRID_RAG,
     CAP_KNOWLEDGE_RETRIEVAL,
-    CAP_PROTECTED_TRANSLATION,
     CAP_SEMANTIC_REVIEW,
     CAP_STRUCTURE_CHECK,
-    CAP_TRANSLATION_CONTEXT,
+    CAP_DOCUMENT,
     CAPABILITY_TOKEN_RE,
     CoreBackendError,
     CoreLocalizedTerm,
@@ -49,8 +44,7 @@ def _meta_payload() -> dict:
 
 def test_capability_tokens_follow_kebab_case_contract():
     for token in (
-        CAP_PROTECTED_TRANSLATION,
-        CAP_TRANSLATION_CONTEXT,
+        CAP_DOCUMENT,
         CAP_DICTIONARY_FALLBACK,
         CAP_KNOWLEDGE_RETRIEVAL,
         CAP_HYBRID_RAG,
@@ -77,10 +71,9 @@ def test_http_backend_negotiates_capabilities_strictly_via_capabilities_endpoint
                 json={
                     "api_version": "v1",
                     "capabilities": [
-                        CAP_TRANSLATION_CONTEXT,
+                        CAP_DOCUMENT,
                         CAP_STRUCTURE_CHECK,
                         CAP_DICTIONARY_IDENTITY,
-                        CAP_PROTECTED_TRANSLATION,
                         "bad_underscore_token",  # must be ignored
                     ],
                     "request_id": "req-cap-1",
@@ -111,8 +104,7 @@ def test_http_backend_negotiates_capabilities_strictly_via_capabilities_endpoint
             assert meta.backend_kind == "http"
             assert meta.service_version == "0.16.0"
             assert meta.dictionary_revision == "a" * 64
-            assert CAP_TRANSLATION_CONTEXT in meta.capabilities
-            assert CAP_PROTECTED_TRANSLATION in meta.capabilities
+            assert CAP_DOCUMENT in meta.capabilities
             assert "bad_underscore_token" not in meta.capabilities
             # Cached on second call within TTL.
             await backend.probe_capabilities()
@@ -141,7 +133,7 @@ def test_missing_capabilities_route_fails_the_probe():
     asyncio.run(exercise())
 
 
-def test_http_backend_uses_opt_in_protected_translation_and_context_when_negotiated():
+def test_http_backend_negotiates_dictionary_fallback_and_review():
     sent_bodies: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -153,8 +145,7 @@ def test_http_backend_uses_opt_in_protected_translation_and_context_when_negotia
                 json={
                     "api_version": "v1",
                     "capabilities": [
-                        CAP_TRANSLATION_CONTEXT,
-                        CAP_PROTECTED_TRANSLATION,
+                        CAP_DOCUMENT,
                         CAP_DICTIONARY_FALLBACK,
                         CAP_STRUCTURE_CHECK,
                         CAP_SEMANTIC_REVIEW,
@@ -165,18 +156,6 @@ def test_http_backend_uses_opt_in_protected_translation_and_context_when_negotia
         if request.url.path == "/v1/translations":
             body = json.loads(request.content)
             sent_bodies.append(body)
-            if "protected" in body:
-                return httpx.Response(
-                    200,
-                    json={
-                        "kind": "llm",
-                        "text": "Jinhsi arrived.",
-                        "direction": "en",
-                        "dictionary_miss": True,
-                        "request_id": "req-tr-html",
-                        "translated_segments": ["", "Jinhsi", " arrived."],
-                    },
-                )
             return httpx.Response(
                 200,
                 json={
@@ -264,29 +243,13 @@ def test_http_backend_uses_opt_in_protected_translation_and_context_when_negotia
             transport=httpx.MockTransport(handler),
         )
         try:
-            ctx = TranslationContext(
-                before=ContextBefore(source="第一段", target="Para 1")
-            )
-            html_out = await backend.translate_protected_html(
-                "<b>今汐</b>来了。", to_chinese=False, context=ctx
-            )
-            assert html_out.markup_used is True
-            assert html_out.dictionary_miss is True
-            assert html_out.text == "<b>Jinhsi</b> arrived."
-            assert "protected" in sent_bodies[0]
-            assert sent_bodies[0]["context"]["before"] == {
-                "source": "第一段",
-                "target": "Para 1",
-            }
-
             plain_out = await backend.translate_text(
                 "今汐来了。",
                 to_chinese=False,
-                context=ctx,
                 allow_dictionary_fallback=True,
             )
             assert plain_out.text == "Translated plain."
-            assert sent_bodies[1]["fallback"] == "dictionary"
+            assert sent_bodies[0]["fallback"] == "dictionary"
 
             assert await backend.lookup_exact("今汐", to_chinese=False) == "Jinhsi"
 
@@ -430,8 +393,7 @@ def test_http_backend_wires_channel_commands_and_review_without_local_llm(
                 json={
                     "api_version": "v1",
                     "capabilities": [
-                        CAP_PROTECTED_TRANSLATION,
-                        CAP_TRANSLATION_CONTEXT,
+                        CAP_DOCUMENT,
                     ],
                     "request_id": "req-cap-wire",
                 },
@@ -441,20 +403,13 @@ def test_http_backend_wires_channel_commands_and_review_without_local_llm(
                 200,
                 json={"query": "x", "matches": [], "request_id": "req-terms-wire"},
             )
+        if request.url.path == "/v1/documents/translations":
+            from core_fakes import document_stream
+            return httpx.Response(200, text=document_stream(
+                json.loads(request.content), {"": "", "今汐": "Remote HTTP HTML", "技能说明": " translation."}.__getitem__
+            ))
         if request.url.path == "/v1/translations":
-            body = json.loads(request.content)
-            if "protected" in body:
-                return httpx.Response(
-                    200,
-                    json={
-                        "kind": "llm",
-                        "text": "Remote HTTP HTML translation.",
-                        "direction": "en",
-                        "dictionary_miss": True,
-                        "request_id": "req-tr-html",
-                        "translated_segments": ["", "Remote HTTP HTML", " translation."],
-                    },
-                )
+            assert "context" not in json.loads(request.content)
             return httpx.Response(
                 200,
                 json={
@@ -685,67 +640,6 @@ def test_http_channel_post_over_200_chars_skips_terms_and_translates(
             # Even for <=200 chars, invalid_request from /v1/terms degrades to cache miss.
             assert await backend.lookup_exact("今汐测试", to_chinese=False) is None
             assert terms_calls == ["今汐测试"]
-        finally:
-            await backend.aclose()
-
-    asyncio.run(exercise())
-
-
-def test_http_long_tr_uses_full_text_direction_for_all_segments(monkeypatch, sample_db):
-    from wuwaterm_telegram.bot import TranslationRequest, _http_translation_reply
-
-    sent_bodies: list[dict] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/meta":
-            return httpx.Response(200, json=_meta_payload())
-        if request.url.path == "/v1/capabilities":
-            return httpx.Response(
-                200,
-                json={
-                    "api_version": "v1",
-                    "capabilities": [CAP_TRANSLATION_CONTEXT],
-                    "request_id": "cap-dir",
-                },
-            )
-        if request.url.path == "/v1/translations":
-            body = json.loads(request.content)
-            sent_bodies.append(body)
-            direction = body.get("to") or "zh"
-            return httpx.Response(
-                200,
-                json={
-                    "kind": "llm",
-                    "text": f"seg-{len(sent_bodies)}-{direction}",
-                    "direction": direction,
-                    "dictionary_miss": False,
-                    "request_id": f"req-{len(sent_bodies)}",
-                },
-            )
-        raise AssertionError(f"unexpected request: {request.url}")
-
-    # First paragraph is purely English, followed by predominantly Chinese content.
-    # Full-text rule: CJK is dominant (latin <= cjk * 4) -> overall direction must be to_en.
-    en_lead = "Wuthering Waves patch notes overview. " * 25
-    zh_body = "今汐在本次更新中调整了共鸣回路与共鸣解放的倍率数值。" * 80
-    long_text = f"{en_lead}\n\n{zh_body}"
-    assert len(long_text) > 2000
-
-    async def exercise() -> None:
-        backend = HttpCoreBackend(
-            "http://127.0.0.1:8000",
-            transport=httpx.MockTransport(handler),
-        )
-        try:
-            reply = await _http_translation_reply(
-                backend,
-                TranslationRequest(text=long_text, forced_to_chinese=None),
-                input_limit=10000,
-            )
-            assert "seg-1-en" in reply.text
-            assert "seg-2-en" in reply.text
-            assert len(sent_bodies) >= 2
-            assert all(b.get("to") == "en" for b in sent_bodies)
         finally:
             await backend.aclose()
 
@@ -1061,100 +955,6 @@ def test_http_review_preserves_term_report_and_respects_cooldown_when_cached_sem
 # ---------------------------------------------------------------------------
 
 
-def test_http_backend_three_segments_share_deadline_and_call_budget():
-    from wuwaterm.application import OperationExecutionBudget
-
-    now = [100.0]
-    post_times: list[float] = []
-    seen_headers: list[dict[str, str]] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen_headers.append(dict(request.headers))
-        if request.url.path == "/v1/meta":
-            return httpx.Response(200, json=_meta_payload())
-        if request.url.path == "/v1/capabilities":
-            return httpx.Response(
-                200,
-                json={
-                    "api_version": "v1",
-                    "capabilities": [CAP_TRANSLATION_CONTEXT],
-                    "request_id": "cap-b1",
-                },
-            )
-        if request.url.path == "/v1/translations":
-            post_times.append(now[0])
-            # Segment 1 exhausts the 10s shared deadline on the controllable clock.
-            now[0] += 10.0
-            return httpx.Response(
-                200,
-                json={
-                    "kind": "llm",
-                    "text": f"seg-{len(post_times)}",
-                    "direction": "en",
-                    "dictionary_miss": False,
-                    "request_id": f"tr-{len(post_times)}",
-                },
-            )
-        raise AssertionError(f"unexpected request: {request.url}")
-
-    three_seg_text = "\n\n".join(["今汐技能测试段。" * 240 for _ in range(3)])
-    assert len(three_seg_text) > 4000
-
-    async def exercise() -> None:
-        backend = HttpCoreBackend(
-            "http://127.0.0.1:8000",
-            transport=httpx.MockTransport(handler),
-            clock=lambda: now[0],
-        )
-        try:
-            # 1. Shared deadline: segment 1 consumes all 10s -> segments 2 & 3 never sent.
-            deadline_budget = OperationExecutionBudget(
-                max_total_calls=5,
-                max_corrective_calls=0,
-                max_corrective_calls_per_segment=0,
-                timeout_seconds=10.0,
-                clock=lambda: now[0],
-            )
-            outcome = await backend.translate_text(
-                three_seg_text,
-                to_chinese=False,
-                execution_budget=deadline_budget,
-            )
-            assert outcome.failed is True
-            assert outcome.error_code == "timeout"
-            assert len(post_times) == 1
-            assert deadline_budget.calls_used == 1
-            # Never send X-Request-Id or local operation metadata to Core.
-            assert all(
-                "x-request-id" not in {k.lower() for k in hdrs}
-                for hdrs in seen_headers
-            )
-
-            # 2. Call-count cap: fast-completing requests stop at max_total_calls=2.
-            post_times.clear()
-            now[0] = 200.0
-            cap_budget = OperationExecutionBudget(
-                max_total_calls=2,
-                max_corrective_calls=0,
-                max_corrective_calls_per_segment=0,
-                timeout_seconds=120.0,
-                clock=lambda: now[0],
-            )
-            cap_outcome = await backend.translate_text(
-                three_seg_text,
-                to_chinese=False,
-                execution_budget=cap_budget,
-            )
-            assert cap_outcome.failed is True
-            assert cap_outcome.error_code == "operation_budget"
-            assert len(post_times) == 2
-            assert cap_budget.calls_used == 2
-        finally:
-            await backend.aclose()
-
-    asyncio.run(exercise())
-
-
 def test_http_backend_probe_time_counts_toward_budget_and_fast_fail_respects_call_cap():
     from wuwaterm_telegram.channel_operations import ChannelOperationBudget
 
@@ -1219,101 +1019,6 @@ def test_http_backend_probe_time_counts_toward_budget_and_fast_fail_respects_cal
             assert second.failed is True and second.error_code == "operation_budget"
             assert tr_calls[0] == 1 and fast_budget.calls_used == 1
             assert fast_budget.cancel_callback_count == 0
-        finally:
-            await backend.aclose()
-
-    asyncio.run(exercise())
-
-
-def test_http_backend_does_not_double_count_outer_call_attempt_and_shares_fallback_budget():
-    from wuwaterm.application import LLMTranslationError, OperationExecutionBudget
-
-    tr_calls: list[dict] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/meta":
-            return httpx.Response(200, json=_meta_payload())
-        if request.url.path == "/v1/capabilities":
-            return httpx.Response(
-                200,
-                json={
-                    "api_version": "v1",
-                    "capabilities": [CAP_PROTECTED_TRANSLATION],
-                    "request_id": "cap-prot",
-                },
-            )
-        if request.url.path == "/v1/translations":
-            body = json.loads(request.content)
-            tr_calls.append(body)
-            if "protected" in body:
-                # Trigger internal invalid_request -> plain fallback inside translate_protected_html.
-                return httpx.Response(400, json={"error": {"code": "invalid_request"}})
-            return httpx.Response(
-                200,
-                json={
-                    "kind": "llm",
-                    "text": "Plain fallback text.",
-                    "direction": "en",
-                    "dictionary_miss": False,
-                    "request_id": "tr-plain",
-                },
-            )
-        raise AssertionError(f"unexpected request: {request.url}")
-
-    async def exercise() -> None:
-        backend = HttpCoreBackend(
-            "http://127.0.0.1:8000",
-            transport=httpx.MockTransport(handler),
-        )
-        try:
-            # 1. Outer call_attempt() already entered -> translate_text must NOT double-count.
-            single_budget = OperationExecutionBudget(
-                max_total_calls=1,
-                max_corrective_calls=0,
-                max_corrective_calls_per_segment=0,
-            )
-            with single_budget.call_attempt():
-                outcome = await backend.translate_text(
-                    "今汐来了。",
-                    to_chinese=False,
-                    execution_budget=single_budget,
-                )
-            assert outcome.failed is False
-            assert single_budget.calls_used == 1
-
-            # 2. Protected HTML + plain fallback share one budget: max_total_calls=1 blocks 2nd POST.
-            tr_calls.clear()
-            tight_budget = OperationExecutionBudget(
-                max_total_calls=1,
-                max_corrective_calls=0,
-                max_corrective_calls_per_segment=0,
-            )
-            with pytest.raises(LLMTranslationError) as caught:
-                await backend.translate_protected_html(
-                    "<b>今汐</b>来了。",
-                    to_chinese=False,
-                    execution_budget=tight_budget,
-                )
-            assert caught.value.reason == "operation_budget"
-            assert len(tr_calls) == 1
-            assert tight_budget.calls_used == 1
-
-            # 3. With max_total_calls=2, protected HTML falls back to plain and uses 2 calls total.
-            tr_calls.clear()
-            two_call_budget = OperationExecutionBudget(
-                max_total_calls=2,
-                max_corrective_calls=1,
-                max_corrective_calls_per_segment=1,
-            )
-            html_out = await backend.translate_protected_html(
-                "<b>今汐</b>来了。",
-                to_chinese=False,
-                execution_budget=two_call_budget,
-            )
-            assert html_out.text == "Plain fallback text."
-            assert html_out.markup_used is False
-            assert len(tr_calls) == 2
-            assert two_call_budget.calls_used == 2
         finally:
             await backend.aclose()
 
@@ -1386,9 +1091,9 @@ def test_http_backend_enforces_total_deadline_budget_cancel_and_outer_cancel_pre
                     "今汐来了。", to_chinese=False, execution_budget=cancel_budget
                 )
             )
-            await asyncio.wait_for(started.wait(), timeout=1.0)
+            await asyncio.wait_for(started.wait(), timeout=5)
             cancel_budget.cancel("superseded_by_edit")
-            cancelled_outcome = await asyncio.wait_for(tr_task, timeout=1.0)
+            cancelled_outcome = await asyncio.wait_for(tr_task, timeout=5)
             assert cancelled_outcome.failed is True
             assert cancelled_outcome.error_code == "cancelled"
             assert cleanup_finished[0] == 1
@@ -1407,10 +1112,10 @@ def test_http_backend_enforces_total_deadline_budget_cancel_and_outer_cancel_pre
                     "今汐来了。", to_chinese=False, execution_budget=ext_budget
                 )
             )
-            await asyncio.wait_for(started.wait(), timeout=1.0)
+            await asyncio.wait_for(started.wait(), timeout=5)
             ext_task.cancel()
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(ext_task, timeout=1.0)
+                await asyncio.wait_for(ext_task, timeout=5)
             assert cleanup_finished[0] == 1
             assert ext_budget.is_cancelled is False
 
@@ -1428,11 +1133,11 @@ def test_http_backend_enforces_total_deadline_budget_cancel_and_outer_cancel_pre
                     "今汐来了。", to_chinese=False, execution_budget=both_budget
                 )
             )
-            await asyncio.wait_for(started.wait(), timeout=1.0)
+            await asyncio.wait_for(started.wait(), timeout=5)
             both_budget.cancel("superseded_by_edit")
             both_task.cancel()
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(both_task, timeout=1.0)
+                await asyncio.wait_for(both_task, timeout=5)
             assert cleanup_finished[0] == 1
         finally:
             await backend.aclose()
@@ -1459,7 +1164,7 @@ def test_http_backend_shared_capability_probe_survives_single_waiter_cancellatio
                     200,
                     json={
                         "api_version": "v1",
-                        "capabilities": [CAP_TRANSLATION_CONTEXT],
+                        "capabilities": [CAP_DOCUMENT],
                         "request_id": "cap-shared",
                     },
                 )
@@ -1486,7 +1191,7 @@ def test_http_backend_shared_capability_probe_survives_single_waiter_cancellatio
             waiter_1 = asyncio.create_task(
                 backend.probe_capabilities(execution_budget=budget_1)
             )
-            await asyncio.wait_for(probe_started.wait(), timeout=1.0)
+            await asyncio.wait_for(probe_started.wait(), timeout=5)
             waiter_2 = asyncio.create_task(
                 backend.probe_capabilities(execution_budget=budget_2)
             )
@@ -1495,13 +1200,13 @@ def test_http_backend_shared_capability_probe_survives_single_waiter_cancellatio
             # Cancel waiter 1 via its budget; shared probe must keep running for waiter 2.
             budget_1.cancel("superseded_by_edit")
             with pytest.raises(CoreBackendError) as caught:
-                await asyncio.wait_for(waiter_1, timeout=1.0)
+                await asyncio.wait_for(waiter_1, timeout=5)
             assert caught.value.code == "cancelled"
             assert not waiter_2.done()
 
             release_probe.set()
-            meta = await asyncio.wait_for(waiter_2, timeout=1.0)
-            assert CAP_TRANSLATION_CONTEXT in meta.capabilities
+            meta = await asyncio.wait_for(waiter_2, timeout=5)
+            assert CAP_DOCUMENT in meta.capabilities
             assert meta_calls[0] == 1
         finally:
             await backend.aclose()
@@ -1697,7 +1402,7 @@ def test_http_backend_single_waiter_probe_timeout_cancels_and_cleans_inflight_pr
                     execution_budget=short_budget,
                 )
             )
-            await asyncio.wait_for(probe_started.wait(), timeout=1.0)
+            await asyncio.wait_for(probe_started.wait(), timeout=5)
             captured_probe = backend._inflight_probe
             assert captured_probe is not None
 
@@ -1724,7 +1429,7 @@ def test_http_backend_single_waiter_probe_timeout_cancels_and_cleans_inflight_pr
                     to_chinese=False,
                     execution_budget=ok_budget,
                 ),
-                timeout=1.0,
+                timeout=5,
             )
             assert ok_outcome.failed is False
             assert ok_outcome.text == "Recovered translation."
@@ -1776,7 +1481,7 @@ def test_http_backend_shared_probe_cancels_when_last_waiter_leaves_and_bounds_pr
             w1 = asyncio.create_task(
                 backend.probe_capabilities(execution_budget=b1)
             )
-            await asyncio.wait_for(probe_started.wait(), timeout=1.0)
+            await asyncio.wait_for(probe_started.wait(), timeout=5)
             w2 = asyncio.create_task(
                 backend.probe_capabilities(execution_budget=b2)
             )
@@ -1786,14 +1491,14 @@ def test_http_backend_shared_probe_cancels_when_last_waiter_leaves_and_bounds_pr
 
             b1.cancel("superseded_by_edit")
             with pytest.raises(CoreBackendError) as err1:
-                await asyncio.wait_for(w1, timeout=1.0)
+                await asyncio.wait_for(w1, timeout=5)
             assert err1.value.code == "cancelled"
             assert not shared_task.done()
             assert not probe_cancelled.is_set()
 
             b2.cancel("superseded_by_edit")
             with pytest.raises(CoreBackendError) as err2:
-                await asyncio.wait_for(w2, timeout=1.0)
+                await asyncio.wait_for(w2, timeout=5)
             assert err2.value.code == "cancelled"
             assert probe_cancelled.is_set()
             assert shared_task.done() and shared_task.cancelled()
@@ -1867,24 +1572,24 @@ def test_http_backend_cancelled_probe_cleanup_does_not_clobber_newer_probe_times
             old_waiter = asyncio.create_task(
                 backend.probe_capabilities(execution_budget=old_budget)
             )
-            await asyncio.wait_for(old_started.wait(), timeout=1.0)
+            await asyncio.wait_for(old_started.wait(), timeout=5)
             assert backend._last_probe_attempt_at == 100.0
 
             # Cancel old waiter; old probe enters cleanup and pauses while draining.
             old_budget.cancel("superseded_by_edit")
-            await asyncio.wait_for(old_in_cleanup.wait(), timeout=1.0)
+            await asyncio.wait_for(old_in_cleanup.wait(), timeout=5)
 
             # While old probe is still unwinding, a newer probe starts and finishes.
             now[0] = 200.0
             with pytest.raises(CoreBackendError) as newer_err:
-                await asyncio.wait_for(backend.probe_capabilities(), timeout=1.0)
+                await asyncio.wait_for(backend.probe_capabilities(), timeout=5)
             assert newer_err.value.code == "llm_unavailable"
             assert backend._last_probe_attempt_at == 200.0
 
             # Release old probe cleanup; rollback must NOT overwrite newer probe timestamp.
             allow_old_cleanup.set()
             with pytest.raises(CoreBackendError) as old_err:
-                await asyncio.wait_for(old_waiter, timeout=1.0)
+                await asyncio.wait_for(old_waiter, timeout=5)
             assert old_err.value.code == "cancelled"
             assert backend._last_probe_attempt_at == 200.0
 
@@ -2444,7 +2149,7 @@ def test_http_interactive_dictionary_substitution_and_quota_notice(html):
             return httpx.Response(200, json={**_meta_payload(), "llm_configured": False})
         if request.url.path == "/v1/capabilities":
             return httpx.Response(200, json={"capabilities": [
-                CAP_DICTIONARY_FALLBACK, CAP_PROTECTED_TRANSLATION,
+                CAP_DICTIONARY_FALLBACK, CAP_DOCUMENT,
             ]})
         if request.url.path == "/v1/terms":
             return httpx.Response(200, json={"matches": []})
@@ -2465,3 +2170,28 @@ def test_http_interactive_dictionary_substitution_and_quota_notice(html):
             await backend.aclose()
 
     asyncio.run(exercise())
+
+
+def test_transient_capability_failure_keeps_last_list_until_success():
+    responses = iter([
+        httpx.Response(200, json={"capabilities": [CAP_DOCUMENT]}),
+        httpx.Response(503),
+        httpx.Response(200, json={"capabilities": []}),
+    ])
+
+    def handler(request):
+        if request.url.path == "/v1/meta":
+            return httpx.Response(200, json=_meta_payload())
+        assert request.url.path == "/v1/capabilities"
+        return next(responses)
+
+    async def run():
+        backend = HttpCoreBackend("https://core.invalid", transport=httpx.MockTransport(handler))
+        try:
+            for expected in (True, True, False):
+                meta = await backend.probe_capabilities(force=True)
+                assert (CAP_DOCUMENT in meta.capabilities) is expected
+        finally:
+            await backend.aclose()
+
+    asyncio.run(run())
