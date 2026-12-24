@@ -119,6 +119,7 @@ _PRE_SEND_REJECT_REASONS = frozenset({"gated", "aborted", *_PRE_SEND_REJECT_MAP}
 RECOVERABLE_CHANNEL_REASONS = frozenset(
     {
         "document_unavailable",
+        "edit_yield",
         "queue_full",
         "llm_budget",
         "operation_budget",
@@ -967,9 +968,9 @@ def _try_abort_superseded_operations(state: "_PostState") -> list[ChannelOperati
     active_ops = state.op_registry.get_active(post_key)
     if not active_ops:
         return []
-    # Never abort an in-flight edit if this incoming edit will permanently yield
-    # on per-minute headroom (otherwise both edits are lost). Original posts are
-    # always eligible because a takeover edit proceeds as a new post (no yield).
+    # Let an admitted edit finish when its replacement must wait for capacity.
+    # The queue buffers the newer version. A takeover of an original post
+    # still runs as a new post and does not yield.
     allowed_kinds: frozenset[ChannelOperationKind] = frozenset({"original", "edit"})
     if any(op.kind == "edit" for op in active_ops):
         pipeline_plain = strip_telegram_wrapper_noise(
@@ -1140,6 +1141,13 @@ def _note_missed_post(
     ]
     key = (chat.id, message.message_id)
     album = getattr(message, "media_group_id", None)
+    if outcome.reason == "edit_yield":
+        queue = context.application.bot_data[CHANNEL_QUEUE_KEY]
+        pending = queue.get_buffered_supersede(*key) or queue.get(*key)
+        if pending and pending.attempts < queue.max_attempts:
+            # The queued version also supersedes any earlier failure for this post.
+            reply_index.forget_missed_posts(key)
+            return
     if outcome.kind == "delivered":
         reply_index.forget_missed_posts(key, (chat.id, album))
         return
@@ -2053,7 +2061,7 @@ async def _pre_translation_gates(state: _PostState) -> ChannelPostOutcome | None
         )
         return ChannelPostOutcome("permanent_skip", "delivery_unknown_cap")
     if state.is_edit and _edit_lacks_headroom(state.runtime, state.required_calls):
-        return state.exit("skipped", "edit_yield", "permanent_skip")
+        return state.recover("skipped", "edit_yield")
     return None
 
 

@@ -2689,12 +2689,14 @@ def _missed_post_lines(reply_index: ChannelReplyIndex) -> str:
     )
     detail = "、".join(f"{label} {count}" for label, count in rules.most_common())
     missing = sum(row["reason"] == "document_unavailable" for row in rows)
+    yielded = sum(row["reason"] == "edit_yield" for row in rows)
     return (
         f"最近一次收到频道更新：{seen}\n"
         f"近 7 天没翻成或没发成的频道更新（含编辑）：按规则不翻 {counts['rule']}"
         f"{f'（{detail}）' if detail else ''}，"
         f"排队或调用次数超限 {counts['capacity']}，翻译失败 {counts['failed']}，"
         f"发送失败或结果不明 {counts['delivery']}"
+        + (f"\n其中因优先翻译新帖而未能更新的编辑：{yielded}" if yielded else "")
         + (f"\nCore 不支持文档翻译，受影响的长文或带格式帖子：{missing}" if missing else "")
     )
 

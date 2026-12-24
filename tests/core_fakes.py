@@ -87,7 +87,7 @@ class ChannelCore:
         )
 
 
-def document_stream(body, translate, *, units=1):
+def document_stream(body, translate, *, units=1, plain_fallback=False):
     """One checked SSE result for the fake HTTP servers."""
     import json
 
@@ -102,6 +102,9 @@ def document_stream(body, translate, *, units=1):
         start, end = i * len(source) // units, (i + 1) * len(source) // units
         bounds = dict(start=start, core_start=start, end=end, core_end=end)
         events.append(("unit", bounds))
+        if plain_fallback:
+            events.append(("segment", dict(**bounds, text=translate(source), kind="llm", dictionary_miss=False)))
+            continue
         events.append(("segment", dict(
             **bounds, text="".join(p["text"] for p in parts) if units == 1 else translate(source[start:end]),
             parts=parts if units == 1 else None, kind="llm", dictionary_miss=False,

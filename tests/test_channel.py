@@ -5485,27 +5485,78 @@ def test_unsupported_document_waits_until_edit_removes_translatable_text(sample_
     asyncio.run(run())
 
 
-def test_yielded_edit_keeps_rate_limited_update(monkeypatch, sample_db):
-    from wuwaterm_telegram.channel import _handle_channel_post
+def test_yielded_edit_replaces_rate_limited_update(monkeypatch, sample_db):
+    from wuwaterm_telegram.channel import _handle_channel_post, execute_queued_channel_task
+    from wuwaterm_telegram.channel_queue import ChannelTaskQueue
+    from wuwaterm_telegram.channel_runtime import ChannelRuntime
     from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
 
-    def translate(_text, _locks):
+    calls = []
+
+    def translate(text, _locks):
         if len(calls) == 1:
             return "Original translation."
-        raise LLMTranslationError("busy", reason="rate_limited")
+        if len(calls) == 2:
+            raise LLMTranslationError("busy", reason="rate_limited")
+        assert text == CN_TEXT + "最新正文"
+        return "Latest translation."
 
-    calls = []
     enable_mock_llm(monkeypatch, calls, translate)
-    ctx = make_context(sample_db, config=BotConfig(owner_user_id=11, channel_llm_calls_per_minute=4))
+    ctx = make_context(sample_db)
+    ctx.application.bot = ctx.bot
+    data = ctx.application.bot_data
+    clock = [0.0]
+    data[CHANNEL_RUNTIME_KEY] = ChannelRuntime(
+        max_active=1, max_pending=1, llm_calls_per_minute=4, clock=lambda: clock[0]
+    )
+    queue = data[CHANNEL_QUEUE_KEY] = ChannelTaskQueue(base_backoff_seconds=0)
     now = datetime.now(timezone.utc)
 
+    async def replay(task):
+        return await execute_queued_channel_task(ctx.application, task)
+
     async def run():
-        original, _ = channel_update(text=CN_TEXT, date=now, update_id=1)
+        original, message = channel_update(text=CN_TEXT, date=now, update_id=1)
         assert (await _handle_channel_post(original, ctx)).kind == "delivered"
-        for version, reason in [(2, "rate_limited"), (3, "edit_yield")]:
-            edit, _ = channel_update(text=CN_TEXT + "更新", date=now, edit_date=now, update_id=version)
+        for version, suffix, reason in [(2, "更新", "rate_limited"), (3, "最新正文", "edit_yield")]:
+            edit, _ = channel_update(text=CN_TEXT + suffix, date=now, edit_date=now, update_id=version)
             assert (await _handle_channel_post(edit, ctx)).reason == reason
-            pending = ctx.application.bot_data[CHANNEL_QUEUE_KEY].get(-2001, 4001)
-            assert pending is not None and pending.update_id == 2
+            pending = queue.get(-2001, 4001)
+            assert pending is not None and pending.update_id == version
+            assert pending.plain == CN_TEXT + suffix
+
+        assert await queue.process_once(replay)
+        assert queue.stats().pending == 1 and not ctx.bot.edits
+        assert not data[CHANNEL_REPLY_INDEX_KEY].missed_posts()
+        clock[0] += 61
+        assert await queue.process_once(replay)
+        assert ctx.bot.edits == [("Latest translation.", None, -2001, 5001)]
+        assert len(message.replies) == 1 and not ctx.bot.sent_messages
+
+    asyncio.run(run())
+
+
+def test_plain_document_fallback_keeps_visible_url_and_ampersand(sample_db):
+    from core_fakes import document_stream
+
+    source = "详情见https://example.org，欢迎大家参加 A&B"
+    target = "See https://example.org, join us for A&B"
+
+    def handler(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"llm_configured": True, "capabilities": ["document-translation-v1"]})
+        assert request.url.path == "/v1/documents/translations"
+        body = json.loads(request.content)
+        assert body["source"] == source and body["fallback_to_plain"]
+        return httpx.Response(200, text=document_stream(body, lambda _: target, plain_fallback=True))
+
+    async def run():
+        ctx, backend = _make_http_channel_context(sample_db, httpx.MockTransport(handler))
+        update, message = channel_update(text=source, text_html="<b>" + source.replace("&", "&amp;") + "</b>")
+        try:
+            await channel_post_handler(update, ctx)
+            assert message.replies == [(target, None, 4001)]
+        finally:
+            await backend.aclose()
 
     asyncio.run(run())
