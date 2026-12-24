@@ -101,7 +101,6 @@ from .runtime_keys import (
 from .settings import ChatSettings, ChatSettingsDurabilityError, ChatSettingsError
 from .state_paths import state_paths
 from .telegram_html import (
-    contains_link,
     normalize_telegram_html,
     strip_telegram_html,
     validate_telegram_html,
@@ -2790,7 +2789,7 @@ async def _http_translation_reply(
     to_chinese = _resolve_direction_for_http(direction_text, request.forced_to_chinese)
 
     # Exact dictionary hit takes precedence over markup (dictionary-first).
-    if request.html and len(prepared) <= LLM_INPUT_CHAR_LIMIT and not contains_link(prepared):
+    if request.html and len(prepared) <= LLM_INPUT_CHAR_LIMIT:
         try:
             exact = await backend.lookup_exact(prepared, to_chinese=to_chinese)
         except CoreBackendError:

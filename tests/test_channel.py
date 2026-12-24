@@ -5246,7 +5246,7 @@ def test_channel_samples_record_delivered_post_only_when_enabled(
     assert not samples.exists()
 
     def response(locked_text, _locks):
-        return html_with_segments(locked_text, "", "translated", " ", " x")
+        return html_with_segments(locked_text, "", "translated", " & x")
 
     enable_mock_llm(monkeypatch, calls, response)
     context = make_context(
@@ -5481,5 +5481,31 @@ def test_unsupported_document_waits_until_edit_removes_translatable_text(sample_
             assert not original.replies and not changed.replies
         finally:
             await backend.aclose()
+
+    asyncio.run(run())
+
+
+def test_yielded_edit_keeps_rate_limited_update(monkeypatch, sample_db):
+    from wuwaterm_telegram.channel import _handle_channel_post
+    from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
+
+    def translate(_text, _locks):
+        if len(calls) == 1:
+            return "Original translation."
+        raise LLMTranslationError("busy", reason="rate_limited")
+
+    calls = []
+    enable_mock_llm(monkeypatch, calls, translate)
+    ctx = make_context(sample_db, config=BotConfig(owner_user_id=11, channel_llm_calls_per_minute=4))
+    now = datetime.now(timezone.utc)
+
+    async def run():
+        original, _ = channel_update(text=CN_TEXT, date=now, update_id=1)
+        assert (await _handle_channel_post(original, ctx)).kind == "delivered"
+        for version, reason in [(2, "rate_limited"), (3, "edit_yield")]:
+            edit, _ = channel_update(text=CN_TEXT + "更新", date=now, edit_date=now, update_id=version)
+            assert (await _handle_channel_post(edit, ctx)).reason == reason
+            pending = ctx.application.bot_data[CHANNEL_QUEUE_KEY].get(-2001, 4001)
+            assert pending is not None and pending.update_id == 2
 
     asyncio.run(run())

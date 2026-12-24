@@ -70,7 +70,6 @@ from .runtime_keys import (
 )
 from .settings import ChatSettings
 from .telegram_html import (
-    contains_link,
     normalize_telegram_html,
     split_telegram_html,
     strip_telegram_html,
@@ -1594,7 +1593,6 @@ async def _lookup_official(
 
     if not (
         len(query) <= HTTP_TERM_QUERY_MAX_CHARS
-        and not contains_link(query)
         and "\n" not in query
         and "\r" not in query
     ):
@@ -1932,11 +1930,10 @@ async def _process_channel_post(
         claimed = await _claim_post(state)
         if claimed is not None:
             return claimed
-        if state.started_as_edit and not state.from_queue:
-            # The previous body is obsolete even if this edit fails classification.
-            queue.cancel_pending(chat_id, state.message_id, update_id=state.update_id)
         rejected = _classify_post(state)
         if rejected is not None:
+            if state.started_as_edit and not state.from_queue:
+                queue.cancel_pending(chat_id, state.message_id, update_id=state.update_id)
             return rejected
         _plan_operation(state)
         official, rejected = await _lookup_official(state)

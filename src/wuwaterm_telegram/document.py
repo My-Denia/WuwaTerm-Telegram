@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from bisect import bisect_left
-from html import escape
 from itertools import accumulate
 from typing import Any
 
@@ -18,7 +17,6 @@ from .telegram_html import (
     TelegramHTMLIntegrityError,
     protect_telegram_html,
     restore_telegram_html,
-    contains_link,
     telegram_html_has_tags,
     validate_telegram_html,
 )
@@ -26,12 +24,7 @@ from .telegram_html import (
 
 class Document:
     def __init__(self, plain: str, html: str | None, to_chinese: bool | None):
-        if telegram_html_has_tags(html):
-            self.markup = protect_telegram_html(html)
-        elif contains_link(plain):
-            self.markup = protect_telegram_html(escape(plain, quote=False))
-        else:
-            self.markup = None
+        self.markup = protect_telegram_html(html) if html and telegram_html_has_tags(html) else None
         self.source = "".join(self.markup.visible_segments) if self.markup else plain
         self.direction = None if to_chinese is None else ("zh" if to_chinese else "en")
         self.segments: dict[int, dict[str, Any]] = {}

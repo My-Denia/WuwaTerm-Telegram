@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from html import unescape
+from html import escape, unescape
 from html.parser import HTMLParser
 import re
 from typing import Callable
@@ -46,7 +46,6 @@ _ENTITY_RE = re.compile(
     r"&(?:#[xX][0-9A-Fa-f]+|#[0-9]+|[A-Za-z][A-Za-z0-9]+);"
 )
 _TAG_NAME_RE = re.compile(r"^<\s*(/?)\s*([A-Za-z][A-Za-z0-9-]*)")
-_LINK = re.compile(r"(?:https?://|tg://|www\.)[^\s<>]+", re.IGNORECASE)
 _HTML_TAG_PRESENT_RE = re.compile(r"</?[A-Za-z][^>]*>")
 _CODE_LANG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_+#.-]{1,64}\Z")
 _TG_TIME_UNIX_RE = re.compile(r"^-?[0-9]{1,16}\Z")
@@ -120,24 +119,15 @@ class TelegramHTMLIntegrityError(ValueError):
     """Translated HTML no longer contains the protected source structure."""
 
 
-def contains_link(text: str) -> bool:
-    return bool(_LINK.search(text))
-
-
 def telegram_html_has_tags(html_text: str | None) -> bool:
     """True when ``html_text`` contains at least one HTML tag."""
     return bool(html_text and _HTML_TAG_PRESENT_RE.search(html_text))
 
 
 def restore_telegram_html(segments: list[str], source: ProtectedText) -> str:
-    """Restore only the original tags and entities at the protected boundaries."""
-    translated = ProtectedText(tuple(segments), source.structures)
-    for segment in translated.visible_segments:
-        if "<" in segment or _structural_tokens(segment):
-            raise TelegramHTMLIntegrityError("translated text added HTML structure")
-    restored = translated.render()
-    if _structural_tokens(restored) != tuple(s.original for s in translated.structures):
-        raise TelegramHTMLIntegrityError("restored HTML structure changed")
+    """Escape translated text before restoring the original tags."""
+    visible = tuple(escape(text, quote=False) for text in segments)
+    restored = ProtectedText(visible, source.structures).render()
     if not validate_telegram_html(restored):
         raise TelegramHTMLIntegrityError("restored HTML is invalid")
     return restored
@@ -158,7 +148,7 @@ def _tag_end(text: str, start: int) -> int | None:
     return None
 
 
-def _structural_spans(html_text: str, *, links: bool = False) -> tuple[tuple[int, int], ...]:
+def _structural_spans(html_text: str) -> tuple[tuple[int, int], ...]:
     spans: list[tuple[int, int]] = []
     index = 0
     while index < len(html_text):
@@ -168,10 +158,6 @@ def _structural_spans(html_text: str, *, links: bool = False) -> tuple[tuple[int
                 spans.append((index, end))
                 index = end
                 continue
-        if links and (url := _LINK.match(html_text, index)):
-            spans.append(url.span())
-            index = url.end()
-            continue
         if html_text[index] == "&":
             match = _ENTITY_RE.match(html_text, index)
             if match is not None:
@@ -182,23 +168,19 @@ def _structural_spans(html_text: str, *, links: bool = False) -> tuple[tuple[int
     return tuple(spans)
 
 
-def _structural_tokens(html_text: str) -> tuple[str, ...]:
-    return tuple(html_text[start:end] for start, end in _structural_spans(html_text, links=True))
-
-
 def protect_telegram_html(html_text: str) -> ProtectedText:
-    """Supply exact tags and entities as opaque Core structures."""
-
+    """Keep tags local and send visible text, including decoded entities."""
     normalized = normalize_telegram_html(html_text)
     segments: list[str] = []
     structures: list[ProtectedStructure] = []
     cursor = 0
-    for start, end in _structural_spans(normalized, links=True):
-        segments.append(normalized[cursor:start])
-        raw = normalized[start:end]
-        structures.append(ProtectedStructure(raw, unescape(raw) if raw.startswith("&") else ""))
+    for start, end in _structural_spans(normalized):
+        if normalized[start] != "<":
+            continue
+        segments.append(unescape(normalized[cursor:start]))
+        structures.append(ProtectedStructure(normalized[start:end]))
         cursor = end
-    segments.append(normalized[cursor:])
+    segments.append(unescape(normalized[cursor:]))
     return ProtectedText(tuple(segments), tuple(structures))
 
 
