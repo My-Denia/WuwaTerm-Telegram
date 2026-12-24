@@ -1248,10 +1248,11 @@ def _note_missed_post(
     if outcome.reason == "no_text" and album:
         key = (chat.id, album)
     previous = reply_index.missed_post(key)
-    replayed = bool(getattr(context, "_from_channel_queue", False))
-    # A queued retry that ran out of time says nothing new about the cause.
-    if replayed and previous and outcome.kind == "expired":
+    # Running out of time later (a queued retry, an edit of an old post) says
+    # nothing new about why the post has no translation.
+    if previous and outcome.kind == "expired":
         return
+    replayed = bool(getattr(context, "_from_channel_queue", False))
     if outcome.reason in RULE_SKIP_LABELS:
         category = "rule"
     elif outcome.reason in _CAPACITY_MISS_REASONS:

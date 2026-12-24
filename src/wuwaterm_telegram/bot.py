@@ -2698,9 +2698,9 @@ def _missed_post_lines(reply_index: ChannelReplyIndex) -> str:
     detail = "、".join(f"{label} {count}" for label, count in rules.most_common())
     return (
         f"最近一次收到频道更新：{seen}\n"
-        f"近 7 天没翻成或没发成的帖子：按规则不翻 {counts['rule']}"
+        f"近 7 天没翻成或没发成的频道更新（含编辑）：按规则不翻 {counts['rule']}"
         f"{f'（{detail}）' if detail else ''}，"
-        f"排队或额度不够 {counts['capacity']}，翻译失败 {counts['failed']}，"
+        f"排队或调用次数超限 {counts['capacity']}，翻译失败 {counts['failed']}，"
         f"发送失败或结果不明 {counts['delivery']}"
     )
 
