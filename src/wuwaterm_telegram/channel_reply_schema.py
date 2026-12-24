@@ -3,11 +3,21 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 import math
 from typing import Any
 
 
 CHANNEL_REPLY_INDEX_VERSION = 1
+MISSED_POSTS_MAX_ENTRIES = 200
+_MISSED_POST_FIELDS = {
+    "at": str,
+    "outcome": str,
+    "reason": str,
+    "length": int,
+    "edit": bool,
+    "media": str,
+}
 
 
 class ChannelReplyPayloadError(ValueError):
@@ -75,6 +85,36 @@ def parse_channel_reply_payload(
                 raise
             malformed = True
     return ChannelReplyPayload(parsed, observed, malformed)
+
+
+def parse_missed_posts(payload: dict) -> tuple[str | None, list[dict]]:
+    """Read the optional missed-post trail, dropping whatever is malformed.
+
+    Never rejects the payload: the trail is for reading back later, and a bad
+    row must not take the reply ids down with it.
+    """
+    last_update = payload.get("last_channel_update")
+    raw_rows = payload.get("missed_posts")
+    rows = [
+        {name: raw[name] for name in _MISSED_POST_FIELDS}
+        for raw in (raw_rows if isinstance(raw_rows, list) else [])
+        if isinstance(raw, dict)
+        and all(type(raw.get(name)) is kind for name, kind in _MISSED_POST_FIELDS.items())
+        and _is_aware_time(raw["at"])
+    ]
+    return (
+        last_update if _is_aware_time(last_update) else None,
+        rows[-MISSED_POSTS_MAX_ENTRIES:],
+    )
+
+
+def _is_aware_time(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        return datetime.fromisoformat(value).utcoffset() is not None
+    except ValueError:
+        return False
 
 
 def _parse_observed_row(raw: Any) -> ChannelReplyObservedRow:

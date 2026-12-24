@@ -148,6 +148,59 @@ RECOVERABLE_CHANNEL_REASONS = frozenset(
 )
 
 
+# Why a post ended without a translation. A reason listed here is a rule doing
+# its job, and its label is what the owner reads in /status.
+RULE_SKIP_LABELS = {
+    "no_text": "没有文字",
+    "language_threshold": "中文或英文字数太少",
+    "too_long": "超过长度上限",
+    "disabled": "自动翻译没开",
+    "not_authorized": "群没有授权",
+    "stale": "帖子过期",
+    "expired": "帖子过期",
+    "gated": "发送前过期或授权取消",
+    "authorization_changed": "授权被取消",
+    "authorization_changed_after_wait": "授权被取消",
+    "authorization_changed_before_llm": "授权被取消",
+    "authorization_changed_before_delivery": "授权被取消",
+    "edit_untracked": "改的是没有记录的旧帖",
+    "edit_untracked_no_date": "改的是没有记录的旧帖",
+}
+_CAPACITY_MISS_REASONS = frozenset(
+    {
+        "llm_budget",
+        "queue_full",
+        "operation_budget",
+        "edit_yield",
+        "stale_after_wait",
+        "stale_before_llm",
+    }
+)
+# Delivery trouble whose outcome kind is not already ``uncertain_delivery``.
+_DELIVERY_MISS_REASONS = frozenset(
+    {
+        "BadRequest",
+        "RetryAfter",
+        "edit_target_unavailable",
+        "delivery_persist_failed",
+        "delivery_unknown_cap",
+        "queue_persistence_corrupt",
+    }
+)
+# Checked in order: an animation also carries ``document``.
+_MEDIA_ATTRIBUTES = (
+    "photo",
+    "video",
+    "animation",
+    "document",
+    "audio",
+    "voice",
+    "video_note",
+    "sticker",
+    "poll",
+)
+
+
 # Durable task state each replayed post outcome maps onto.
 _TASK_STATE_BY_OUTCOME = {
     "delivered": "completed",
@@ -1167,7 +1220,67 @@ async def channel_post_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     handle it as the first translatable version of that post; Telegram can
     deliver media posts before their caption/text is available.
     """
+    # Only live updates come through here; queue replays and explicit resends
+    # call ``_handle_channel_post`` directly.
+    context.application.bot_data[CHANNEL_REPLY_INDEX_KEY].note_channel_update(
+        _iso_utc(datetime.now(timezone.utc))
+    )
     await _handle_channel_post(update, context)
+
+
+def _note_missed_post(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, outcome: ChannelPostOutcome
+) -> None:
+    """Keep or clear the record of why a post ended without a translation."""
+    message = update.effective_message
+    chat = update.effective_chat
+    if message is None or chat is None or outcome.kind == "already_handled":
+        return
+    reply_index: ChannelReplyIndex = context.application.bot_data[
+        CHANNEL_REPLY_INDEX_KEY
+    ]
+    key = (chat.id, message.message_id)
+    album = getattr(message, "media_group_id", None)
+    if outcome.kind == "delivered":
+        reply_index.forget_missed_posts(key, (chat.id, album))
+        return
+    # The uncaptioned items of one album share a row.
+    if outcome.reason == "no_text" and album:
+        key = (chat.id, album)
+    previous = reply_index.missed_post(key)
+    replayed = bool(getattr(context, "_from_channel_queue", False))
+    # A queued retry that ran out of time says nothing new about the cause.
+    if replayed and previous and outcome.kind == "expired":
+        return
+    if outcome.reason in RULE_SKIP_LABELS:
+        category = "rule"
+    elif outcome.reason in _CAPACITY_MISS_REASONS:
+        category = "capacity"
+    elif outcome.kind == "uncertain_delivery" or outcome.reason in _DELIVERY_MISS_REASONS:
+        category = "delivery"
+    else:
+        category = "failed"
+    if replayed:
+        # The replay proxy carries no attachments.
+        media = previous["media"] if previous else "unknown"
+    else:
+        media = next(
+            (name for name in _MEDIA_ATTRIBUTES if getattr(message, name, None)),
+            "text",
+        )
+    reply_index.note_missed_post(
+        key,
+        {
+            "at": _iso_utc(
+                getattr(message, "date", None) or datetime.now(timezone.utc)
+            ),
+            "outcome": category,
+            "reason": outcome.reason,
+            "length": len(message.text or message.caption or ""),
+            "edit": getattr(message, "edit_date", None) is not None,
+            "media": media,
+        },
+    )
 
 
 @dataclass
@@ -1822,6 +1935,20 @@ async def _deliver_translation(
 
 
 async def _handle_channel_post(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> ChannelPostOutcome:
+    try:
+        outcome = await _process_channel_post(update, context)
+    except Exception:
+        _note_missed_post(
+            update, context, ChannelPostOutcome("permanent_skip", "internal_error")
+        )
+        raise
+    _note_missed_post(update, context, outcome)
+    return outcome
+
+
+async def _process_channel_post(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> ChannelPostOutcome:
     config: BotConfig = context.application.bot_data[CONFIG_KEY]
