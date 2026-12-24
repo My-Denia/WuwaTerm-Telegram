@@ -1686,7 +1686,10 @@ class HttpCoreBackend:
                             and len(doc.segments) > previous
                         ):
                             return None
-                        raise CoreBackendError("invalid_response")
+                        # Out of time with nothing new is a slow call, not a bad answer.
+                        raise CoreBackendError(
+                            "timeout" if frame["reason"] == "time_limit" else "invalid_response"
+                        )
                 raise CoreBackendError("request")
 
         try:
