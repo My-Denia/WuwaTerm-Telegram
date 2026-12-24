@@ -636,12 +636,21 @@ def test_channel_dictionary_hit_ignores_a_wrapper_prefix_with_rendered_html(
     disable_llm(monkeypatch)
     llm_calls = forbid_llm_call(monkeypatch)
     update, message = channel_update(text="[spoiler]\n声骸", message_id=4045)
-    context = make_context(sample_db)
+    samples = sample_db.parent / "channel_samples.jsonl"
+    context = make_context(
+        sample_db,
+        config=BotConfig(
+            rate_limit_per_minute=10,
+            owner_user_id=11,
+            channel_samples_path=str(samples),
+        ),
+    )
 
     asyncio.run(channel_post_handler(update, context))
 
     assert message.replies == [("Echo", None, 4045)]
     assert llm_calls == []
+    assert json.loads(samples.read_text(encoding="utf-8"))["source"] == "声骸"
 
 
 def test_channel_html_post_keeps_wrapper_markup_but_translates_to_english(
@@ -663,6 +672,57 @@ def test_channel_html_post_keeps_wrapper_markup_but_translates_to_english(
         (True, False)
     ]
     assert "Wuthering Waves 3.7" in message.replies[0][0]
+
+
+@pytest.mark.parametrize(
+    ("edited_translation", "rules"),
+    [
+        ("\nThe update is ready\nXYZ", set()),
+        ("\nThe update is ready", {"output_check_rule:line_count_mismatch"}),
+    ],
+)
+def test_channel_formatted_edit_is_checked_against_the_text_sent(
+    monkeypatch, sample_db, tmp_path, edited_translation, rules
+):
+    samples = tmp_path / "channel_samples.jsonl"
+    enable_mock_llm(
+        monkeypatch,
+        [],
+        lambda locked_text, _locks: html_with_segments(
+            locked_text,
+            "",
+            "[Wuthering Waves 3.7]",
+            edited_translation if "XYZ" in locked_text else "\nThe update is ready",
+        ),
+    )
+    context = make_context(
+        sample_db,
+        config=BotConfig(
+            rate_limit_per_minute=10,
+            owner_user_id=11,
+            channel_samples_path=str(samples),
+        ),
+    )
+    now = datetime.now(timezone.utc)
+
+    for body, edit_date in (
+        ("版本内容已经更新完毕", None),
+        ("版本内容已经更新完毕\nXYZ", now),
+    ):
+        update, message = channel_update(
+            text=f"[Wuthering Waves 3.7]\n{body}",
+            text_html=f"<b>[Wuthering Waves 3.7]</b>\n{body}",
+            message_id=4033,
+            date=now,
+            edit_date=edit_date,
+        )
+        asyncio.run(channel_post_handler(update, context))
+
+    outcomes = context.application.bot_data[CHANNEL_RUNTIME_KEY].snapshot().outcomes
+    assert {key for key in outcomes if key.startswith("output_check_rule:")} == rules
+    record = json.loads(samples.read_text(encoding="utf-8").splitlines()[-1])
+    assert record["edit"] is True
+    assert record["source"] == message.text
 
 
 def test_channel_no_html_dictionary_hit_still_exact(monkeypatch, sample_db):
@@ -5276,7 +5336,7 @@ def test_channel_samples_record_delivered_post_only_when_enabled(
     assert record["latency_ms"] >= 0
     assert record["direction"] == "to_en"
     assert record["mode"] == "HTML"
-    assert record["source"] == CN_TEXT
+    assert record["source"] == f"{CN_TEXT} & x"
     assert record["translation"] == "translated & x"
     assert record["core_version"] and record["bot_version"]
     assert samples.stat().st_mode & 0o777 == 0o600
