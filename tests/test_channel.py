@@ -2316,20 +2316,64 @@ def test_edit_with_no_tracked_reply_and_no_date_is_silent(monkeypatch, sample_db
     assert calls == []
 
 
-def test_fresh_edit_without_observed_post_is_silent(monkeypatch, sample_db):
+def test_edit_of_never_seen_post_translates_once_then_edits_that_reply(
+    monkeypatch, sample_db, caplog
+):
     calls = []
     enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: "translated")
     context = make_context(sample_db)
     now = datetime.now(timezone.utc)
 
-    edit_update, edit_message = channel_update(
+    first_update, first_message = channel_update(
         text=CN_TEXT, message_id=4210, date=now, edit_date=now
     )
-    asyncio.run(channel_post_handler(edit_update, context))
+    first_update.edited_message = first_message
+    with caplog.at_level(logging.INFO, logger="wuwaterm_telegram.channel"):
+        asyncio.run(channel_post_handler(first_update, context))
+    assert first_message.replies == [("translated", None, 4210)]
+    assert "update=edited_message" in caplog.text
 
-    assert edit_message.replies == []
-    assert context.bot.edits == []
-    assert calls == []
+    again_update, again_message = channel_update(
+        text=CN_TEXT + "又改了一次。", message_id=4210, date=now, edit_date=now
+    )
+    asyncio.run(channel_post_handler(again_update, context))
+    assert again_message.replies == []
+    assert len(context.bot.edits) == 1
+    assert len(calls) == 2
+
+
+def test_edit_after_uncertain_delivery_stays_silent_even_once_discarded(
+    monkeypatch, sample_db
+):
+    from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
+
+    calls = []
+    enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: "translated")
+    context = make_context(sample_db)
+    now = datetime.now(timezone.utc)
+
+    async def failing_reply(*_args, **_kwargs):
+        raise TelegramError("transient send failure")
+
+    async def edit():
+        update, message = channel_update(
+            text=CN_TEXT, message_id=4211, date=now, edit_date=now
+        )
+        await channel_post_handler(update, context)
+        assert message.replies == []
+
+    async def run():
+        update, message = channel_update(text=CN_TEXT, message_id=4211, date=now)
+        message.reply_text = failing_reply
+        await channel_post_handler(update, context)
+        await edit()
+        # Discarding the record removes the last trace except the claim.
+        queue = context.application.bot_data[CHANNEL_QUEUE_KEY]
+        assert queue.discard_delivery_unknown(-2001, 4211) == (True, "discarded")
+        await edit()
+        assert len(calls) == 1
+
+    asyncio.run(run())
 
 
 def test_fresh_edit_for_observed_untranslated_post_translates_once(
@@ -3357,7 +3401,8 @@ def test_observed_without_reply_survives_restart_so_caption_edit_translates(
         assert edit_message.replies == [("translated", None, 4262)]
         assert len(calls) == 1
 
-        # A post never observed before its edit keeps the edit_untracked contract.
+        # A post published before this restart may already have had an uncertain
+        # delivery, so an edit of one with no record stays untracked.
         untracked_update, untracked_message = channel_update(
             text=CN_TEXT, message_id=4263, date=now, edit_date=now
         )

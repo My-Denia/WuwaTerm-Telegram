@@ -1017,6 +1017,7 @@ def _channel_event(
     direction: str = "unknown",
     text_len: int = 0,
     mode: str = "none",
+    update_type: str | None = None,
 ) -> None:
     runtime.record(stage, reason)
     snapshot = runtime.snapshot()
@@ -1027,7 +1028,7 @@ def _channel_event(
     )
     log(
         "channel_translation stage=%s reason=%s chat=%s incoming_message=%s "
-        "edit=%s direction=%s text_len=%s mode=%s active=%s pending=%s high_water=%s",
+        "edit=%s direction=%s text_len=%s mode=%s active=%s pending=%s high_water=%s%s",
         stage,
         reason,
         redact_id(chat_id),
@@ -1039,6 +1040,7 @@ def _channel_event(
         snapshot.active,
         snapshot.pending,
         snapshot.high_water,
+        f" update={update_type}" if update_type else "",
     )
 
 
@@ -1121,9 +1123,10 @@ async def channel_post_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     channel posts (a notice comment under every post would be spam).
 
     An edited post updates the bot's existing reply for that post in place
-    (tracked per (chat, post) in memory). If a fresh edit has no tracked reply,
-    handle it as the first translatable version of that post; Telegram can
-    deliver media posts before their caption/text is available.
+    (tracked per (chat, post) in memory). If a fresh edit has no tracked reply
+    and nothing can have been sent for the post, handle it as the first
+    translatable version; Telegram can deliver media posts before their
+    caption/text is available, or first deliver a post already edited.
     """
     # Only live updates come through here; queue replays and explicit resends
     # call ``_handle_channel_post`` directly.
@@ -1464,7 +1467,12 @@ async def _claim_edit(state: _PostState) -> ChannelPostOutcome | None:
             return None
         if getattr(state.message, "date", None) is None:
             return state.exit("skipped", "edit_untracked_no_date", "permanent_skip", is_edit=True)
-        if chat_id is None or not reply_index.was_observed_without_reply(chat_id, message_id):
+        # The first sight of a post may already carry edit_date, so an edit is
+        # new when the post was seen without a reply or was never handled.
+        if chat_id is None or not (
+            reply_index.was_observed_without_reply(chat_id, message_id)
+            or reply_index.is_unhandled(chat_id, message_id, state.message.date.timestamp())
+        ):
             return state.exit("skipped", "edit_untracked", "permanent_skip", is_edit=True)
         claim = reply_index.claim_original(chat_id, message_id, resume_observed=True, resume_partial=False)
         if claim.role == "producer":
@@ -1908,7 +1916,11 @@ async def _process_channel_post(
         length_limit=length_limit,
         had_raw_html=had_raw_html,
     )
-    state.event("received", "update")
+    update_type = next(
+        (k for k in ("edited_message", "message") if getattr(update, k, None) is not None),
+        "replay",
+    )
+    state.event("received", "update", update_type=update_type)
 
     if not config.channel_autotranslate:
         return state.exit("skipped", "disabled", "permanent_skip")
