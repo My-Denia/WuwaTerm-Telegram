@@ -1141,13 +1141,6 @@ def _note_missed_post(
     ]
     key = (chat.id, message.message_id)
     album = getattr(message, "media_group_id", None)
-    if outcome.reason == "edit_yield":
-        queue = context.application.bot_data[CHANNEL_QUEUE_KEY]
-        pending = queue.get_buffered_supersede(*key) or queue.get(*key)
-        if pending and pending.attempts < queue.max_attempts:
-            # The queued version also supersedes any earlier failure for this post.
-            reply_index.forget_missed_posts(key)
-            return
     if outcome.kind == "delivered":
         reply_index.forget_missed_posts(key, (chat.id, album))
         return
