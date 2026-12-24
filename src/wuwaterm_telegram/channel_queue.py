@@ -264,6 +264,7 @@ class TaskExecutionOutcome:
 
     status: str  # "completed" | "retry" | "delivery_unknown" | "failed" | "expired"
     reason: str = ""
+    retry_after_seconds: float = 0.0  # least wait before a retry
 
 
 TaskExecutor = Callable[[ChannelTask], Awaitable[TaskExecutionOutcome]]
@@ -1341,6 +1342,7 @@ class ChannelTaskQueue:
         retryable: bool = True,
         now: float | None = None,
         lease_id: int | None = None,
+        min_delay_seconds: float = 0.0,
     ) -> ChannelTaskState:
         """Retry with exponential backoff or move to terminal failed/expired/unknown state."""
         now = self._clock() if now is None else now
@@ -1393,7 +1395,7 @@ class ChannelTaskQueue:
             self._persist(now=now)
             return ChannelTaskState.EXPIRED
         if retryable and task.attempts < self.max_attempts:
-            delay = self.backoff_delay(task.attempts)
+            delay = max(self.backoff_delay(task.attempts), min_delay_seconds)
             if now + delay >= task.expires_at:
                 self._wipe_and_remove(key, ChannelTaskState.EXPIRED, count_key="expired")
                 self._persist(now=now)
@@ -1589,6 +1591,7 @@ class ChannelTaskQueue:
                 retryable=True,
                 now=now,
                 lease_id=lease_id,
+                min_delay_seconds=outcome.retry_after_seconds,
             )
         else:
             self.fail_or_requeue(
