@@ -2696,7 +2696,7 @@ def _missed_post_lines(reply_index: ChannelReplyIndex) -> str:
         f"{f'（{detail}）' if detail else ''}，"
         f"排队或调用次数超限 {counts['capacity']}，翻译失败 {counts['failed']}，"
         f"发送失败或结果不明 {counts['delivery']}"
-        + (f"\n其中因优先翻译新帖而未能更新的编辑：{yielded}" if yielded else "")
+        + (f"\n其中因优先翻译新帖而还没更新的编辑：{yielded}" if yielded else "")
         + (f"\nCore 不支持文档翻译，受影响的长文或带格式帖子：{missing}" if missing else "")
     )
 
