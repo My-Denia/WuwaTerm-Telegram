@@ -1096,7 +1096,7 @@ class ChannelTaskQueue:
     def cancel_pending(
         self, chat_id: int, message_id: int, *, update_id: int | None = None
     ) -> bool:
-        """Remove a pending (or buffered) task when the post was delivered directly."""
+        """Remove a pending (or buffered) task after delivery or an edit."""
         key = (chat_id, message_id)
         removed = False
         buffered = self._pending_supersede.get(key)

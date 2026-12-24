@@ -2025,6 +2025,9 @@ async def _process_channel_post(
         claimed = await _claim_post(state)
         if claimed is not None:
             return claimed
+        if state.started_as_edit and not state.from_queue:
+            # The previous body is obsolete even if this edit fails classification.
+            queue.cancel_pending(chat_id, state.message_id, update_id=state.update_id)
         rejected = _classify_post(state)
         if rejected is not None:
             return rejected
