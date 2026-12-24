@@ -126,15 +126,15 @@ _PRE_SEND_REJECT_MAP: dict[str, tuple[str, str, ChannelOutcomeKind]] = {
 }
 # ``_emit_unchecked`` results that mean no Bot API call happened.
 _PRE_SEND_REJECT_REASONS = frozenset({"gated", "aborted", *_PRE_SEND_REJECT_MAP})
-# Transient failure reasons eligible for bounded background queue recovery,
-# aligned with Core's wuwaterm.llm_transport reason vocabulary.
+# Transient failure reasons eligible for bounded background queue recovery: this
+# adapter's own capacity and transport reasons plus Core's HTTP error codes.
 RECOVERABLE_CHANNEL_REASONS = frozenset(
     {
         "queue_full",
         "llm_budget",
         "operation_budget",
         "timeout",
-        "rate_limit",
+        "rate_limited",
         "upstream",
         "connect",
         "request",
@@ -1359,6 +1359,10 @@ class _PostState:
 
     def recover(self, stage: str, reason: str, **overrides) -> ChannelPostOutcome:
         """Record a transient failure, queue the post, and classify the outcome."""
+        # A lookup or probe passes Core's own 5xx code; the translate call
+        # already reports every 5xx as ``upstream``.
+        if reason in {"llm_unavailable", "internal"}:
+            reason = "upstream"
         self.event(stage, reason, **overrides)
         self.enqueue_for_recovery(reason)
         kind: ChannelOutcomeKind = (
@@ -1435,6 +1439,10 @@ class _PostState:
             message_date_ts=message_date.timestamp() if message_date is not None else None,
             length_limit=self.length_limit,
             reason=reason,
+            initial_delay_seconds=max(
+                self.queue.base_backoff_seconds,
+                self.http_backend.retry_after_seconds(),
+            ),
         )
 
     def after_wait_gates(self) -> ChannelPostOutcome | None:
@@ -1670,8 +1678,7 @@ def _backend_failure(
 ) -> ChannelPostOutcome:
     if exc.code == "cancelled":
         return _budget_cancelled(state, mode=mode)
-    reason = "upstream" if exc.code == "llm_unavailable" else exc.code
-    return state.recover("llm", reason, mode=mode)
+    return state.recover("llm", exc.code, mode=mode)
 
 
 async def _lookup_official(
@@ -1780,7 +1787,7 @@ async def _settle_delivery(
         and not session.any_chunk_uncertain
         and outcome.reason != "delivery_persist_failed"
     ):
-        state.enqueue_for_recovery("rate_limit")
+        state.enqueue_for_recovery("rate_limited")
     return outcome
 
 
@@ -3147,5 +3154,7 @@ async def execute_queued_channel_task(
     if outcome.kind == "permanent_skip":
         return TaskExecutionOutcome("failed", outcome.reason or "permanent_skip")
     return TaskExecutionOutcome(
-        _TASK_STATE_BY_OUTCOME[outcome.kind], outcome.reason
+        _TASK_STATE_BY_OUTCOME[outcome.kind],
+        outcome.reason,
+        application.bot_data[CORE_BACKEND_KEY].retry_after_seconds(),
     )

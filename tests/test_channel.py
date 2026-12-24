@@ -1227,7 +1227,7 @@ def test_long_channel_failure_keeps_granular_reason(monkeypatch, sample_db, capl
     monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
 
     async def fake_call(*_args, **_kwargs):
-        raise LLMTranslationError("unavailable", reason="rate_limit")
+        raise LLMTranslationError("unavailable", reason="rate_limited")
 
     monkeypatch.setattr("wuwaterm.sentence._call_llm_async", fake_call)
     update, message = channel_update(text=CN_TEXT * 160, message_id=4061)
@@ -1244,7 +1244,7 @@ def test_long_channel_failure_keeps_granular_reason(monkeypatch, sample_db, capl
     ]
     assert len(warnings) == 1
     assert "stage=llm" in warnings[0]
-    assert "reason=rate_limit" in warnings[0]
+    assert "reason=rate_limited" in warnings[0]
     assert CN_TEXT not in warnings[0]
 
 
@@ -5623,3 +5623,67 @@ def test_missed_post_record_holds_no_text_or_ids(sample_db, tmp_path):
     stored = json.dumps(row, ensure_ascii=False)
     for private in ("好", "example.com", "987654", "-2001"):
         assert private not in stored
+
+
+def test_post_rate_limited_by_core_waits_retry_after_and_is_delivered_once(sample_db):
+    import time
+    from wuwaterm_telegram.channel import _handle_channel_post, execute_queued_channel_task
+    from wuwaterm_telegram.channel_queue import ChannelTaskQueue
+
+    clock = [time.time()]
+    retry_afters = ["30", "90"]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/meta":
+            return httpx.Response(200, json={"llm_configured": True})
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={"capabilities": []})
+        if request.url.path == "/v1/terms":
+            return httpx.Response(200, json={"matches": []})
+        if retry_afters:
+            return httpx.Response(
+                429,
+                headers={"Retry-After": retry_afters.pop(0)},
+                json={"error": {"code": "rate_limited"}},
+            )
+        return httpx.Response(
+            200, json={"kind": "llm", "text": "Translated.", "direction": "en"}
+        )
+
+    async def run():
+        queue = ChannelTaskQueue(clock=lambda: clock[0])
+        context, backend = _make_http_channel_context(
+            sample_db,
+            httpx.MockTransport(handler),
+            clock=lambda: clock[0],
+            queue=queue,
+        )
+
+        async def replay(task):
+            return await execute_queued_channel_task(context.application, task)
+
+        update, message = channel_update(
+            text="今天的版本更新带来了很多新内容，欢迎大家体验。",
+            message_id=6201,
+            date=datetime.now(timezone.utc),
+        )
+        try:
+            await _handle_channel_post(update, context)
+            assert queue.get(-2001, 6201) is not None
+
+            clock[0] += 29
+            assert not await queue.process_once(replay)
+            clock[0] += 2
+            assert await queue.process_once(replay)  # limited again, for 90s
+            clock[0] += 89
+            assert not await queue.process_once(replay)
+            clock[0] += 2
+            assert await queue.process_once(replay)
+
+            await _handle_channel_post(update, context)
+            assert context.bot.sent_messages == [(-2001, "Translated.")]
+            assert message.replies == []
+        finally:
+            await backend.aclose()
+
+    asyncio.run(run())
