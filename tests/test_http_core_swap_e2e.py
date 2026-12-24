@@ -529,7 +529,11 @@ def test_pure_http_mode_full_pipeline_without_local_db(monkeypatch, tmp_path, ca
         polled_apps: list = []
         from telegram.ext import Application
 
-        monkeypatch.setattr(Application, "run_polling", lambda self: polled_apps.append(self))
+        def poll(self, *, bootstrap_retries):
+            assert 0 < bootstrap_retries <= 5
+            polled_apps.append(self)
+
+        monkeypatch.setattr(Application, "run_polling", poll)
         with caplog.at_level(logging.INFO, logger="wuwaterm_telegram.bot"):
             run_bot(missing_db)
 

@@ -1445,7 +1445,9 @@ def run_bot(db_path: str | Path, token: str | None = None) -> None:
             "set it in the bot environment or .env"
         )
     app = create_application(token, db_path, config=config)
-    app.run_polling()
+    # Absorb transient startup network failures without a process restart.
+    # PTB propagates InvalidToken immediately even with bootstrap retries.
+    app.run_polling(bootstrap_retries=3)
 
 
 async def term_command(
