@@ -11,7 +11,9 @@ import re
 import tempfile
 import time
 import traceback
+from collections import Counter
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 
@@ -44,6 +46,7 @@ from wuwaterm.normalize import normalize_prose_text
 from wuwaterm.segmentation import SEGMENT_LIMIT, segment_text
 
 from .channel import (
+    RULE_SKIP_LABELS,
     channel_post_handler,
     execute_queued_channel_task,
     resend_unknown_channel_post,
@@ -2634,6 +2637,7 @@ def _status_text(
         f"Telegram reply limit: {TELEGRAM_TEXT_MESSAGE_LIMIT}"
     )
     delivery_lines = (
+        f"{_missed_post_lines(reply_index)}\n"
         f"Channel autotranslate: {channel_auto}\n"
         f"Tracked channel posts: {tracked_channel_posts}\n"
         f"Channel translation active: {channel_snapshot.active}\n"
@@ -2669,6 +2673,35 @@ def _status_text(
         "\n"
         "队列与存储健康 / Queue & storage\n"
         f"{storage_lines}"
+    )
+
+
+def _missed_post_lines(reply_index: ChannelReplyIndex) -> str:
+    last = reply_index.last_channel_update
+    seen = (
+        f"{datetime.fromisoformat(last).astimezone(timezone.utc):%Y-%m-%d %H:%M} UTC"
+        if last
+        else "还没有记录"
+    )
+    since = datetime.now(timezone.utc) - timedelta(days=7)
+    rows = [
+        row
+        for row in reply_index.missed_posts()
+        if datetime.fromisoformat(row["at"]) >= since
+    ]
+    counts = Counter(row["outcome"] for row in rows)
+    rules = Counter(
+        RULE_SKIP_LABELS.get(row["reason"], "其他")
+        for row in rows
+        if row["outcome"] == "rule"
+    )
+    detail = "、".join(f"{label} {count}" for label, count in rules.most_common())
+    return (
+        f"最近一次收到频道更新：{seen}\n"
+        f"近 7 天没翻成或没发成的频道更新（含编辑）：按规则不翻 {counts['rule']}"
+        f"{f'（{detail}）' if detail else ''}，"
+        f"排队或调用次数超限 {counts['capacity']}，翻译失败 {counts['failed']}，"
+        f"发送失败或结果不明 {counts['delivery']}"
     )
 
 

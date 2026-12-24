@@ -30,6 +30,7 @@ from wuwaterm_telegram.bot import (
     BotConfig,
     ChannelReplyIndex,
     PerChatRateLimiter,
+    status_command,
     term_command,
 )
 from wuwaterm_telegram.channel import (
@@ -5572,3 +5573,53 @@ def test_channel_samples_record_delivered_post_only_when_enabled(
     assert record["translation"] == "translated & x"
     assert record["core_version"] and record["bot_version"]
     assert samples.stat().st_mode & 0o777 == 0o600
+
+
+def test_skip_reason_is_still_in_status_after_restart(sample_db, tmp_path):
+    path = tmp_path / "channel_replies.json"
+
+    def started():
+        context = make_context(sample_db)
+        context.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(
+            storage_path=path
+        )
+        return context
+
+    async def run() -> str:
+        context = started()
+        update, _message = channel_update(text="！！！", date=datetime.now(timezone.utc))
+        await channel_post_handler(update, context)
+        await context.application.bot_data[CHANNEL_REPLY_INDEX_KEY].aflush()
+        command, message = command_update()
+        await status_command(command, started())
+        return "".join(reply[0] for reply in message.replies)
+
+    status = asyncio.run(run())
+
+    assert "按规则不翻 1（中文或英文字数太少 1）" in status
+    assert "最近一次收到频道更新：" in status
+    assert "最近一次收到频道更新：还没有记录" not in status
+
+
+def test_missed_post_record_holds_no_text_or_ids(sample_db, tmp_path):
+    path = tmp_path / "channel_replies.json"
+    context = make_context(sample_db)
+    index = ChannelReplyIndex(storage_path=path)
+    context.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = index
+    update, _message = channel_update(
+        text="好 https://example.com/post",
+        message_id=987654,
+        date=datetime.now(timezone.utc).replace(microsecond=0),
+    )
+
+    async def run() -> None:
+        await channel_post_handler(update, context)
+        await index.aflush()
+
+    asyncio.run(run())
+
+    [row] = json.loads(path.read_text(encoding="utf-8"))["missed_posts"]
+    assert set(row) == {"at", "outcome", "reason", "length", "edit", "media"}
+    stored = json.dumps(row, ensure_ascii=False)
+    for private in ("好", "example.com", "987654", "-2001"):
+        assert private not in stored

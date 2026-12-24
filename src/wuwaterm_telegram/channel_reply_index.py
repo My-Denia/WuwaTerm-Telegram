@@ -15,8 +15,10 @@ from typing import Callable, Literal
 
 from .channel_reply_schema import (
     CHANNEL_REPLY_INDEX_VERSION,
+    MISSED_POSTS_MAX_ENTRIES,
     ChannelReplyPayloadError,
     parse_channel_reply_payload,
+    parse_missed_posts,
 )
 
 
@@ -60,6 +62,10 @@ class ChannelReplyIndex:
     reopening the restart duplicate-reply window. Both the reply entries and
     those sentinels are persisted, so an edit that completes a caption after a
     restart is still recognized as the same post.
+
+    The same file keeps the time of the last channel update and why recent
+    posts ended without a translation, so both survive a container rebuild.
+    Those rows hold no text and no ids.
     """
 
     def __init__(
@@ -81,6 +87,11 @@ class ChannelReplyIndex:
         # (chat_id, message_id) -> expected total chunk count.
         self._incomplete_deliveries: dict[tuple[int, int], int] = {}
         self._observed_without_reply: dict[tuple[int, int], float] = {}
+        # The key stays in memory: it lets a later result of the same post
+        # replace or clear its row. Rows are replaced, never mutated, because
+        # the writer thread serializes them.
+        self._missed_posts: dict[object, dict] = {}
+        self.last_channel_update: str | None = None
         self._in_flight: dict[tuple[int, int], asyncio.Event] = {}
         # token -> (value, expires_at): tokens only matter while an edit is
         # in flight, so they share the entry TTL and are pruned on their own
@@ -232,6 +243,26 @@ class ChannelReplyIndex:
     def forget_observed_without_reply(self, chat_id: int, message_id: int) -> None:
         """Drop a sentinel whose post may already have an unknown-delivery reply."""
         if self._observed_without_reply.pop((chat_id, message_id), None) is not None:
+            self._save_best_effort()
+
+    def note_channel_update(self, at: str) -> None:
+        self.last_channel_update = at
+        self._save_best_effort()
+
+    def missed_post(self, key: object) -> dict | None:
+        return self._missed_posts.get(key)
+
+    def missed_posts(self) -> list[dict]:
+        return list(self._missed_posts.values())
+
+    def note_missed_post(self, key: object, row: dict) -> None:
+        self._missed_posts[key] = row
+        while len(self._missed_posts) > MISSED_POSTS_MAX_ENTRIES:
+            del self._missed_posts[next(iter(self._missed_posts))]
+        self._save_best_effort()
+
+    def forget_missed_posts(self, *keys: object) -> None:
+        if [self._missed_posts.pop(key) for key in keys if key in self._missed_posts]:
             self._save_best_effort()
 
     def entry_count(self, now: float | None = None) -> int:
@@ -507,6 +538,8 @@ class ChannelReplyIndex:
             self._observed_without_reply[
                 (observed.chat_id, observed.message_id)
             ] = observed.expires_at
+        self.last_channel_update, missed = parse_missed_posts(payload)
+        self._missed_posts = {object(): row for row in missed}
         if parsed.malformed:
             self._record_load_failure(
                 "channel reply index contained malformed rows"
@@ -610,6 +643,10 @@ class ChannelReplyIndex:
                     self._observed_without_reply.items()
                 )
             ]
+        if self.last_channel_update is not None:
+            payload["last_channel_update"] = self.last_channel_update
+        if self._missed_posts:
+            payload["missed_posts"] = self.missed_posts()
         return payload
 
     def _write_payload(self, payload: dict) -> None:
