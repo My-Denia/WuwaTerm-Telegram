@@ -11,7 +11,6 @@ import pytest
 from wuwaterm_telegram.core_backend import (
     CAP_DICTIONARY_FALLBACK,
     CAP_DICTIONARY_IDENTITY,
-    CAP_HYBRID_RAG,
     CAP_KNOWLEDGE_RETRIEVAL,
     CAP_SEMANTIC_REVIEW,
     CAP_STRUCTURE_CHECK,
@@ -47,7 +46,6 @@ def test_capability_tokens_follow_kebab_case_contract():
         CAP_DOCUMENT,
         CAP_DICTIONARY_FALLBACK,
         CAP_KNOWLEDGE_RETRIEVAL,
-        CAP_HYBRID_RAG,
         CAP_STRUCTURE_CHECK,
         CAP_SEMANTIC_REVIEW,
         CAP_DICTIONARY_IDENTITY,
