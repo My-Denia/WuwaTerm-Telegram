@@ -1106,6 +1106,9 @@ class HttpCoreBackend:
                 "core capabilities probe returned status=%s", caps_resp.status_code
             )
 
+        if not caps_probe_ok and self._cached_meta is not None:
+            caps.update(self._cached_meta.capabilities)
+
         dictionary_revision: str | None = None
         if CAP_DICTIONARY_IDENTITY in caps:
             try:
