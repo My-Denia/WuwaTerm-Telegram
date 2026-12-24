@@ -1602,7 +1602,7 @@ class HttpCoreBackend:
                 TRANSLATION_UNAVAILABLE_NOTICE,
                 error_code=exc.code
                 if isinstance(exc, CoreBackendError)
-                else exc.reason,
+                else exc.diagnostic.reason,
             )
 
     async def translate_document(

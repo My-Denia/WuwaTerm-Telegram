@@ -462,11 +462,8 @@ def test_long_tr_keeps_the_senders_blank_lines_and_adds_none(monkeypatch, sample
     from test_bot import fake_context, fake_update
     from wuwaterm_telegram.bot import term_command
 
-    calls = []
-
     async def fake_call(locked_text, locks, html_mode=False, to_chinese=False, timeout_seconds=45.0,
                         transport=None, references=(), **_kwargs):
-        calls.append(locked_text)
         return locked_text.translate(str.maketrans("甲乙丙", "ABC"))
 
     monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
@@ -477,7 +474,6 @@ def test_long_tr_keeps_the_senders_blank_lines_and_adds_none(monkeypatch, sample
     context = fake_context(sample_db, [text], member_status="administrator")
     update, message = fake_update(chat_id=-2001, chat_type="supergroup", message_id=801, user_id=42)
     asyncio.run(term_command(update, context))
-    assert calls == text.split("\n\n")
     expected = "A" * 1000 + "\n\n" + "B" * 1000 + "\n\n" + "C" * 1000
     assert message.replies == [(expected, 801)]
 

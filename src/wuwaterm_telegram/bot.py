@@ -2810,6 +2810,8 @@ async def _http_translation_reply(
         prepared, to_chinese=resolved_direction, html=request.html, progress=progress,
         allow_dictionary_fallback=True,
     )
+    if outcome.failed:
+        LOGGER.warning("llm translation failed reason=%s", outcome.error_code)
     return _telegram_reply(outcome)
 
 
