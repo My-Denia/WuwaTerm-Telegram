@@ -5527,11 +5527,13 @@ def test_yielded_edit_replaces_rate_limited_update(monkeypatch, sample_db):
 
         assert await queue.process_once(replay)
         assert queue.stats().pending == 1 and not ctx.bot.edits
-        assert not data[CHANNEL_REPLY_INDEX_KEY].missed_posts()
+        rows = data[CHANNEL_REPLY_INDEX_KEY].missed_posts()
+        assert [row["reason"] for row in rows] == ["edit_yield"]
         clock[0] += 61
         assert await queue.process_once(replay)
         assert ctx.bot.edits == [("Latest translation.", None, -2001, 5001)]
         assert len(message.replies) == 1 and not ctx.bot.sent_messages
+        assert not data[CHANNEL_REPLY_INDEX_KEY].missed_posts()
 
     asyncio.run(run())
 
