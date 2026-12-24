@@ -59,7 +59,9 @@ class ChannelReplyIndex:
     skipped, degrading to "no update", never to a duplicate reply. The index
     also keeps a sentinel for posts this process observed without replying, so
     a later fresh edit can be treated as the first translatable version without
-    reopening the restart duplicate-reply window. Both the reply entries and
+    reopening the restart duplicate-reply window. A fresh edit of a post this
+    index never claimed is treated the same way when the post was published
+    after the index started. Both the reply entries and
     those sentinels are persisted, so an edit that completes a caption after a
     restart is still recognized as the same post.
 
@@ -87,6 +89,10 @@ class ChannelReplyIndex:
         # (chat_id, message_id) -> expected total chunk count.
         self._incomplete_deliveries: dict[tuple[int, int], int] = {}
         self._observed_without_reply: dict[tuple[int, int], float] = {}
+        # Every post claimed for translation since start, kept in memory even
+        # when its reply or sentinel is dropped: see is_unhandled.
+        self._started_at = clock()
+        self._claimed: dict[tuple[int, int], float] = {}
         # The key stays in memory: it lets a later result of the same post
         # replace or clear its row. Rows are replaced, never mutated, because
         # the writer thread serializes them.
@@ -423,7 +429,19 @@ class ChannelReplyIndex:
             return OriginalPostClaim(key, None, "done")
         event = asyncio.Event()
         self._in_flight[key] = event
+        now = self._clock() if now is None else now
+        self._claimed = {k: expiry for k, expiry in self._claimed.items() if expiry > now}
+        self._claimed[key] = now + self.ttl_seconds
         return OriginalPostClaim(key, event, "producer")
+
+    def is_unhandled(self, chat_id: int, message_id: int, published_at: float) -> bool:
+        """True when nothing can have been sent for this post.
+
+        It was published after this index started and was never claimed since.
+        For an older post an uncertain delivery may have been lost with the
+        previous process, which by design leaves no sentinel behind.
+        """
+        return published_at >= self._started_at and (chat_id, message_id) not in self._claimed
 
     async def wait_for_original(self, claim: OriginalPostClaim) -> None:
         if claim.role == "waiter" and claim.event is not None:
