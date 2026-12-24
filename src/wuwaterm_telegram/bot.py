@@ -36,14 +36,12 @@ from wuwaterm.application import (
     EMPTY_INPUT_MESSAGE,
     KIND_LLM,
     LLM_INPUT_CHAR_LIMIT,
-    LLMTranslationError,
     SlidingWindowRateLimiter as PerChatRateLimiter,
     TranslationOutcome,
     input_too_long_message,
 )
 from wuwaterm.logging_utils import redact_id, safe_error_type, safe_text_len
 from wuwaterm.normalize import normalize_prose_text
-from wuwaterm.segmentation import SEGMENT_LIMIT, segment_text
 
 from .channel import (
     RULE_SKIP_LABELS,
@@ -103,7 +101,6 @@ from .runtime_keys import (
 from .settings import ChatSettings, ChatSettingsDurabilityError, ChatSettingsError
 from .state_paths import state_paths
 from .telegram_html import (
-    HTML_CONTENT_FAILURE_REASONS,
     normalize_telegram_html,
     strip_telegram_html,
     validate_telegram_html,
@@ -1445,7 +1442,9 @@ def run_bot(db_path: str | Path, token: str | None = None) -> None:
             "set it in the bot environment or .env"
         )
     app = create_application(token, db_path, config=config)
-    app.run_polling()
+    # Absorb transient startup network failures without a process restart.
+    # PTB propagates InvalidToken immediately even with bootstrap retries.
+    app.run_polling(bootstrap_retries=3)
 
 
 async def term_command(
@@ -1593,20 +1592,13 @@ async def _send_kb_lookup(
 _LONG_TEXT_PROGRESS_MIN_INTERVAL_SECONDS = 1.5
 
 
-def _long_text_segment_total(text: str) -> int:
-    if len(text) <= LLM_INPUT_CHAR_LIMIT:
-        return 0
-    return len(segment_text(text, limit=SEGMENT_LIMIT))
-
-
 class _LongTextProgress:
     """Best-effort in-place progress for a multi-segment interactive translation.
 
     One placeholder is sent on the first segment and edited at most once per
     interval. Every Telegram call is optional: a flood wait, a failed edit or a
     revoked authorization drops that update and never touches the translation
-    itself. The count follows Core's call guard, so a corrective retry can
-    advance it early; it is clamped to the total. ``finish`` removes the
+    itself. Core reports the unit count and each start. ``finish`` removes the
     placeholder so no "translating" message outlives the answer; one segment
     sends nothing at all.
     """
@@ -2696,12 +2688,16 @@ def _missed_post_lines(reply_index: ChannelReplyIndex) -> str:
         if row["outcome"] == "rule"
     )
     detail = "、".join(f"{label} {count}" for label, count in rules.most_common())
+    missing = sum(row["reason"] == "document_unavailable" for row in rows)
+    yielded = sum(row["reason"] == "edit_yield" for row in rows)
     return (
         f"最近一次收到频道更新：{seen}\n"
         f"近 7 天没翻成或没发成的频道更新（含编辑）：按规则不翻 {counts['rule']}"
         f"{f'（{detail}）' if detail else ''}，"
         f"排队或调用次数超限 {counts['capacity']}，翻译失败 {counts['failed']}，"
         f"发送失败或结果不明 {counts['delivery']}"
+        + (f"\n其中因优先翻译新帖而未能更新的编辑：{yielded}" if yielded else "")
+        + (f"\nCore 不支持文档翻译，受影响的长文或带格式帖子：{missing}" if missing else "")
     )
 
 
@@ -2802,35 +2798,21 @@ async def _http_translation_reply(
             exact = None
         if exact:
             return TranslationReply(exact)
-        try:
-            outcome = await backend.translate_protected_html(
-                request.html, to_chinese=to_chinese, fallback_text=prepared,
-            )
-            return _telegram_reply(outcome)
-        except LLMTranslationError as exc:
-            reason = getattr(exc, "reason", "translation_unavailable")
-            if reason not in HTML_CONTENT_FAILURE_REASONS:
-                return TranslationReply(exc.user_message)
-
     # Direction comes from the folded view only for the local decisions above:
     # NFKC can change the CJK/Latin counts (full-width Latin folds to ASCII,
     # compatibility ideographs to CJK). The request text itself keeps its
     # source form, and a short plain request sends no direction at all.
     resolved_direction = (
         to_chinese
-        if len(prepared) > LLM_INPUT_CHAR_LIMIT
+        if request.html or len(prepared) > LLM_INPUT_CHAR_LIMIT
         else request.forced_to_chinese
     )
-    if progress is not None:
-        progress.expect(_long_text_segment_total(prepared))
     outcome = await backend.translate_text(
-        prepared,
-        to_chinese=resolved_direction,
+        prepared, to_chinese=resolved_direction, html=request.html, progress=progress,
         allow_dictionary_fallback=True,
-        before_llm_call=(
-            progress.before_llm_call if progress is not None else None
-        ),
     )
+    if outcome.failed:
+        LOGGER.warning("llm translation failed reason=%s", outcome.error_code)
     return _telegram_reply(outcome)
 
 

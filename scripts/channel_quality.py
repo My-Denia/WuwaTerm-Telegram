@@ -183,8 +183,7 @@ def _classify_history_post(text: str, text_limit: int | None = None):
     )
     if _classify_post(state) is not None:
         return None
-    runtime = SimpleNamespace(llm_calls_per_minute=config.channel_llm_calls_per_minute)
-    return state.pipeline_plain, state.html_text, runtime, state.to_chinese, state.direction
+    return state.pipeline_plain, state.html_text, state.to_chinese, state.direction
 
 
 def cmd_ingest(args) -> int:
@@ -200,7 +199,7 @@ def cmd_ingest(args) -> int:
             source = str(document.get("source", ""))
             # Size zh->en chunks so the translation fits SEGMENT_LIMIT (measurement in README); the length gate is lifted only to read the production direction of the whole document.
             classified = _classify_history_post(source, text_limit=len(source))
-            limit = int(SEGMENT_LIMIT // 4.5) if classified and classified[4] == "to_en" else SEGMENT_LIMIT
+            limit = int(SEGMENT_LIMIT // 4.5) if classified and classified[3] == "to_en" else SEGMENT_LIMIT
             for index, chunk in enumerate(chunk_source(source, limit)):
                 rows.append(
                     {
@@ -219,30 +218,23 @@ def cmd_ingest(args) -> int:
     return 0
 
 
-async def _translate_like_production(backend, plain: str, html_text: str, runtime, to_chinese: bool):
-    """Production path: plan via _plan_operation and call _translate_channel_input as in its call site."""
-    from wuwaterm.application import OperationExecutionBudget
-    from wuwaterm_telegram.channel import _plan_channel_calls, _translate_channel_input
+async def _translate_like_production(backend, plain: str, html_text: str, to_chinese: bool):
+    from wuwaterm.application import OperationExecutionBudget, LLMTranslationError
+    from wuwaterm_telegram.channel import _translate_channel_input
+    from wuwaterm_telegram.core_backend import CoreBackendError
+    from wuwaterm_telegram.document import Document
     from wuwaterm_telegram.telegram_html import strip_telegram_html
 
-    plan = _plan_channel_calls(runtime, plain, html_text)
-    budget = OperationExecutionBudget(
-        max_total_calls=plan.required_calls,
-        max_corrective_calls=plan.max_corrective_calls,
-        max_corrective_calls_per_segment=plan.max_corrective_per_segment,
-    )
-    with budget.activate():
-        text, parse_mode, mode = await _translate_channel_input(
-            plain,
-            html_text,
-            to_chinese=to_chinese,
-            before_llm_call=lambda: None,
-            allow_plain_fallback=plan.allow_plain_fallback,
-            execution_budget=budget,
-            planned_html_segments=plan.html_segments,
-            planned_plain_segments=plan.plain_segments,
-            http_backend=backend,
-        )
+    doc = Document(plain, html_text, to_chinese)
+    budget = OperationExecutionBudget(max_total_calls=doc.required_calls)
+    try:
+        while True:
+            result = await _translate_channel_input(doc, backend, lambda: None, budget)
+            if result is not None:
+                text, parse_mode, mode = result
+                break
+    except CoreBackendError as exc:
+        raise LLMTranslationError("Translation failed", reason=exc.code) from exc
     return (strip_telegram_html(text) if parse_mode == "HTML" else text), mode
 
 
@@ -297,10 +289,10 @@ async def _translate_async(args) -> int:
             if classified is None:
                 skipped += 1
                 continue
-            plain, html_text, runtime, to_chinese, direction = classified
+            plain, html_text, to_chinese, direction = classified
             started = time.monotonic()
             try:
-                translated_text, mode = await _translate_like_production(backend, plain, html_text, runtime, to_chinese)
+                translated_text, mode = await _translate_like_production(backend, plain, html_text, to_chinese)
             except LLMTranslationError as exc:
                 reason = str(getattr(exc, "reason", "") or "unknown")
                 failed[reason] += 1

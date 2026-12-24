@@ -171,7 +171,6 @@ def verify_core_compatibility() -> None:
     try:
         app = import_module("wuwaterm.application")
         required = (
-            "ContextBefore",
             "DEFAULT_LLM_MAX_CONCURRENCY",
             "LLM_INPUT_CHAR_LIMIT",
             "LLMTranslationError",
@@ -179,7 +178,6 @@ def verify_core_compatibility() -> None:
             "ProtectedStructure",
             "ProtectedText",
             "SlidingWindowRateLimiter",
-            "TranslationContext",
             "TranslationOutcome",
             "TRANSLATION_UNAVAILABLE_NOTICE",
             "count_cjk",

@@ -9,7 +9,6 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
-import re
 import signal
 import shutil
 import subprocess
@@ -19,13 +18,11 @@ import time
 
 import pytest
 
-from wuwaterm.application import LLMTranslationError, build_translator
 from wuwaterm_telegram.bot import BotConfig
-from wuwaterm_telegram.channel import _translate_channel_input, channel_post_handler
+from wuwaterm_telegram.channel import channel_post_handler
 from wuwaterm_telegram.channel_reply_schema import parse_channel_reply_payload
 from wuwaterm_telegram.runtime_keys import CHANNEL_RUNTIME_KEY, CHAT_SETTINGS_KEY, CORE_BACKEND_KEY
 from wuwaterm_telegram.settings import ChatSettings
-from core_fakes import ChannelCore
 
 from test_channel import channel_update, make_context
 
@@ -96,23 +93,8 @@ def loopback_service():
                     if not state.release_model.wait(10):
                         self.send_error(500)
                         return
-                if mode == 'empty_once':
-                    with state.lock:
-                        state.model_mode = 'normal'
-                    result = ''
-                elif mode == 'add_tag':
-                    result = source.replace('天地', '<i>world</i>')
-                elif mode == 'add_entity':
-                    result = source.replace('天地', 'world &amp;')
-                elif mode == 'corrupt':
-                    result = re.sub(r'__WUWA_HTML_[0-9a-f]{16}_[0-9]{4,}__', '', source, count=1)
-                elif mode == 'to_zh':
-                    result = source.replace('hello', '你好')
-                else:
-                    # Chinese source: terms reach the model as contextual
-                    # references, so the model itself renders them.
-                    result = (source.replace('天地', 'world').replace('你好', 'hello')
-                              .replace('今汐', 'Jinhsi').replace('声骸', 'Echo'))
+                result = (source.replace('天地', 'world').replace('你好', 'hello')
+                          .replace('今汐', 'Jinhsi').replace('声骸', 'Echo'))
                 payload = {'choices': [{'message': {'content': result}}]}
             elif method == 'getMe':
                 payload = {'ok': True, 'result': {'id': 123456, 'is_bot': True, 'first_name': 'Fixture', 'username': 'fixture_bot'}}
@@ -294,49 +276,6 @@ def test_real_sdk_polling_handlers_and_persistent_channel_restart(sample_db, tmp
         assert hashlib.sha256(sample_db.read_bytes()).hexdigest() == digest_before
 
 
-def test_real_model_protects_html_and_content_fallback(monkeypatch, sample_db):
-    with loopback_service() as (state, base):
-        monkeypatch.setenv('WUWATERM_OPENAI_BASE_URL', base + '/v1')
-        monkeypatch.setenv('WUWATERM_OPENAI_API_KEY', 'local-fixture')
-        monkeypatch.setenv('WUWATERM_OPENAI_MODEL', 'local-fixture')
-
-        async def run():
-            translator = build_translator(sample_db, max_concurrency=1)
-            backend = ChannelCore(sample_db, translator)
-
-            async def translate_html_async(translator, html, to_chinese=False):
-                result = await backend.translate_protected_html(html, to_chinese=to_chinese)
-                return result.text
-
-            try:
-                source = '<b>天地 今汐</b> &amp; <a href="https://example.invalid/?x=1&amp;y=2">你好</a>'
-                result = await translate_html_async(translator, source)
-                assert result == '<b>world Jinhsi</b> &amp; <a href="https://example.invalid/?x=1&amp;y=2">hello</a>'
-                state.model_mode = 'to_zh'
-                assert await translate_html_async(translator, '<b>hello</b> &amp; world', to_chinese=True) == '<b>你好</b> &amp; world'
-                for mode in ('add_tag', 'add_entity', 'corrupt'):
-                    state.model_mode = mode
-                    with pytest.raises(LLMTranslationError) as failure:
-                        await translate_html_async(translator, '<b>天地</b>')
-                    assert (failure.value.reason, failure.value.diagnostic.reason) == ('html_integrity', 'html_integrity')
-                state.model_mode = 'empty_once'
-                before = len(state.snapshot()[1])
-                result = await _translate_channel_input('天地', '<b>天地</b>', http_backend=backend,
-                                                        to_chinese=False, before_llm_call=lambda: None)
-                assert result == ('world', None, 'plain-after-html-failure')
-                assert len(state.snapshot()[1]) - before == 2
-                state.model_mode = 'empty_once'
-                before = len(state.snapshot()[1])
-                with pytest.raises(LLMTranslationError) as failure:
-                    await _translate_channel_input('天地', '<b>天地</b>', http_backend=backend, to_chinese=False,
-                                                   before_llm_call=lambda: None, allow_plain_fallback=False)
-                assert failure.value.reason == 'invalid_response'
-                assert len(state.snapshot()[1]) - before == 1
-            finally:
-                await translator.aclose()
-        asyncio.run(run())
-
-
 @pytest.mark.parametrize('change', ['revoked', 'stale'])
 def test_real_channel_guard_rechecks_after_shared_slot(monkeypatch, sample_db, change):
     with loopback_service() as (state, base):
@@ -382,11 +321,10 @@ def test_real_channel_budget_and_multichunk_admission(monkeypatch, sample_db):
 
         async def run():
             one = make_context(sample_db, config=BotConfig(owner_user_id=11, channel_llm_calls_per_minute=1))
-            state.model_mode = 'empty_once'
             update, message = channel_update(text='天地', text_html='<b>天地</b>', message_id=8001)
             await channel_post_handler(update, one)
-            assert len(state.snapshot()[1]) == 1
-            assert message.replies == []  # no plain retry without a reserved token
+            assert not state.snapshot()[1]
+            assert message.replies == []  # Core needs two slots to start
             await one.application.bot_data[CORE_BACKEND_KEY].translator.aclose()
 
             long_text = '中' * 4001  # three <=2000-character chunks
@@ -399,13 +337,6 @@ def test_real_channel_budget_and_multichunk_admission(monkeypatch, sample_db):
             assert two.application.bot_data[CHANNEL_RUNTIME_KEY].snapshot().outcomes['skipped:llm_budget'] == 1
             await two.application.bot_data[CORE_BACKEND_KEY].translator.aclose()
 
-            three = make_context(sample_db, config=BotConfig(owner_user_id=11, channel_llm_calls_per_minute=3))
-            update, message = channel_update(text=long_text, message_id=8003)
-            before = len(state.snapshot()[1])
-            await channel_post_handler(update, three)
-            assert len(state.snapshot()[1]) - before == 3
-            assert len(message.replies) == 1
-            await three.application.bot_data[CORE_BACKEND_KEY].translator.aclose()
         asyncio.run(run())
 
 

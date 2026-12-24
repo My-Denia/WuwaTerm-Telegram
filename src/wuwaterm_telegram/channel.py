@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import AbstractContextManager, nullcontext
 import inspect
 import json
 import logging
@@ -12,7 +11,6 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from html import escape as html_escape
 from importlib import metadata
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Literal
@@ -21,25 +19,17 @@ from telegram import Update
 from telegram.error import BadRequest, RetryAfter, TelegramError, TimedOut
 from telegram.ext import ContextTypes
 
-from wuwaterm import llm_transport
 from wuwaterm.application import (
-    ContextBefore,
-    LLM_INPUT_CHAR_LIMIT,
     LLMTranslationError,
     OperationExecutionBudget,
     TRANSLATION_UNAVAILABLE_NOTICE,
-    TranslationContext,
     count_cjk,
     count_latin,
 )
 from wuwaterm.logging_utils import redact_id, safe_error_type, safe_text_len
 from wuwaterm.normalize import normalize_prose_text
-from wuwaterm.segmentation import (
-    SEGMENT_LIMIT,
-    WHITESPACE as _SEGMENT_WHITESPACE,
-    segment_text,
-)
 
+from .document import Document
 from .channel_checks import check_channel_translation
 from .channel_operations import (
     CHANNEL_OPERATIONS_KEY,
@@ -60,6 +50,7 @@ from .channel_queue import (
 from .channel_reply_index import ChannelReplyIndex, OriginalPostClaim
 from .channel_runtime import ChannelRuntime
 from .core_backend import (
+    CAP_DOCUMENT,
     HTTP_TERM_QUERY_MAX_CHARS,
     CoreBackendError,
     HttpCoreBackend,
@@ -79,10 +70,8 @@ from .runtime_keys import (
 )
 from .settings import ChatSettings
 from .telegram_html import (
-    HTML_CONTENT_FAILURE_REASONS,
     normalize_telegram_html,
     split_telegram_html,
-    split_telegram_html_segments,
     strip_telegram_html,
     telegram_html_has_tags,
     validate_telegram_html,
@@ -99,7 +88,6 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 LONG_OUTPUT_MODE_SUFFIX = "plain-split"
 LONG_HTML_OUTPUT_MODE_SUFFIX = "html-split"
-CONTEXT_BEFORE_MAX_SCALARS = 400
 FLOOD_RETRY_MAX_SLEEP_SECONDS = 60.0
 # Capacity rejections the owner should hear about. Content gates (language,
 # length, staleness, authorization) stay silent by design - they are policy,
@@ -130,6 +118,8 @@ _PRE_SEND_REJECT_REASONS = frozenset({"gated", "aborted", *_PRE_SEND_REJECT_MAP}
 # adapter's own capacity and transport reasons plus Core's HTTP error codes.
 RECOVERABLE_CHANNEL_REASONS = frozenset(
     {
+        "document_unavailable",
+        "edit_yield",
         "queue_full",
         "llm_budget",
         "operation_budget",
@@ -772,57 +762,6 @@ def _extract_raw_channel_content(
     return plain, normalize_telegram_html(raw_html), length_limit, True
 
 
-@dataclass(frozen=True)
-class _CallPlan:
-    """Reserved LLM calls and segmentation choices for one channel post."""
-
-    required_calls: int
-    allow_plain_fallback: bool
-    max_corrective_calls: int
-    max_corrective_per_segment: int
-    html_segments: list[tuple[str, str, str]] | None = None
-    plain_segments: list[object] | None = None
-
-
-def _plan_channel_calls(
-    runtime: ChannelRuntime,
-    pipeline_plain: str,
-    html_text: str | None,
-) -> _CallPlan:
-    """Plan LLM call counts, corrective allowance, and segments for one post."""
-    if len(pipeline_plain) <= LLM_INPUT_CHAR_LIMIT:
-        required_calls = min(2, runtime.llm_calls_per_minute) if html_text else 1
-        allow_plain_fallback = bool(html_text) and required_calls >= 2
-        corrective = 1 if allow_plain_fallback else 0
-        return _CallPlan(
-            required_calls=required_calls,
-            allow_plain_fallback=allow_plain_fallback,
-            max_corrective_calls=corrective,
-            max_corrective_per_segment=corrective,
-        )
-    html_segments, plain_segments, base_calls = _plan_long_channel_segments(
-        pipeline_plain, html_text
-    )
-    if html_segments is None:
-        return _CallPlan(
-            required_calls=base_calls,
-            allow_plain_fallback=False,
-            max_corrective_calls=0,
-            max_corrective_per_segment=0,
-            plain_segments=plain_segments,
-        )
-    # Reserve at most 1 shared HTML->plain fallback call when the per-minute
-    # budget permits, keeping per-segment corrective retries disabled.
-    fallback_slot = 1 if runtime.llm_calls_per_minute > base_calls else 0
-    return _CallPlan(
-        required_calls=base_calls + fallback_slot,
-        allow_plain_fallback=fallback_slot >= 1,
-        max_corrective_calls=fallback_slot,
-        max_corrective_per_segment=0,
-        html_segments=html_segments,
-    )
-
-
 def _compute_channel_operation_timeout_seconds(
     context: ContextTypes.DEFAULT_TYPE,
     config: "BotConfig",
@@ -1023,25 +962,21 @@ def _try_abort_superseded_operations(state: "_PostState") -> list[ChannelOperati
     if (
         state.chat_id is None
         or state.update_id is None
-        or not state.raw_plain
-        or not state.raw_plain.strip()
     ):
         return []
     post_key = (state.chat_id, state.message_id)
     active_ops = state.op_registry.get_active(post_key)
     if not active_ops:
         return []
-    # Never abort an in-flight edit if this incoming edit will permanently yield
-    # on per-minute headroom (otherwise both edits are lost). Original posts are
-    # always eligible because a takeover edit proceeds as a new post (no yield).
+    # Let an admitted edit finish when its replacement must wait for capacity.
+    # The queue buffers the newer version. A takeover of an original post
+    # still runs as a new post and does not yield.
     allowed_kinds: frozenset[ChannelOperationKind] = frozenset({"original", "edit"})
     if any(op.kind == "edit" for op in active_ops):
         pipeline_plain = strip_telegram_wrapper_noise(
             state.raw_plain, preserve_source=True
         )
-        required_calls = _plan_channel_calls(
-            state.runtime, pipeline_plain, state.raw_html
-        ).required_calls
+        required_calls = Document(pipeline_plain, state.raw_html, None).required_calls
         if _edit_lacks_headroom(state.runtime, required_calls):
             allowed_kinds = frozenset({"original"})
     aborted = state.op_registry.abort_superseded(
@@ -1069,42 +1004,6 @@ def _queue_deadline_expired(context: ContextTypes.DEFAULT_TYPE) -> bool:
         return False
     clock = getattr(context, "_queue_clock", time.time)
     return clock() >= deadline
-
-
-def _tail_context(text: str, limit: int = CONTEXT_BEFORE_MAX_SCALARS) -> str:
-    return text[-limit:] if len(text) > limit else text
-
-
-def _strip_segment_separators(text: str) -> str:
-    start, end = 0, len(text)
-    while start < end and text[start] in _SEGMENT_WHITESPACE:
-        start += 1
-    while end > start and text[end - 1] in _SEGMENT_WHITESPACE:
-        end -= 1
-    return text[start:end]
-
-
-def _plan_long_channel_segments(
-    plain: str, html_text: str | None
-) -> tuple[list[tuple[str, str, str]] | None, list[object] | None, int]:
-    """Plan segmented calls for posts longer than ``LLM_INPUT_CHAR_LIMIT``.
-
-    Returns ``(html_segments, plain_segments, base_calls)``. Exactly one of
-    ``html_segments`` and ``plain_segments`` is non-None. Each HTML segment is
-    ``(leading_ws, core_html, trailing_ws)`` so inter-segment blank lines are
-    preserved verbatim across translation.
-    """
-    if telegram_html_has_tags(html_text):
-        assert html_text is not None
-        html_segments = split_telegram_html_segments(
-            html_text, limit=SEGMENT_LIMIT
-        )
-        if html_segments:
-            non_empty = sum(1 for _l, core, _t in html_segments if core)
-            return html_segments, None, max(1, non_empty)
-    plain_segments = segment_text(plain, limit=SEGMENT_LIMIT)
-    non_empty = sum(1 for seg in plain_segments if seg.core_start < seg.core_end)
-    return None, plain_segments, max(1, non_empty)
 
 
 def _channel_event(
@@ -1242,6 +1141,13 @@ def _note_missed_post(
     ]
     key = (chat.id, message.message_id)
     album = getattr(message, "media_group_id", None)
+    if outcome.reason == "edit_yield":
+        queue = context.application.bot_data[CHANNEL_QUEUE_KEY]
+        pending = queue.get_buffered_supersede(*key) or queue.get(*key)
+        if pending and pending.attempts < queue.max_attempts:
+            # The queued version also supersedes any earlier failure for this post.
+            reply_index.forget_missed_posts(key)
+            return
     if outcome.kind == "delivered":
         reply_index.forget_missed_posts(key, (chat.id, album))
         return
@@ -1328,9 +1234,7 @@ class _PostState:
     to_chinese: bool = False
     pipeline_plain: str = ""
     required_calls: int = 0
-    allow_plain_fallback: bool = False
-    planned_html_segments: list[tuple[str, str, str]] | None = None
-    planned_plain_segments: list[object] | None = None
+    document: Document | None = None
     op_budget: ChannelOperationBudget | None = None
 
     @property
@@ -1428,7 +1332,7 @@ class _PostState:
         if self.chat_id is None or self.from_queue or reason not in RECOVERABLE_CHANNEL_REASONS:
             return
         message_date = getattr(self.message, "date", None)
-        self.queue.enqueue(
+        task = self.queue.enqueue(
             chat_id=self.chat_id,
             message_id=self.message_id,
             chat_type=self.chat_type,
@@ -1444,6 +1348,10 @@ class _PostState:
                 self.http_backend.retry_after_seconds(),
             ),
         )
+
+        if (task and task.update_id == self.update_id and task.plain == self.plain
+                and task.html == self.html_text and self.required_calls > 1):
+            task.document = self.document
 
     def after_wait_gates(self) -> ChannelPostOutcome | None:
         """Recheck the two volatile gates that expire work waiting in line."""
@@ -1615,13 +1523,13 @@ def _classify_post(state: _PostState) -> ChannelPostOutcome | None:
 
 def _plan_operation(state: _PostState) -> None:
     """Plan LLM calls and register this post's operation and budget."""
-    plan = _plan_channel_calls(
-        state.runtime, state.pipeline_plain, state.html_text
+    task = getattr(state.context, "_queue_task", None)
+    state.document = (task and task.document) or Document(
+        state.pipeline_plain, state.html_text, state.to_chinese
     )
-    state.required_calls = plan.required_calls
-    state.allow_plain_fallback = plan.allow_plain_fallback
-    state.planned_html_segments = plan.html_segments
-    state.planned_plain_segments = plan.plain_segments
+    if task and state.document.required_calls > 1:
+        task.document = state.document
+    state.required_calls = state.document.required_calls
     http_backend = state.http_backend
     per_call_timeout = http_backend.timeout_seconds
     op_registry = state.op_registry
@@ -1633,8 +1541,8 @@ def _plan_operation(state: _PostState) -> None:
         op_clock = http_backend._clock
     state.op_budget = ChannelOperationBudget(
         max_total_calls=state.required_calls,
-        max_corrective_calls=plan.max_corrective_calls,
-        max_corrective_calls_per_segment=plan.max_corrective_per_segment,
+        max_corrective_calls=0,
+        max_corrective_calls_per_segment=0,
         timeout_seconds=_compute_channel_operation_timeout_seconds(
             state.context,
             state.config,
@@ -1717,6 +1625,9 @@ async def _require_llm(state: _PostState) -> ChannelPostOutcome | None:
         remote_llm_ok = await http_backend.llm_available(execution_budget=state.op_budget)
     except CoreBackendError as exc:
         return _backend_failure(state, exc, mode="http-probe")
+    if (state.required_calls > 1 and http_backend.cached_meta is not None
+            and CAP_DOCUMENT not in http_backend.cached_meta.capabilities):
+        return state.recover("llm", "document_unavailable")
     return None if remote_llm_ok else state.exit("skipped", "llm_not_configured", "permanent_skip")
 
 
@@ -1833,19 +1744,22 @@ async def _translate(
 
     started_calls = 0
 
-    def mark_channel_llm_call_started() -> None:
+    def guard_request() -> None:
         """Recheck volatile policy after the shared LLM-slot wait."""
         nonlocal started_calls
         if state.expired():
             raise _unavailable_error("stale_before_llm")
         if not state.authorized():
             raise _unavailable_error("authorization_changed_before_llm")
-        admission.mark_call_started()
-        if started_calls == 0 and state.is_edit and state.chat_id is not None:
+        if started_calls:
+            return  # A unit event rechecks policy without spending another reservation.
+        if state.required_calls == 1:
+            admission.mark_call_started()
+        if state.edit_work_token is None and state.is_edit and state.chat_id is not None:
             state.edit_work_token = state.begin_edit_token()
         started_calls += 1
         state.event(
-            "llm", "started", mode=f"call:{started_calls}/{state.required_calls}"
+            "llm", "started", mode="document" if state.required_calls > 1 else "plain"
         )
 
     try:
@@ -1855,21 +1769,20 @@ async def _translate(
         try:
             with op_budget.activate():
                 translated = await _translate_channel_input(
-                    state.pipeline_plain,
-                    state.html_text,
-                    to_chinese=state.to_chinese,
-                    before_llm_call=mark_channel_llm_call_started,
-                    allow_plain_fallback=state.allow_plain_fallback,
-                    execution_budget=op_budget,
-                    planned_html_segments=state.planned_html_segments,
-                    planned_plain_segments=state.planned_plain_segments,
-                    http_backend=state.http_backend,
+                    state.document, state.http_backend, guard_request, op_budget
                 )
+                if translated is None:
+                    return None, None
+        except CoreBackendError as exc:
+            return None, _backend_failure(state, exc, mode="document")
         except LLMTranslationError as exc:
             return None, _translation_failed(state, exc, started_calls)
         state.event("llm", "success", mode=translated[2])
         return translated, None
     finally:
+        if state.required_calls > 1 and started_calls:
+            for _ in range(state.document.used):
+                admission.mark_call_started()
         await admission.__aexit__(None, None, None)
 
 
@@ -2027,6 +1940,8 @@ async def _process_channel_post(
             return claimed
         rejected = _classify_post(state)
         if rejected is not None:
+            if state.started_as_edit and not state.from_queue:
+                queue.cancel_pending(chat_id, state.message_id, update_id=state.update_id)
             return rejected
         _plan_operation(state)
         official, rejected = await _lookup_official(state)
@@ -2085,12 +2000,15 @@ async def _translate_and_deliver(state: _PostState) -> ChannelPostOutcome:
     rejected = await _pre_translation_gates(state)
     if rejected is not None:
         return rejected
-    admission, rejected = await _start_admission(state)
-    if rejected is not None:
-        return rejected
-    translated, rejected = await _translate(state, admission)
-    if rejected is not None:
-        return rejected
+    while True:
+        admission, rejected = await _start_admission(state)
+        if rejected is not None:
+            return rejected
+        translated, rejected = await _translate(state, admission)
+        if rejected is not None:
+            return rejected
+        if translated is not None:
+            break
     text, parse_mode, mode = translated
     if state.op_budget.is_cancelled:
         return _budget_cancelled(state, stage="skipped")
@@ -2143,7 +2061,7 @@ async def _pre_translation_gates(state: _PostState) -> ChannelPostOutcome | None
         )
         return ChannelPostOutcome("permanent_skip", "delivery_unknown_cap")
     if state.is_edit and _edit_lacks_headroom(state.runtime, state.required_calls):
-        return state.exit("skipped", "edit_yield", "permanent_skip")
+        return state.recover("skipped", "edit_yield")
     return None
 
 
@@ -2191,299 +2109,23 @@ def _passes_final_delivery_gate(
     return False
 
 
-def _translation_budget_context(
-    *,
-    is_long: bool,
-    html_text: str | None,
-    allow_plain_fallback: bool,
-    execution_budget: OperationExecutionBudget | None,
-    planned_html_segments: list[tuple[str, str, str]] | None,
-    planned_plain_segments: list[object] | None,
-) -> AbstractContextManager[OperationExecutionBudget]:
-    """Pick the execution budget to run this translation under.
-
-    An active budget from an outer frame is reused as-is, never nested.
-    """
-    existing = llm_transport.current_execution_budget()
-    if execution_budget is not None:
-        return (
-            nullcontext(execution_budget)
-            if existing is execution_budget
-            else execution_budget.activate()
+async def _translate_channel_input(doc: Document, backend, before_request, budget):
+    if doc.required_calls == 1:
+        outcome = await backend.translate_text(
+            doc.source, to_chinese=doc.direction == "zh",
+            before_llm_call=before_request, execution_budget=budget,
         )
-    if isinstance(existing, OperationExecutionBudget):
-        return nullcontext(existing)
-    if not is_long:
-        if html_text and not allow_plain_fallback:
-            max_total, max_corr = 1, 0
-        else:
-            max_total, max_corr = 2, 1
-        max_corr_seg = max_corr
-    elif planned_html_segments is not None:
-        base = max(1, sum(1 for _l, core, _t in planned_html_segments if core))
-        max_corr = 1 if allow_plain_fallback else 0
-        max_total = base + max_corr
-        max_corr_seg = 0
     else:
-        assert planned_plain_segments is not None
-        max_total = max(
-            1,
-            sum(1 for seg in planned_plain_segments if seg.core_start < seg.core_end),
+        outcome = await backend.translate_document(
+            doc, budget=budget, before_request=before_request
         )
-        max_corr = 0
-        max_corr_seg = 0
-    return OperationExecutionBudget(
-        max_total_calls=max_total,
-        max_corrective_calls=max_corr,
-        max_corrective_calls_per_segment=max_corr_seg,
-    ).activate()
-
-
-def _allow_html_plain_fallback(
-    exc: LLMTranslationError,
-    allow_plain_fallback: bool,
-    budget: OperationExecutionBudget,
-    *,
-    require_slot: bool,
-) -> bool:
-    return (
-        allow_plain_fallback
-        and getattr(exc, "reason", "") in HTML_CONTENT_FAILURE_REASONS
-        and not budget.is_cancelled
-        and not budget.deadline_expired()
-        and (not require_slot or budget.try_consume_html_fallback())
-    )
-
-
-async def _short_html_attempt(
-    call_html,
-    call_plain,
-    *,
-    plain: str,
-    html_text: str,
-    allow_plain_fallback: bool,
-    budget: OperationExecutionBudget,
-) -> tuple[str, str | None, str]:
-    """One HTML attempt for a short post, with a budgeted plain fallback."""
-    try:
-        translated_html, markup_used = await call_html(html_text, budget=budget)
-    except LLMTranslationError as exc:
-        if not _allow_html_plain_fallback(
-            exc, allow_plain_fallback, budget, require_slot=budget.calls_used > 0
-        ):
-            exc.failure_stage = "html-attempt"
-            raise
-        translated = await call_plain(plain, stage="plain-fallback", budget=budget)
-        return translated, None, "plain-after-html-failure"
-    if markup_used:
-        return translated_html, "HTML", "HTML"
-    return translated_html, None, "plain-http-degraded"
-
-
-async def _translate_channel_input(
-    plain: str,
-    html_text: str | None,
-    *,
-    to_chinese: bool,
-    before_llm_call,
-    allow_plain_fallback: bool = True,
-    execution_budget: OperationExecutionBudget | None = None,
-    planned_html_segments: list[tuple[str, str, str]] | None = None,
-    planned_plain_segments: list[object] | None = None,
-    http_backend: HttpCoreBackend,
-) -> tuple[str, str | None, str]:
-    """Translate one post; LLMTranslationError carries a ``failure_stage``
-    attribute (html-attempt / plain-fallback / plain-no-html /
-    html-input-split / plain-input-split) so the caller's log event can say
-    which call failed."""
-    is_long = len(plain) > LLM_INPUT_CHAR_LIMIT
-    if is_long and planned_html_segments is None and planned_plain_segments is None:
-        (
-            planned_html_segments,
-            planned_plain_segments,
-            _planned_calls,
-        ) = _plan_long_channel_segments(plain, html_text)
-    budget_cm = _translation_budget_context(
-        is_long=is_long,
-        html_text=html_text,
-        allow_plain_fallback=allow_plain_fallback,
-        execution_budget=execution_budget,
-        planned_html_segments=planned_html_segments,
-        planned_plain_segments=planned_plain_segments,
-    )
-
-    async def _call_plain(
-        text: str,
-        *,
-        stage: str,
-        context: TranslationContext | None = None,
-        budget: OperationExecutionBudget | None = None,
-    ) -> str:
-        outcome = await http_backend.translate_text(
-            text,
-            to_chinese=to_chinese,
-            context=context,
-            before_llm_call=before_llm_call,
-            execution_budget=budget,
-        )
-        if outcome.failed:
-            exc = LLMTranslationError(
-                outcome.text or TRANSLATION_UNAVAILABLE_NOTICE,
-                reason=outcome.error_code or "upstream",
-            )
-            exc.failure_stage = stage
-            raise exc
-        return outcome.text
-
-    async def _call_html(
-        seg_html: str,
-        *,
-        context: TranslationContext | None = None,
-        budget: OperationExecutionBudget | None = None,
-    ) -> tuple[str, bool]:
-        outcome = await http_backend.translate_protected_html(
-            seg_html,
-            to_chinese=to_chinese,
-            context=context,
-            before_llm_call=before_llm_call,
-            execution_budget=budget,
-        )
-        return outcome.text, outcome.markup_used
-
-    with budget_cm as active_budget:
-        if not is_long:
-            if not html_text:
-                translated = await _call_plain(
-                    plain, stage="plain-no-html", budget=active_budget
-                )
-                return translated, None, "plain-no-html"
-            return await _short_html_attempt(
-                _call_html,
-                _call_plain,
-                plain=plain,
-                html_text=html_text,
-                allow_plain_fallback=allow_plain_fallback,
-                budget=active_budget,
-            )
-        if planned_html_segments is not None:
-            return await _long_html_stage(
-                _call_html,
-                _call_plain,
-                segments=planned_html_segments,
-                allow_plain_fallback=allow_plain_fallback,
-                budget=active_budget,
-            )
-        assert planned_plain_segments is not None
-        return await _long_plain_stage(
-            _call_plain,
-            plain=plain,
-            segments=planned_plain_segments,
-            budget=active_budget,
-        )
-
-
-async def _long_html_stage(
-    call_html,
-    call_plain,
-    *,
-    segments: list[tuple[str, str, str]],
-    allow_plain_fallback: bool,
-    budget: OperationExecutionBudget,
-) -> tuple[str, str | None, str]:
-    """Paragraph-aware HTML segmentation with per-segment plain fallback.
-
-    Inter-segment whitespace stays verbatim so blank lines survive the round
-    trip; each segment carries the previous segment's tail as context.
-    """
-    translated_html_chunks: list[str] = []
-    any_markup_used = False
-    before: ContextBefore | None = None
-    for lead_ws, core_html, trail_ws in segments:
-        if not core_html:
-            translated_html_chunks.append(lead_ws + trail_ws)
-            continue
-        seg_plain = strip_telegram_html(core_html)
-        if not seg_plain.strip():
-            translated_html_chunks.append(lead_ws + core_html + trail_ws)
-            continue
-        seg_context = TranslationContext(before=before)
-        try:
-            translated_seg, seg_markup = await call_html(
-                core_html, context=seg_context, budget=budget
-            )
-            if seg_markup:
-                any_markup_used = True
-            else:
-                translated_seg = html_escape(
-                    _strip_segment_separators(translated_seg), quote=False
-                )
-        except LLMTranslationError as exc:
-            if not _allow_html_plain_fallback(
-                exc, allow_plain_fallback, budget, require_slot=True
-            ):
-                exc.failure_stage = "html-input-split"
-                raise
-            fallback_plain = strip_telegram_wrapper_noise(
-                seg_plain, preserve_source=True
-            )
-            if not fallback_plain.strip():
-                fallback_plain = seg_plain
-            plain_seg = await call_plain(
-                fallback_plain,
-                stage="plain-fallback",
-                context=seg_context,
-                budget=budget,
-            )
-            translated_seg = html_escape(
-                _strip_segment_separators(plain_seg), quote=False
-            )
-        translated_html_chunks.append(lead_ws + translated_seg + trail_ws)
-        before = ContextBefore(
-            source=_tail_context(seg_plain),
-            target=_tail_context(strip_telegram_html(translated_seg)),
-        )
-    combined_html = normalize_telegram_html("".join(translated_html_chunks))
-    if any_markup_used and validate_telegram_html(combined_html):
-        return combined_html, "HTML", "html-input-split"
-    return (
-        strip_telegram_html(combined_html),
-        None,
-        "plain-after-invalid-html" if any_markup_used else "plain-http-degraded",
-    )
-
-
-async def _long_plain_stage(
-    call_plain,
-    *,
-    plain: str,
-    segments: list[object],
-    budget: OperationExecutionBudget,
-) -> tuple[str, str | None, str]:
-    """Plain long post: Core segmentation-v1 with context, whitespace verbatim."""
-    pieces: list[str] = []
-    before = None
-    for seg in segments:
-        core = plain[seg.core_start : seg.core_end]
-        if not core:
-            pieces.append(plain[seg.start : seg.end])
-            continue
-        translated = await call_plain(
-            core,
-            stage="plain-input-split",
-            context=TranslationContext(before=before),
-            budget=budget,
-        )
-        translated = _strip_segment_separators(translated)
-        pieces.append(
-            plain[seg.start : seg.core_start]
-            + translated
-            + plain[seg.core_end : seg.end]
-        )
-        before = ContextBefore(
-            source=_tail_context(core),
-            target=_tail_context(translated),
-        )
-    return "".join(pieces), None, "plain-input-split"
+        if outcome is None:
+            return None
+    if outcome.failed:
+        raise LLMTranslationError(outcome.text, reason=outcome.error_code or "upstream")
+    if doc.markup and outcome.markup_used:
+        return outcome.text, "HTML", "HTML"
+    return outcome.text, None, "plain"
 
 
 def _outcome_for_pre_send_reject(
@@ -3141,6 +2783,7 @@ async def execute_queued_channel_task(
         bot=application.bot,
         application=application,
         _from_channel_queue=True,
+        _queue_task=task,
         _queue_lease_id=task.lease_id,
         _queue_expires_at=task.expires_at,
         _queue_clock=clock,
