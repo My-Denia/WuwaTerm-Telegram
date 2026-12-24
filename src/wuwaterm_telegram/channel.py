@@ -1081,7 +1081,12 @@ def _record_channel_sample(
             "latency_ms": latency_ms,
             "direction": state.direction,
             "mode": mode,
-            "source": state.pipeline_plain,
+            # What Core was asked: a term hit sends only the stripped query.
+            "source": (
+                state.pipeline_plain.strip()
+                if mode == "dictionary"
+                else state.document.source
+            ),
             "translation": (
                 strip_telegram_html(text) if parse_mode == "HTML" else text
             ),
@@ -1809,7 +1814,7 @@ def _check_translation(
             parse_mode = None
             mode = "plain-after-invalid-html"
     output_check = check_channel_translation(
-        state.pipeline_plain,
+        state.document.source,
         translated,
         parse_mode=parse_mode,
         to_chinese=state.to_chinese,
