@@ -55,7 +55,6 @@ CAP_AMBIGUOUS_MENTION = "ambiguous-mention-v1"
 # Opt-in Core HTTP capabilities negotiated via GET /v1/capabilities.
 CAP_DICTIONARY_FALLBACK = "dictionary-fallback-v1"
 CAP_KNOWLEDGE_RETRIEVAL = "knowledge-retrieval-v1"
-CAP_HYBRID_RAG = "hybrid-rag-v1"
 CAP_KNOWLEDGE_INSPECT = "knowledge-inspect-v1"
 
 DEFAULT_CAPABILITY_CACHE_TTL_SECONDS = 60.0
