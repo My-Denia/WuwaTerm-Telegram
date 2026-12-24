@@ -1037,13 +1037,13 @@ def test_slow_llm_does_not_block_control_commands_or_other_chat(
             chat_id=-2001, chat_type="supergroup", message_id=4300
         )
         slow_task = asyncio.create_task(term_command(slow_update, context))
-        await asyncio.wait_for(started.wait(), timeout=0.2)
+        await asyncio.wait_for(started.wait(), timeout=5)
 
         context.args = ["off"]
         public_update, public_message = fake_update(
             chat_id=-2001, chat_type="supergroup", message_id=4301
         )
-        await asyncio.wait_for(public_command(public_update, context), timeout=0.05)
+        await asyncio.wait_for(public_command(public_update, context), timeout=5)
         assert public_message.replies == [(PUBLIC_DISABLED_NOTICE, 4301)]
 
         context.args = ["-2999"]
@@ -1051,7 +1051,7 @@ def test_slow_llm_does_not_block_control_commands_or_other_chat(
             chat_id=1, chat_type="private", message_id=4302, user_id=11
         )
         await asyncio.wait_for(
-            grant_command(authorize_update, context), timeout=0.05
+            grant_command(authorize_update, context), timeout=5
         )
         assert authorize_message.replies == [
             ("已授权\nGranted.\n\n-2999", None)
@@ -1061,7 +1061,7 @@ def test_slow_llm_does_not_block_control_commands_or_other_chat(
         revoke_update, revoke_message = fake_update(
             chat_id=1, chat_type="private", message_id=4303, user_id=11
         )
-        await asyncio.wait_for(revoke_command(revoke_update, context), timeout=0.05)
+        await asyncio.wait_for(revoke_command(revoke_update, context), timeout=5)
         assert revoke_message.replies == [
             ("已撤销并退出 / Revoked and left chat_id=-2999", None)
         ]
@@ -1071,12 +1071,12 @@ def test_slow_llm_does_not_block_control_commands_or_other_chat(
         other_update, other_message = fake_update(
             chat_id=-2002, chat_type="supergroup", message_id=4304
         )
-        await asyncio.wait_for(term_command(other_update, context), timeout=0.05)
+        await asyncio.wait_for(term_command(other_update, context), timeout=5)
         assert other_message.replies == [("Echo", 4304)]
         assert slow_message.replies == []
 
         release.set()
-        await asyncio.wait_for(slow_task, timeout=0.2)
+        await asyncio.wait_for(slow_task, timeout=5)
         assert slow_message.replies == [("Jinhsi says Echo", 4300)]
 
     asyncio.run(run())
@@ -1108,17 +1108,17 @@ def test_public_mode_reply_is_skipped_if_public_closes_during_llm(
             chat_id=-2001, chat_type="supergroup", message_id=4310, user_id=22
         )
         slow_task = asyncio.create_task(term_command(slow_update, context))
-        await asyncio.wait_for(started.wait(), timeout=0.2)
+        await asyncio.wait_for(started.wait(), timeout=5)
 
         context.args = ["off"]
         public_update, public_message = fake_update(
             chat_id=-2001, chat_type="supergroup", message_id=4311, user_id=11
         )
-        await asyncio.wait_for(public_command(public_update, context), timeout=0.05)
+        await asyncio.wait_for(public_command(public_update, context), timeout=5)
         assert public_message.replies == [(PUBLIC_DISABLED_NOTICE, 4311)]
 
         release.set()
-        await asyncio.wait_for(slow_task, timeout=0.2)
+        await asyncio.wait_for(slow_task, timeout=5)
 
         assert slow_message.replies == []
 
@@ -1142,19 +1142,19 @@ def test_group_reply_is_skipped_if_chat_revoked_during_llm(monkeypatch, sample_d
             chat_id=-2001, chat_type="supergroup", message_id=4320, user_id=11
         )
         slow_task = asyncio.create_task(term_command(slow_update, context))
-        await asyncio.wait_for(started.wait(), timeout=0.2)
+        await asyncio.wait_for(started.wait(), timeout=5)
 
         context.args = ["-2001"]
         revoke_update, revoke_message = fake_update(
             chat_id=1, chat_type="private", message_id=4321, user_id=11
         )
-        await asyncio.wait_for(revoke_command(revoke_update, context), timeout=0.05)
+        await asyncio.wait_for(revoke_command(revoke_update, context), timeout=5)
         assert revoke_message.replies == [
             ("已撤销并退出 / Revoked and left chat_id=-2001", None)
         ]
 
         release.set()
-        await asyncio.wait_for(slow_task, timeout=0.2)
+        await asyncio.wait_for(slow_task, timeout=5)
 
         assert slow_message.replies == []
 

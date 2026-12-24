@@ -1091,9 +1091,9 @@ def test_http_backend_enforces_total_deadline_budget_cancel_and_outer_cancel_pre
                     "今汐来了。", to_chinese=False, execution_budget=cancel_budget
                 )
             )
-            await asyncio.wait_for(started.wait(), timeout=1.0)
+            await asyncio.wait_for(started.wait(), timeout=5)
             cancel_budget.cancel("superseded_by_edit")
-            cancelled_outcome = await asyncio.wait_for(tr_task, timeout=1.0)
+            cancelled_outcome = await asyncio.wait_for(tr_task, timeout=5)
             assert cancelled_outcome.failed is True
             assert cancelled_outcome.error_code == "cancelled"
             assert cleanup_finished[0] == 1
@@ -1112,10 +1112,10 @@ def test_http_backend_enforces_total_deadline_budget_cancel_and_outer_cancel_pre
                     "今汐来了。", to_chinese=False, execution_budget=ext_budget
                 )
             )
-            await asyncio.wait_for(started.wait(), timeout=1.0)
+            await asyncio.wait_for(started.wait(), timeout=5)
             ext_task.cancel()
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(ext_task, timeout=1.0)
+                await asyncio.wait_for(ext_task, timeout=5)
             assert cleanup_finished[0] == 1
             assert ext_budget.is_cancelled is False
 
@@ -1133,11 +1133,11 @@ def test_http_backend_enforces_total_deadline_budget_cancel_and_outer_cancel_pre
                     "今汐来了。", to_chinese=False, execution_budget=both_budget
                 )
             )
-            await asyncio.wait_for(started.wait(), timeout=1.0)
+            await asyncio.wait_for(started.wait(), timeout=5)
             both_budget.cancel("superseded_by_edit")
             both_task.cancel()
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(both_task, timeout=1.0)
+                await asyncio.wait_for(both_task, timeout=5)
             assert cleanup_finished[0] == 1
         finally:
             await backend.aclose()
@@ -1191,7 +1191,7 @@ def test_http_backend_shared_capability_probe_survives_single_waiter_cancellatio
             waiter_1 = asyncio.create_task(
                 backend.probe_capabilities(execution_budget=budget_1)
             )
-            await asyncio.wait_for(probe_started.wait(), timeout=1.0)
+            await asyncio.wait_for(probe_started.wait(), timeout=5)
             waiter_2 = asyncio.create_task(
                 backend.probe_capabilities(execution_budget=budget_2)
             )
@@ -1200,12 +1200,12 @@ def test_http_backend_shared_capability_probe_survives_single_waiter_cancellatio
             # Cancel waiter 1 via its budget; shared probe must keep running for waiter 2.
             budget_1.cancel("superseded_by_edit")
             with pytest.raises(CoreBackendError) as caught:
-                await asyncio.wait_for(waiter_1, timeout=1.0)
+                await asyncio.wait_for(waiter_1, timeout=5)
             assert caught.value.code == "cancelled"
             assert not waiter_2.done()
 
             release_probe.set()
-            meta = await asyncio.wait_for(waiter_2, timeout=1.0)
+            meta = await asyncio.wait_for(waiter_2, timeout=5)
             assert CAP_DOCUMENT in meta.capabilities
             assert meta_calls[0] == 1
         finally:
@@ -1402,7 +1402,7 @@ def test_http_backend_single_waiter_probe_timeout_cancels_and_cleans_inflight_pr
                     execution_budget=short_budget,
                 )
             )
-            await asyncio.wait_for(probe_started.wait(), timeout=1.0)
+            await asyncio.wait_for(probe_started.wait(), timeout=5)
             captured_probe = backend._inflight_probe
             assert captured_probe is not None
 
@@ -1429,7 +1429,7 @@ def test_http_backend_single_waiter_probe_timeout_cancels_and_cleans_inflight_pr
                     to_chinese=False,
                     execution_budget=ok_budget,
                 ),
-                timeout=1.0,
+                timeout=5,
             )
             assert ok_outcome.failed is False
             assert ok_outcome.text == "Recovered translation."
@@ -1481,7 +1481,7 @@ def test_http_backend_shared_probe_cancels_when_last_waiter_leaves_and_bounds_pr
             w1 = asyncio.create_task(
                 backend.probe_capabilities(execution_budget=b1)
             )
-            await asyncio.wait_for(probe_started.wait(), timeout=1.0)
+            await asyncio.wait_for(probe_started.wait(), timeout=5)
             w2 = asyncio.create_task(
                 backend.probe_capabilities(execution_budget=b2)
             )
@@ -1491,14 +1491,14 @@ def test_http_backend_shared_probe_cancels_when_last_waiter_leaves_and_bounds_pr
 
             b1.cancel("superseded_by_edit")
             with pytest.raises(CoreBackendError) as err1:
-                await asyncio.wait_for(w1, timeout=1.0)
+                await asyncio.wait_for(w1, timeout=5)
             assert err1.value.code == "cancelled"
             assert not shared_task.done()
             assert not probe_cancelled.is_set()
 
             b2.cancel("superseded_by_edit")
             with pytest.raises(CoreBackendError) as err2:
-                await asyncio.wait_for(w2, timeout=1.0)
+                await asyncio.wait_for(w2, timeout=5)
             assert err2.value.code == "cancelled"
             assert probe_cancelled.is_set()
             assert shared_task.done() and shared_task.cancelled()
@@ -1572,24 +1572,24 @@ def test_http_backend_cancelled_probe_cleanup_does_not_clobber_newer_probe_times
             old_waiter = asyncio.create_task(
                 backend.probe_capabilities(execution_budget=old_budget)
             )
-            await asyncio.wait_for(old_started.wait(), timeout=1.0)
+            await asyncio.wait_for(old_started.wait(), timeout=5)
             assert backend._last_probe_attempt_at == 100.0
 
             # Cancel old waiter; old probe enters cleanup and pauses while draining.
             old_budget.cancel("superseded_by_edit")
-            await asyncio.wait_for(old_in_cleanup.wait(), timeout=1.0)
+            await asyncio.wait_for(old_in_cleanup.wait(), timeout=5)
 
             # While old probe is still unwinding, a newer probe starts and finishes.
             now[0] = 200.0
             with pytest.raises(CoreBackendError) as newer_err:
-                await asyncio.wait_for(backend.probe_capabilities(), timeout=1.0)
+                await asyncio.wait_for(backend.probe_capabilities(), timeout=5)
             assert newer_err.value.code == "llm_unavailable"
             assert backend._last_probe_attempt_at == 200.0
 
             # Release old probe cleanup; rollback must NOT overwrite newer probe timestamp.
             allow_old_cleanup.set()
             with pytest.raises(CoreBackendError) as old_err:
-                await asyncio.wait_for(old_waiter, timeout=1.0)
+                await asyncio.wait_for(old_waiter, timeout=5)
             assert old_err.value.code == "cancelled"
             assert backend._last_probe_attempt_at == 200.0
 

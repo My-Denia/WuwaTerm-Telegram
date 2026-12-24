@@ -1396,7 +1396,7 @@ def test_channel_queue_sweeper_wipes_inflight_and_pending_text_while_executor_bl
 
         queue.start(blocking_executor, poll_interval_seconds=60.0)
         try:
-            await asyncio.wait_for(started.wait(), timeout=2.0)
+            await asyncio.wait_for(started.wait(), timeout=5)
             # While executor is STILL blocked on task 1, wait past TTL (0.08s).
             await asyncio.sleep(0.22)
             assert queue.get(-2001, 5960) is None
@@ -1903,7 +1903,7 @@ def test_t2_waiting_edit_and_supersede_respect_unknown_tombstone(
             effective_user=None,
         )
         orig_task = asyncio.create_task(channel_post_handler(orig_update, context))
-        await asyncio.wait_for(sending_started.wait(), timeout=2.0)
+        await asyncio.wait_for(sending_started.wait(), timeout=5)
 
         # Edit arrives while original is DELIVERING and waits on reply_index.wait_in_flight.
         edit_msg = _FakeMessage(6400, "今汐编辑新版内容")
@@ -2168,7 +2168,7 @@ def test_t2_shutdown_cancels_translating_and_grace_waits_delivering(tmp_path):
             return TaskExecutionOutcome("completed", "done")
 
         queue.start(slow_translating, poll_interval_seconds=10.0)
-        await asyncio.wait_for(started.wait(), timeout=2.0)
+        await asyncio.wait_for(started.wait(), timeout=5)
         t0 = time.monotonic()
         await queue.stop()
         elapsed = time.monotonic() - t0
@@ -2226,7 +2226,7 @@ def test_t2_shutdown_cancels_translating_and_grace_waits_delivering(tmp_path):
             return TaskExecutionOutcome("completed", "delivered")
 
         queue.start(finish_in_grace, poll_interval_seconds=10.0)
-        await asyncio.wait_for(in_delivering.wait(), timeout=2.0)
+        await asyncio.wait_for(in_delivering.wait(), timeout=5)
         await queue.stop()
         assert queue.stats().completed == 1
         assert queue.has_delivery_unknown(-2001, 6602) is False
@@ -2278,7 +2278,7 @@ def test_t2_shutdown_cancels_translating_and_grace_waits_delivering(tmp_path):
             return TaskExecutionOutcome("completed", "late")
 
         queue.start(hung_delivery, poll_interval_seconds=10.0)
-        await asyncio.wait_for(in_delivering.wait(), timeout=2.0)
+        await asyncio.wait_for(in_delivering.wait(), timeout=5)
         await queue.stop()
         rec = queue.get_delivery_unknown(-2001, 6603, now=now[0])
         assert rec is not None

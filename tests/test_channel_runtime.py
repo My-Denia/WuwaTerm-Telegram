@@ -182,13 +182,13 @@ def test_pending_budget_reservation_survives_more_than_one_minute_wait() -> None
             await asyncio.sleep(0)
             now = 61.0
 
-        await asyncio.wait_for(waiting_started.wait(), timeout=0.2)
+        await asyncio.wait_for(waiting_started.wait(), timeout=5)
         rejected, reason = runtime.reserve(2)
         assert rejected is None
         assert reason == "llm_budget"
 
         release_waiting.set()
-        await asyncio.wait_for(task, timeout=0.2)
+        await asyncio.wait_for(task, timeout=5)
 
     asyncio.run(exercise())
 

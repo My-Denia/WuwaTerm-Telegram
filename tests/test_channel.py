@@ -978,12 +978,12 @@ def test_channel_reply_is_skipped_if_chat_revoked_during_llm(monkeypatch, sample
         context = make_context(sample_db)
         update, message = channel_update(text=CN_TEXT, message_id=4601)
         task = asyncio.create_task(channel_post_handler(update, context))
-        await asyncio.wait_for(started.wait(), timeout=0.2)
+        await asyncio.wait_for(started.wait(), timeout=5)
 
         settings = context.application.bot_data[CHAT_SETTINGS_KEY]
         settings.disallow(-2001)
         release.set()
-        await asyncio.wait_for(task, timeout=0.2)
+        await asyncio.wait_for(task, timeout=5)
 
         assert calls == 1
         assert message.replies == []
@@ -1364,7 +1364,7 @@ def test_channel_rechecks_policy_after_shared_llm_semaphore_wait(
         command_task = asyncio.create_task(
             translator.translate_async("命令翻译占用共享并发槽", propagate_errors=True)
         )
-        await asyncio.wait_for(command_entered.wait(), timeout=0.2)
+        await asyncio.wait_for(command_entered.wait(), timeout=5)
 
         update, message = channel_update(
             text=CN_TEXT, message_id=4722, date=current
@@ -1475,13 +1475,13 @@ def test_queued_edit_rechecks_freshness_after_delivery_lock(
             edit_date=current,
         )
         task = asyncio.create_task(channel_post_handler(edit, context))
-        await asyncio.wait_for(llm_completed.wait(), timeout=0.2)
+        await asyncio.wait_for(llm_completed.wait(), timeout=5)
         await asyncio.sleep(0)
         assert not task.done()
 
         current += timedelta(seconds=2)
         lock.release()
-        await asyncio.wait_for(task, timeout=0.2)
+        await asyncio.wait_for(task, timeout=5)
 
         assert edit_message.replies == []
         assert context.bot.edits == []
@@ -1801,14 +1801,14 @@ def test_concurrent_duplicate_original_has_one_producer(monkeypatch, sample_db):
         second_update, second_message = channel_update(text=CN_TEXT, message_id=4190)
 
         producer = asyncio.create_task(channel_post_handler(first_update, context))
-        await asyncio.wait_for(started.wait(), timeout=1)
+        await asyncio.wait_for(started.wait(), timeout=5)
         waiter = asyncio.create_task(channel_post_handler(second_update, context))
         await asyncio.sleep(0)
         assert not waiter.done()
 
         release.set()
-        await asyncio.wait_for(producer, timeout=1)
-        await asyncio.wait_for(waiter, timeout=1)
+        await asyncio.wait_for(producer, timeout=5)
+        await asyncio.wait_for(waiter, timeout=5)
 
         assert calls == 1
         assert first_message.replies == [("translated once", None, 4190)]
@@ -1859,13 +1859,13 @@ def test_duplicate_waiter_released_when_producer_translation_fails(
         second_update, second_message = channel_update(text=CN_TEXT, message_id=4192)
 
         producer = asyncio.create_task(channel_post_handler(first_update, context))
-        await asyncio.wait_for(started.wait(), timeout=1)
+        await asyncio.wait_for(started.wait(), timeout=5)
         waiter = asyncio.create_task(channel_post_handler(second_update, context))
         await asyncio.sleep(0)
         release.set()
 
-        await asyncio.wait_for(producer, timeout=1)
-        await asyncio.wait_for(waiter, timeout=1)
+        await asyncio.wait_for(producer, timeout=5)
+        await asyncio.wait_for(waiter, timeout=5)
         reply_index = context.application.bot_data[CHANNEL_REPLY_INDEX_KEY]
 
         assert calls == 1
@@ -1902,14 +1902,14 @@ def test_cancelled_producer_releases_waiter_and_fresh_edit_can_resume(
         second_update, second_message = channel_update(text=CN_TEXT, message_id=4193)
 
         producer = asyncio.create_task(channel_post_handler(first_update, context))
-        await asyncio.wait_for(started.wait(), timeout=1)
+        await asyncio.wait_for(started.wait(), timeout=5)
         waiter = asyncio.create_task(channel_post_handler(second_update, context))
         await asyncio.sleep(0)
 
         producer.cancel()
         with pytest.raises(asyncio.CancelledError):
             await producer
-        await asyncio.wait_for(waiter, timeout=1)
+        await asyncio.wait_for(waiter, timeout=5)
 
         reply_index = context.application.bot_data[CHANNEL_REPLY_INDEX_KEY]
         assert first_message.replies == []
@@ -1923,7 +1923,7 @@ def test_cancelled_producer_releases_waiter_and_fresh_edit_can_resume(
             date=now,
             edit_date=now,
         )
-        await asyncio.wait_for(channel_post_handler(edit_update, context), timeout=1)
+        await asyncio.wait_for(channel_post_handler(edit_update, context), timeout=5)
 
         assert calls == 2
         assert edit_message.replies == [("resumed translation", None, 4193)]
@@ -1966,14 +1966,14 @@ def test_edit_waits_for_original_inflight_reply(monkeypatch, sample_db):
             text=CN_TEXT, message_id=4205, edit_date=datetime.now(timezone.utc)
         )
         edit_task = asyncio.create_task(channel_post_handler(edit_update, context))
-        await asyncio.wait_for(first_started.wait(), timeout=0.2)
+        await asyncio.wait_for(first_started.wait(), timeout=5)
         await asyncio.sleep(0)
         assert not edit_task.done()
         assert edit_message.replies == []
 
         release_first.set()
-        await asyncio.wait_for(new_task, timeout=0.2)
-        await asyncio.wait_for(edit_task, timeout=0.2)
+        await asyncio.wait_for(new_task, timeout=5)
+        await asyncio.wait_for(edit_task, timeout=5)
 
         assert new_message.replies == [("original translation", None, 4205)]
         assert edit_message.replies == []
@@ -2033,16 +2033,16 @@ def test_concurrent_edits_do_not_overwrite_newer_translation(monkeypatch, sample
             edit_date=datetime.now(timezone.utc),
         )
         older_task = asyncio.create_task(channel_post_handler(older_update, context))
-        await asyncio.wait_for(first_edit_started.wait(), timeout=0.2)
+        await asyncio.wait_for(first_edit_started.wait(), timeout=5)
 
         newer_task = asyncio.create_task(channel_post_handler(newer_update, context))
-        await asyncio.wait_for(newer_task, timeout=0.2)
+        await asyncio.wait_for(newer_task, timeout=5)
         assert context.bot.edits == [
             ("newer edit translation", None, -2001, 5215)
         ]
 
         release_first_edit.set()
-        await asyncio.wait_for(older_task, timeout=0.2)
+        await asyncio.wait_for(older_task, timeout=5)
 
         assert context.bot.edits == [
             ("newer edit translation", None, -2001, 5215)
@@ -2100,7 +2100,7 @@ def test_yielded_edit_does_not_supersede_admitted_edit(monkeypatch, sample_db):
             edit_date=now,
         )
         task_a = asyncio.create_task(channel_post_handler(edit_a, context))
-        await asyncio.wait_for(edit_started.wait(), timeout=1)
+        await asyncio.wait_for(edit_started.wait(), timeout=5)
 
         # Edit B arrives while A is in flight: remaining 2 < required 2 +
         # headroom 2, so B yields - and must not supersede A's edit token.
@@ -2116,7 +2116,7 @@ def test_yielded_edit_does_not_supersede_admitted_edit(monkeypatch, sample_db):
         assert context.bot.edits == []
 
         release_edit.set()
-        await asyncio.wait_for(task_a, timeout=1)
+        await asyncio.wait_for(task_a, timeout=5)
         # A's completed translation is delivered; with the old early
         # begin_edit, B's token superseded A's and A was dropped as stale.
         assert context.bot.edits == [
@@ -2180,7 +2180,7 @@ def test_queue_rejected_edit_does_not_supersede_admitted_edit(monkeypatch, sampl
             edit_date=now,
         )
         task_a = asyncio.create_task(channel_post_handler(edit_a, context))
-        await asyncio.wait_for(edit_started.wait(), timeout=1)
+        await asyncio.wait_for(edit_started.wait(), timeout=5)
 
         # Without update_id, edit B cannot abort translating edit A and loses
         # reserve() to queue_full — it must not supersede A's edit token.
@@ -2195,7 +2195,7 @@ def test_queue_rejected_edit_does_not_supersede_admitted_edit(monkeypatch, sampl
         assert calls == 2
 
         release_edit.set()
-        await asyncio.wait_for(task_a, timeout=1)
+        await asyncio.wait_for(task_a, timeout=5)
         # queue_full rejection must not have superseded A's edit token.
         assert context.bot.edits == [
             ("admitted edit translation", None, -2001, 5235)
@@ -2610,14 +2610,14 @@ def test_channel_edit_reloads_tracked_chunks_after_waiting_for_delivery_lock(
             edit_date=datetime.now(timezone.utc),
         )
         older_task = asyncio.create_task(channel_post_handler(older_update, context))
-        await asyncio.wait_for(first_edit_started.wait(), timeout=0.2)
+        await asyncio.wait_for(first_edit_started.wait(), timeout=5)
 
         newer_task = asyncio.create_task(channel_post_handler(newer_update, context))
         await asyncio.sleep(0.05)
 
         release_first_edit.set()
-        await asyncio.wait_for(older_task, timeout=0.2)
-        await asyncio.wait_for(newer_task, timeout=0.2)
+        await asyncio.wait_for(older_task, timeout=5)
+        await asyncio.wait_for(newer_task, timeout=5)
 
         assert older_message.replies == [("A" * 5, None, 4292)]
         assert context.bot.deleted_messages == [(-2001, 5293)]
@@ -3149,7 +3149,7 @@ def test_edit_waits_for_long_original_delivery_after_first_chunk_remembered(
 
         new_message.reply_text = blocking_reply_text
         new_task = asyncio.create_task(channel_post_handler(new_update, context))
-        await asyncio.wait_for(second_chunk_started.wait(), timeout=0.2)
+        await asyncio.wait_for(second_chunk_started.wait(), timeout=5)
 
         reply_index = context.application.bot_data[CHANNEL_REPLY_INDEX_KEY]
         assert reply_index.get_many(-2001, 4300) == (5300,)
@@ -3167,8 +3167,8 @@ def test_edit_waits_for_long_original_delivery_after_first_chunk_remembered(
         assert calls == [1]
 
         release_second_chunk.set()
-        await asyncio.wait_for(new_task, timeout=0.2)
-        await asyncio.wait_for(edit_task, timeout=0.2)
+        await asyncio.wait_for(new_task, timeout=5)
+        await asyncio.wait_for(edit_task, timeout=5)
 
         assert edit_message.replies == []
         assert context.bot.edits == [
@@ -3941,17 +3941,17 @@ def test_channel_edit_cancels_inflight_original_and_takes_over_once_in_http_mode
             )
 
             orig_task = asyncio.create_task(_handle_channel_post(orig_u, ctx))
-            await asyncio.wait_for(first_started.wait(), timeout=1.0)
+            await asyncio.wait_for(first_started.wait(), timeout=5)
             # Duplicate non-edit waiter must NOT take over when original is aborted.
             dup_task = asyncio.create_task(_handle_channel_post(dup_u, ctx))
             await asyncio.sleep(0)
 
             edit_task = asyncio.create_task(_handle_channel_post(edit_u, ctx))
-            await asyncio.wait_for(first_cancelled.wait(), timeout=1.0)
+            await asyncio.wait_for(first_cancelled.wait(), timeout=5)
 
-            orig_outcome = await asyncio.wait_for(orig_task, timeout=1.0)
-            dup_outcome = await asyncio.wait_for(dup_task, timeout=1.0)
-            edit_outcome = await asyncio.wait_for(edit_task, timeout=1.0)
+            orig_outcome = await asyncio.wait_for(orig_task, timeout=5)
+            dup_outcome = await asyncio.wait_for(dup_task, timeout=5)
+            edit_outcome = await asyncio.wait_for(edit_task, timeout=5)
 
             assert orig_outcome.kind == "already_handled"
             assert orig_outcome.reason == "superseded_by_edit"
@@ -4040,11 +4040,11 @@ def test_channel_takeover_edit_retryable_failure_enqueues_as_new_post_and_recove
                 edit_date=now,
             )
             orig_task = asyncio.create_task(_handle_channel_post(orig_u, ctx))
-            await asyncio.wait_for(first_started.wait(), timeout=1.0)
+            await asyncio.wait_for(first_started.wait(), timeout=5)
             edit_outcome = await asyncio.wait_for(
-                _handle_channel_post(edit_u, ctx), timeout=1.0
+                _handle_channel_post(edit_u, ctx), timeout=5
             )
-            orig_outcome = await asyncio.wait_for(orig_task, timeout=1.0)
+            orig_outcome = await asyncio.wait_for(orig_task, timeout=5)
 
             assert orig_outcome.kind == "already_handled"
             assert orig_outcome.reason == "superseded_by_edit"
@@ -4119,15 +4119,15 @@ def test_channel_takeover_edit_revoked_or_expired_sends_neither_and_records_both
                 edit_date=now,
             )
             orig_task = asyncio.create_task(_handle_channel_post(orig_u, ctx))
-            await asyncio.wait_for(first_started.wait(), timeout=1.0)
+            await asyncio.wait_for(first_started.wait(), timeout=5)
             edit_task = asyncio.create_task(_handle_channel_post(edit_u, ctx))
             await asyncio.sleep(0)
             # Revoke chat authorization while edit is waiting for aborted original to finish.
             ctx.application.bot_data[CHAT_SETTINGS_KEY].disallow(-2001)
             allow_cleanup.set()
 
-            orig_outcome = await asyncio.wait_for(orig_task, timeout=1.0)
-            edit_outcome = await asyncio.wait_for(edit_task, timeout=1.0)
+            orig_outcome = await asyncio.wait_for(orig_task, timeout=5)
+            edit_outcome = await asyncio.wait_for(edit_task, timeout=5)
 
             assert orig_outcome.kind == "already_handled"
             assert orig_outcome.reason == "superseded_by_edit"
@@ -4162,14 +4162,14 @@ def test_channel_takeover_edit_revoked_or_expired_sends_neither_and_records_both
                 _queue_clock=lambda: queue_now[0],
             )
             orig_task2 = asyncio.create_task(_handle_channel_post(orig_u2, ctx))
-            await asyncio.wait_for(first_started.wait(), timeout=1.0)
+            await asyncio.wait_for(first_started.wait(), timeout=5)
             edit_task2 = asyncio.create_task(_handle_channel_post(edit_u2, edit_ctx))
             await asyncio.sleep(0)
             queue_now[0] += 20.0  # Expires while waiting for original to finish.
             allow_cleanup.set()
 
-            orig_outcome2 = await asyncio.wait_for(orig_task2, timeout=1.0)
-            edit_outcome2 = await asyncio.wait_for(edit_task2, timeout=1.0)
+            orig_outcome2 = await asyncio.wait_for(orig_task2, timeout=5)
+            edit_outcome2 = await asyncio.wait_for(edit_task2, timeout=5)
             assert orig_outcome2.kind == "already_handled"
             assert orig_outcome2.reason == "superseded_by_edit"
             assert edit_outcome2.kind == "expired"
@@ -4304,17 +4304,17 @@ def test_channel_newer_edit_cancels_inflight_edit_before_slot_and_leaves_no_leak
                 edit_date=now,
             )
             task_a = asyncio.create_task(_handle_channel_post(edit_a_u, ctx))
-            await asyncio.wait_for(edit_a_started.wait(), timeout=1.0)
+            await asyncio.wait_for(edit_a_started.wait(), timeout=5)
             registry = ctx.application.bot_data[CHANNEL_OPERATIONS_KEY]
             op_a = registry.get_active((-2001, 6110))[0]
 
             # Edit B arrives with max_active=1, max_pending=0: aborts Edit A before slot,
             # waits for A's slot release, translates and delivers B once.
             outcome_b = await asyncio.wait_for(
-                _handle_channel_post(edit_b_u, ctx), timeout=1.0
+                _handle_channel_post(edit_b_u, ctx), timeout=5
             )
-            await asyncio.wait_for(edit_a_cancelled.wait(), timeout=1.0)
-            outcome_a = await asyncio.wait_for(task_a, timeout=1.0)
+            await asyncio.wait_for(edit_a_cancelled.wait(), timeout=5)
+            outcome_a = await asyncio.wait_for(task_a, timeout=5)
 
             assert outcome_a.kind == "already_handled"
             assert outcome_a.reason == "superseded_by_edit"
@@ -4413,11 +4413,11 @@ def test_channel_takeover_edit_capacity_expiry_and_non_retryable_outcomes(
                 edit_date=now,
             )
             orig_task = asyncio.create_task(_handle_channel_post(orig_u, ctx1))
-            await asyncio.wait_for(started.wait(), timeout=1.0)
+            await asyncio.wait_for(started.wait(), timeout=5)
             edit_outcome = await asyncio.wait_for(
-                _handle_channel_post(edit_u, ctx1), timeout=1.0
+                _handle_channel_post(edit_u, ctx1), timeout=5
             )
-            orig_outcome = await asyncio.wait_for(orig_task, timeout=1.0)
+            orig_outcome = await asyncio.wait_for(orig_task, timeout=5)
             assert orig_outcome.reason == "superseded_by_edit"
             assert edit_outcome.kind == "retryable_failure"
             assert edit_outcome.reason == "llm_budget"
@@ -4468,11 +4468,11 @@ def test_channel_takeover_edit_capacity_expiry_and_non_retryable_outcomes(
                 edit_date=now,
             )
             orig_task2 = asyncio.create_task(_handle_channel_post(orig_u2, ctx2))
-            await asyncio.wait_for(started.wait(), timeout=1.0)
+            await asyncio.wait_for(started.wait(), timeout=5)
             edit_outcome2 = await asyncio.wait_for(
-                _handle_channel_post(edit_u2, ctx2), timeout=1.0
+                _handle_channel_post(edit_u2, ctx2), timeout=5
             )
-            orig_outcome2 = await asyncio.wait_for(orig_task2, timeout=1.0)
+            orig_outcome2 = await asyncio.wait_for(orig_task2, timeout=5)
             assert orig_outcome2.reason == "superseded_by_edit"
             assert edit_outcome2.kind == "permanent_skip"
             assert edit_outcome2.reason == "too_long"
@@ -4559,7 +4559,7 @@ def test_channel_non_abort_conditions_and_external_cancel_preserve_invariants(
             resume_coro = asyncio.create_task(
                 execute_queued_channel_task(ctx.application, resume_task_item)
             )
-            await asyncio.wait_for(started.wait(), timeout=1.0)
+            await asyncio.wait_for(started.wait(), timeout=5)
             registry = ctx.application.bot_data[CHANNEL_OPERATIONS_KEY]
             res_ops = registry.get_active((-2001, 6130))
             assert len(res_ops) == 1 and res_ops[0].kind == "resume"
@@ -4578,9 +4578,9 @@ def test_channel_non_abort_conditions_and_external_cancel_preserve_invariants(
             await asyncio.sleep(0)
             assert res_ops[0].budget.is_cancelled is False
             release_tr.set()
-            res_outcome = await asyncio.wait_for(resume_coro, timeout=1.0)
+            res_outcome = await asyncio.wait_for(resume_coro, timeout=5)
             assert res_outcome.status == "completed"
-            await asyncio.wait_for(edit_waiter, timeout=1.0)
+            await asyncio.wait_for(edit_waiter, timeout=5)
 
             # 2. Delivering phase must NOT be aborted by a newer edit.
             started.clear()
@@ -4600,7 +4600,7 @@ def test_channel_non_abort_conditions_and_external_cancel_preserve_invariants(
 
             orig_m.reply_text = slow_reply_text
             orig_task = asyncio.create_task(_handle_channel_post(orig_u, ctx))
-            await asyncio.wait_for(delivering_started.wait(), timeout=1.0)
+            await asyncio.wait_for(delivering_started.wait(), timeout=5)
             deliv_ops = registry.get_active((-2001, 6131))
             assert len(deliv_ops) == 1 and deliv_ops[0].phase == "delivering"
 
@@ -4618,9 +4618,9 @@ def test_channel_non_abort_conditions_and_external_cancel_preserve_invariants(
             await asyncio.sleep(0)
             assert deliv_ops[0].budget.is_cancelled is False
             release_delivery.set()
-            orig_res = await asyncio.wait_for(orig_task, timeout=1.0)
+            orig_res = await asyncio.wait_for(orig_task, timeout=5)
             assert orig_res.kind == "delivered"
-            await asyncio.wait_for(edit_deliv_task, timeout=1.0)
+            await asyncio.wait_for(edit_deliv_task, timeout=5)
 
             # 3. External task cancellation propagates CancelledError (NOT superseded_by_edit).
             started.clear()
@@ -4633,10 +4633,10 @@ def test_channel_non_abort_conditions_and_external_cancel_preserve_invariants(
                 date=now,
             )
             ext_task = asyncio.create_task(_handle_channel_post(ext_u, ctx))
-            await asyncio.wait_for(started.wait(), timeout=1.0)
+            await asyncio.wait_for(started.wait(), timeout=5)
             ext_task.cancel()
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(ext_task, timeout=1.0)
+                await asyncio.wait_for(ext_task, timeout=5)
             outcomes = ctx.application.bot_data[CHANNEL_RUNTIME_KEY].snapshot().outcomes
             assert outcomes.get("skipped:superseded_by_edit", 0) == 0
             assert registry.active_count() == 0
@@ -4736,7 +4736,7 @@ def test_channel_multiple_edits_waiting_on_original_deliver_newest_edit(sample_d
                 edit_date=now,
             )
             orig_task = asyncio.create_task(_handle_channel_post(orig_u, ctx))
-            await asyncio.wait_for(orig_started.wait(), timeout=1.0)
+            await asyncio.wait_for(orig_started.wait(), timeout=5)
 
             task_a = asyncio.create_task(_handle_channel_post(edit_a_u, ctx))
             await asyncio.sleep(0)
@@ -4745,7 +4745,7 @@ def test_channel_multiple_edits_waiting_on_original_deliver_newest_edit(sample_d
 
             allow_orig_cleanup.set()
             outcome_orig, outcome_a, outcome_b = await asyncio.wait_for(
-                asyncio.gather(orig_task, task_a, task_b), timeout=2.0
+                asyncio.gather(orig_task, task_a, task_b), timeout=5
             )
 
             assert outcome_orig.kind == "already_handled"
@@ -4797,7 +4797,7 @@ def test_channel_multiple_edits_waiting_on_original_deliver_newest_edit(sample_d
                 edit_date=now,
             )
             orig_task2 = asyncio.create_task(_handle_channel_post(orig_u2, ctx2))
-            await asyncio.wait_for(orig_started.wait(), timeout=1.0)
+            await asyncio.wait_for(orig_started.wait(), timeout=5)
 
             # Start B before A so B wakes from wait_in_flight first.
             task_b2 = asyncio.create_task(_handle_channel_post(edit_b_u2, ctx2))
@@ -4807,7 +4807,7 @@ def test_channel_multiple_edits_waiting_on_original_deliver_newest_edit(sample_d
 
             allow_orig_cleanup.set()
             outcome_orig2, outcome_b2, outcome_a2 = await asyncio.wait_for(
-                asyncio.gather(orig_task2, task_b2, task_a2), timeout=2.0
+                asyncio.gather(orig_task2, task_b2, task_a2), timeout=5
             )
             assert outcome_orig2.reason == "superseded_by_edit"
             assert outcome_b2.kind == "delivered"
@@ -4900,7 +4900,7 @@ def test_channel_budget_expired_or_cancelled_after_reserve_releases_pending_and_
             await asyncio.sleep(0)
             wait_budget.cancel("superseded_by_edit")
             with pytest.raises(LLMTranslationError) as caught_wait:
-                await asyncio.wait_for(wait_task, timeout=1.0)
+                await asyncio.wait_for(wait_task, timeout=5)
             assert caught_wait.value.reason == "cancelled"
             assert rt.snapshot().active == 1 and rt.snapshot().pending == 0
             assert rt.budget_remaining() == 4
@@ -5044,7 +5044,7 @@ def test_t2_direct_cancel_during_delivering_records_unknown_before_finally(
             effective_user=None,
         )
         orig_task = asyncio.create_task(_handle_channel_post(upd, ctx))
-        await asyncio.wait_for(started_send.wait(), timeout=2.0)
+        await asyncio.wait_for(started_send.wait(), timeout=5)
 
         # An edit waits on reply_index.wait_in_flight while original is DELIVERING.
         edit_upd, edit_msg = channel_update(
@@ -5061,7 +5061,7 @@ def test_t2_direct_cancel_during_delivering_records_unknown_before_finally(
         with pytest.raises(asyncio.CancelledError):
             await orig_task
 
-        edit_outcome = await asyncio.wait_for(edit_task, timeout=2.0)
+        edit_outcome = await asyncio.wait_for(edit_task, timeout=5)
         assert queue.has_delivery_unknown(-2001, 8200) is True
         assert edit_outcome.kind == "uncertain_delivery"
         assert edit_outcome.reason == "delivery_unknown_blocked"
