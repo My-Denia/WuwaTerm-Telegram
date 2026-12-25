@@ -7,7 +7,6 @@ from itertools import accumulate
 from typing import Any
 
 from .outcome import KIND_LLM, LLM_INPUT_CHAR_LIMIT, TranslationOutcome
-
 from .telegram_html import (
     ProtectedText,
     TelegramHTMLIntegrityError,
@@ -126,13 +125,9 @@ class Document:
                 if end == len(self.source)
                 else bisect_left(offsets, end, lo=1, hi=len(offsets) - 1) - 1
             )
-            if not validate_telegram_html(
-                "".join(t.original for t in structures[:left])
-            ):
+            if not validate_telegram_html("".join(structures[:left])):
                 raise TelegramHTMLIntegrityError("format crosses plain fallback")
-            if not validate_telegram_html(
-                "".join(t.original for t in structures[left:right])
-            ):
+            if not validate_telegram_html("".join(structures[left:right])):
                 raise TelegramHTMLIntegrityError("unbalanced plain fallback")
             plain = (
                 self.source[start : segment["core_start"]]
