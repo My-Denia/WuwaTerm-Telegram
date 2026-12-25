@@ -14,7 +14,7 @@ import pytest
 from telegram.error import BadRequest, RetryAfter, TelegramError
 
 from bot_fakes import html_with_segments, placeholder_for
-from wuwaterm.logging_utils import REDACTION_SECRET_ENV, redact_id
+from wuwaterm_telegram.redaction import REDACTION_SECRET_ENV, redact_id
 from wuwaterm_telegram.bot import (
     ADMIN_CACHE_KEY,
     CHANNEL_REPLY_INDEX_KEY,
@@ -3847,9 +3847,9 @@ def test_channel_full_wrapper_post_returns_early_without_reserving_llm_budget(
 
 
 def test_channel_operation_registry_identity_release_phase_and_abort_rules():
+    from wuwaterm_telegram.limits import OperationExecutionBudget
     from wuwaterm_telegram.channel_operations import (
         ChannelOperation,
-        ChannelOperationBudget,
         ChannelOperationRegistry,
         compute_content_key,
         new_operation_id,
@@ -3862,7 +3862,7 @@ def test_channel_operation_registry_identity_release_phase_and_abort_rules():
     assert k1 != k2
     assert k1 == compute_content_key("原文一", "<b>原文一</b>")
 
-    b1 = ChannelOperationBudget(max_total_calls=2, max_corrective_calls=0)
+    b1 = OperationExecutionBudget(max_total_calls=2)
     op1 = ChannelOperation(
         operation_id=new_operation_id(),
         post_key=key,
@@ -3891,7 +3891,7 @@ def test_channel_operation_registry_identity_release_phase_and_abort_rules():
     assert op1.phase == "translating"
 
     # Registering op2 before op1 releases: releasing op1 must NOT remove op2.
-    b2 = ChannelOperationBudget(max_total_calls=2, max_corrective_calls=0)
+    b2 = OperationExecutionBudget(max_total_calls=2)
     op2 = ChannelOperation(
         operation_id=new_operation_id(),
         post_key=key,
@@ -3914,7 +3914,7 @@ def test_channel_operation_registry_identity_release_phase_and_abort_rules():
     assert registry.active_count() == 0
 
     # Resume with partial chunks is never aborted.
-    b_res = ChannelOperationBudget(max_total_calls=2, max_corrective_calls=0)
+    b_res = OperationExecutionBudget(max_total_calls=2)
     op_res = ChannelOperation(
         operation_id=new_operation_id(),
         post_key=key,
@@ -4937,15 +4937,13 @@ def test_channel_multiple_edits_waiting_on_original_deliver_newest_edit(sample_d
 def test_channel_budget_expired_or_cancelled_after_reserve_releases_pending_and_tokens(
     sample_db,
 ):
-    from wuwaterm.application import LLMTranslationError
+    from wuwaterm_telegram.outcome import LLMTranslationError
+    from wuwaterm_telegram.limits import OperationExecutionBudget
     from wuwaterm_telegram.channel import (
         _enter_admission_with_budget,
         _handle_channel_post,
     )
-    from wuwaterm_telegram.channel_operations import (
-        CHANNEL_OPERATIONS_KEY,
-        ChannelOperationBudget,
-    )
+    from wuwaterm_telegram.channel_operations import CHANNEL_OPERATIONS_KEY
     from wuwaterm_telegram.channel_runtime import ChannelRuntime
 
     async def run():
@@ -4955,10 +4953,8 @@ def test_channel_budget_expired_or_cancelled_after_reserve_releases_pending_and_
         assert adm_cancel is not None and rej is None
         assert rt.snapshot().pending == 1
         assert rt.budget_remaining() == 3
-        cancelled_budget = ChannelOperationBudget(
+        cancelled_budget = OperationExecutionBudget(
             max_total_calls=2,
-            max_corrective_calls=0,
-            max_corrective_calls_per_segment=0,
         )
         cancelled_budget.cancel("superseded_by_edit")
         with pytest.raises(LLMTranslationError) as caught_cancel:
@@ -4973,10 +4969,8 @@ def test_channel_budget_expired_or_cancelled_after_reserve_releases_pending_and_
         assert adm_exp is not None and rej2 is None
         assert rt.snapshot().pending == 1
         assert rt.budget_remaining() == 2
-        expired_budget = ChannelOperationBudget(
+        expired_budget = OperationExecutionBudget(
             max_total_calls=3,
-            max_corrective_calls=0,
-            max_corrective_calls_per_segment=0,
             timeout_seconds=1.0,
             clock=lambda: now[0],
         )
@@ -4995,10 +4989,8 @@ def test_channel_budget_expired_or_cancelled_after_reserve_releases_pending_and_
             assert waiter_adm is not None
             assert rt.snapshot().active == 1 and rt.snapshot().pending == 1
             assert rt.budget_remaining() == 2
-            wait_budget = ChannelOperationBudget(
+            wait_budget = OperationExecutionBudget(
                 max_total_calls=2,
-                max_corrective_calls=0,
-                max_corrective_calls_per_segment=0,
                 timeout_seconds=30.0,
             )
             wait_task = asyncio.create_task(
@@ -5097,15 +5089,13 @@ def test_channel_budget_expired_or_cancelled_after_reserve_releases_pending_and_
 
 
 def test_channel_operation_budget_cancel_invokes_callback_strictly_once():
-    from wuwaterm_telegram.channel_operations import ChannelOperationBudget
+    from wuwaterm_telegram.limits import OperationExecutionBudget
 
     # Pinned Core natively owns _cancel_callbacks and dispatches them
-    # from cancel(); ChannelOperationBudget must still fire each callback
+    # from cancel(); the budget must still fire each callback
     # strictly once and honor unsubscribe.
-    budget = ChannelOperationBudget(
+    budget = OperationExecutionBudget(
         max_total_calls=2,
-        max_corrective_calls=0,
-        max_corrective_calls_per_segment=0,
     )
     hits = [0]
 

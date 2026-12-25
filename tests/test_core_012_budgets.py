@@ -11,10 +11,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from wuwaterm.application import (
-    OperationExecutionBudget,
-    SentenceTranslator,
-)
+from wuwaterm.application import SentenceTranslator
 from wuwaterm_telegram.bot import (
     ADMIN_CACHE_KEY,
     CHANNEL_REPLY_INDEX_KEY,
@@ -29,6 +26,7 @@ from wuwaterm_telegram.bot import (
     PerChatRateLimiter,
 )
 from wuwaterm_telegram.channel import channel_post_handler
+from wuwaterm_telegram.limits import OperationExecutionBudget
 from wuwaterm_telegram.review_backend import (
     ReviewBackendError,
 )
@@ -150,7 +148,7 @@ def test_channel_plain_single_segment_auto_never_blows_admission(monkeypatch, sa
     def timeout_handler(request: httpx.Request) -> httpx.Response:
         seen.append(json.loads(request.content))
         # Under auto/low thinking (<4 locks, <25 paragraphs), Core normally retries timeout
-        # with thinking=disabled; OperationExecutionBudget(max_total_calls=1, max_corrective=0)
+        # with thinking=disabled; OperationExecutionBudget(max_total_calls=1)
         # must suppress that retry so ChannelRuntime.reserve(1) is never blown.
         raise httpx.ReadTimeout("timeout", request=request)
 
@@ -198,15 +196,10 @@ def test_review_run_budget_and_cancellation_boundaries(monkeypatch, sample_db) -
     backend = review_backend(sample_db, translator)
 
     # Pre-exhausted OperationExecutionBudget fails before any HTTP call.
-    exhausted = OperationExecutionBudget(
-        max_total_calls=1,
-        max_corrective_calls=0,
-        max_corrective_calls_per_segment=0,
-    )
+    exhausted = OperationExecutionBudget(max_total_calls=1)
     with exhausted.call_attempt():
         pass
     assert exhausted.calls_used == 1
-    assert exhausted.can_start_call is False
     with pytest.raises(ReviewBackendError) as caught_budget:
         asyncio.run(
             backend.semantic_review(
@@ -222,11 +215,7 @@ def test_review_run_budget_and_cancellation_boundaries(monkeypatch, sample_db) -
     assert seen == []
 
     # Pre-cancelled OperationExecutionBudget reduces to "aborted" without calling LLM.
-    cancelled_budget = OperationExecutionBudget(
-        max_total_calls=2,
-        max_corrective_calls=0,
-        max_corrective_calls_per_segment=0,
-    )
+    cancelled_budget = OperationExecutionBudget(max_total_calls=2)
     cancelled_budget.cancel("aborted")
     with pytest.raises(ReviewBackendError) as caught_abort:
         asyncio.run(
@@ -293,7 +282,6 @@ def test_review_run_budget_and_cancellation_boundaries(monkeypatch, sample_db) -
     assert len(captured_budgets) == 1
     assert isinstance(captured_budgets[0], OperationExecutionBudget)
     assert captured_budgets[0].max_total_calls == 2
-    assert captured_budgets[0].max_corrective_calls == 0
     assert captured_budgets[0].is_cancelled is True
 
     # asyncio.CancelledError also marks the run budget cancelled and propagates.
@@ -304,7 +292,7 @@ def test_review_run_budget_and_cancellation_boundaries(monkeypatch, sample_db) -
             return True
 
         def plan_pairs(self, source: str, target: str) -> list[PairInfo]:
-            return [PairInfo(0, PAIR_READY, False, 0, len(source), 0, len(source), 0, len(target), 0, len(target), 1800)]
+            return [PairInfo(0, PAIR_READY, 0, len(source), 0, len(target))]
 
         async def term_review(self, source: str, target: str, direction: str):
             return await backend.term_review(source, target, direction)

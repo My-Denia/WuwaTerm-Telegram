@@ -954,7 +954,7 @@ def test_http_review_preserves_term_report_and_respects_cooldown_when_cached_sem
 
 
 def test_http_backend_probe_time_counts_toward_budget_and_fast_fail_respects_call_cap():
-    from wuwaterm_telegram.channel_operations import ChannelOperationBudget
+    from wuwaterm_telegram.limits import OperationExecutionBudget
 
     now = [100.0]
     tr_calls = [0]
@@ -980,10 +980,8 @@ def test_http_backend_probe_time_counts_toward_budget_and_fast_fail_respects_cal
         )
         try:
             # 1. Capability probe consumes the entire 5s post deadline -> 0 /v1/translations sent.
-            probe_budget = ChannelOperationBudget(
+            probe_budget = OperationExecutionBudget(
                 max_total_calls=3,
-                max_corrective_calls=0,
-                max_corrective_calls_per_segment=0,
                 timeout_seconds=5.0,
                 clock=lambda: now[0],
             )
@@ -999,10 +997,8 @@ def test_http_backend_probe_time_counts_toward_budget_and_fast_fail_respects_cal
             assert probe_budget.cancel_callback_count == 0
 
             # 2. Fast-failing requests still count toward max_total_calls and stop at cap.
-            fast_budget = ChannelOperationBudget(
+            fast_budget = OperationExecutionBudget(
                 max_total_calls=1,
-                max_corrective_calls=0,
-                max_corrective_calls_per_segment=0,
                 timeout_seconds=30.0,
                 clock=lambda: now[0],
             )
@@ -1024,7 +1020,7 @@ def test_http_backend_probe_time_counts_toward_budget_and_fast_fail_respects_cal
 
 
 def test_http_backend_enforces_total_deadline_budget_cancel_and_outer_cancel_precedence():
-    from wuwaterm.application import OperationExecutionBudget
+    from wuwaterm_telegram.limits import OperationExecutionBudget
 
     cleanup_finished = [0]
     started = asyncio.Event()
@@ -1061,8 +1057,6 @@ def test_http_backend_enforces_total_deadline_budget_cancel_and_outer_cancel_pre
             cleanup_finished[0] = 0
             short_budget = OperationExecutionBudget(
                 max_total_calls=1,
-                max_corrective_calls=0,
-                max_corrective_calls_per_segment=0,
                 timeout_seconds=0.04,
             )
             outcome = await asyncio.wait_for(
@@ -1080,8 +1074,6 @@ def test_http_backend_enforces_total_deadline_budget_cancel_and_outer_cancel_pre
             cleanup_finished[0] = 0
             cancel_budget = OperationExecutionBudget(
                 max_total_calls=1,
-                max_corrective_calls=0,
-                max_corrective_calls_per_segment=0,
                 timeout_seconds=30.0,
             )
             tr_task = asyncio.create_task(
@@ -1101,8 +1093,6 @@ def test_http_backend_enforces_total_deadline_budget_cancel_and_outer_cancel_pre
             cleanup_finished[0] = 0
             ext_budget = OperationExecutionBudget(
                 max_total_calls=1,
-                max_corrective_calls=0,
-                max_corrective_calls_per_segment=0,
                 timeout_seconds=30.0,
             )
             ext_task = asyncio.create_task(
@@ -1122,8 +1112,6 @@ def test_http_backend_enforces_total_deadline_budget_cancel_and_outer_cancel_pre
             cleanup_finished[0] = 0
             both_budget = OperationExecutionBudget(
                 max_total_calls=1,
-                max_corrective_calls=0,
-                max_corrective_calls_per_segment=0,
                 timeout_seconds=30.0,
             )
             both_task = asyncio.create_task(
@@ -1144,7 +1132,7 @@ def test_http_backend_enforces_total_deadline_budget_cancel_and_outer_cancel_pre
 
 
 def test_http_backend_shared_capability_probe_survives_single_waiter_cancellation():
-    from wuwaterm.application import OperationExecutionBudget
+    from wuwaterm_telegram.limits import OperationExecutionBudget
 
     probe_started = asyncio.Event()
     release_probe = asyncio.Event()
@@ -1176,14 +1164,10 @@ def test_http_backend_shared_capability_probe_survives_single_waiter_cancellatio
         try:
             budget_1 = OperationExecutionBudget(
                 max_total_calls=1,
-                max_corrective_calls=0,
-                max_corrective_calls_per_segment=0,
                 timeout_seconds=30.0,
             )
             budget_2 = OperationExecutionBudget(
                 max_total_calls=1,
-                max_corrective_calls=0,
-                max_corrective_calls_per_segment=0,
                 timeout_seconds=30.0,
             )
             waiter_1 = asyncio.create_task(
@@ -1213,7 +1197,7 @@ def test_http_backend_shared_capability_probe_survives_single_waiter_cancellatio
 
 
 def test_http_backend_semantic_review_enforces_execution_budget():
-    from wuwaterm.application import OperationExecutionBudget
+    from wuwaterm_telegram.limits import OperationExecutionBudget
 
     sem_calls = [0]
 
@@ -1245,8 +1229,6 @@ def test_http_backend_semantic_review_enforces_execution_budget():
             # 1. Exhausted call budget -> llm_budget_exhausted with 0 HTTP calls.
             exhausted = OperationExecutionBudget(
                 max_total_calls=1,
-                max_corrective_calls=0,
-                max_corrective_calls_per_segment=0,
             )
             with exhausted.call_attempt():
                 pass
@@ -1265,8 +1247,6 @@ def test_http_backend_semantic_review_enforces_execution_budget():
             # 2. Cancelled budget -> aborted with 0 HTTP calls.
             cancelled = OperationExecutionBudget(
                 max_total_calls=2,
-                max_corrective_calls=0,
-                max_corrective_calls_per_segment=0,
             )
             cancelled.cancel("aborted")
             with pytest.raises(ReviewBackendError) as caught_abort:
@@ -1285,8 +1265,6 @@ def test_http_backend_semantic_review_enforces_execution_budget():
             now = [10.0]
             expired = OperationExecutionBudget(
                 max_total_calls=2,
-                max_corrective_calls=0,
-                max_corrective_calls_per_segment=0,
                 timeout_seconds=5.0,
                 clock=lambda: now[0],
             )
@@ -1306,8 +1284,6 @@ def test_http_backend_semantic_review_enforces_execution_budget():
             # 4. Normal call increments calls_used once and stops on 2nd call when cap=1.
             one_call = OperationExecutionBudget(
                 max_total_calls=1,
-                max_corrective_calls=0,
-                max_corrective_calls_per_segment=0,
             )
             data = await backend.semantic_review(
                 "今汐来了。",
@@ -1338,7 +1314,7 @@ def test_http_backend_semantic_review_enforces_execution_budget():
 
 
 def test_http_backend_single_waiter_probe_timeout_cancels_and_cleans_inflight_probe():
-    from wuwaterm_telegram.channel_operations import ChannelOperationBudget
+    from wuwaterm_telegram.limits import OperationExecutionBudget
 
     probe_started = asyncio.Event()
     probe_cancelled = asyncio.Event()
@@ -1387,10 +1363,8 @@ def test_http_backend_single_waiter_probe_timeout_cancels_and_cleans_inflight_pr
             transport=_ToggleProbeTransport(),
         )
         try:
-            short_budget = ChannelOperationBudget(
+            short_budget = OperationExecutionBudget(
                 max_total_calls=1,
-                max_corrective_calls=0,
-                max_corrective_calls_per_segment=0,
                 timeout_seconds=0.05,
             )
             tr_task = asyncio.create_task(
@@ -1415,10 +1389,8 @@ def test_http_backend_single_waiter_probe_timeout_cancels_and_cleans_inflight_pr
 
             # Subsequent healthy request must NOT be blocked by a poisoned cooldown or zombie probe.
             hang_probe[0] = False
-            ok_budget = ChannelOperationBudget(
+            ok_budget = OperationExecutionBudget(
                 max_total_calls=1,
-                max_corrective_calls=0,
-                max_corrective_calls_per_segment=0,
                 timeout_seconds=5.0,
             )
             ok_outcome = await asyncio.wait_for(
@@ -1439,7 +1411,7 @@ def test_http_backend_single_waiter_probe_timeout_cancels_and_cleans_inflight_pr
 
 
 def test_http_backend_shared_probe_cancels_when_last_waiter_leaves_and_bounds_probe_timeout():
-    from wuwaterm_telegram.channel_operations import ChannelOperationBudget
+    from wuwaterm_telegram.limits import OperationExecutionBudget
 
     probe_started = asyncio.Event()
     probe_cancelled = asyncio.Event()
@@ -1464,16 +1436,12 @@ def test_http_backend_shared_probe_cancels_when_last_waiter_leaves_and_bounds_pr
             transport=_HangingProbeTransport(),
         )
         try:
-            b1 = ChannelOperationBudget(
+            b1 = OperationExecutionBudget(
                 max_total_calls=1,
-                max_corrective_calls=0,
-                max_corrective_calls_per_segment=0,
                 timeout_seconds=30.0,
             )
-            b2 = ChannelOperationBudget(
+            b2 = OperationExecutionBudget(
                 max_total_calls=1,
-                max_corrective_calls=0,
-                max_corrective_calls_per_segment=0,
                 timeout_seconds=30.0,
             )
             w1 = asyncio.create_task(
@@ -1529,7 +1497,7 @@ def test_http_backend_shared_probe_cancels_when_last_waiter_leaves_and_bounds_pr
 
 
 def test_http_backend_cancelled_probe_cleanup_does_not_clobber_newer_probe_timestamp():
-    from wuwaterm_telegram.channel_operations import ChannelOperationBudget
+    from wuwaterm_telegram.limits import OperationExecutionBudget
 
     now = [100.0]
     old_started = asyncio.Event()
@@ -1560,10 +1528,8 @@ def test_http_backend_cancelled_probe_cleanup_does_not_clobber_newer_probe_times
             clock=lambda: now[0],
         )
         try:
-            old_budget = ChannelOperationBudget(
+            old_budget = OperationExecutionBudget(
                 max_total_calls=1,
-                max_corrective_calls=0,
-                max_corrective_calls_per_segment=0,
                 timeout_seconds=30.0,
                 clock=lambda: now[0],
             )
@@ -2139,7 +2105,7 @@ def test_http_backend_error_does_not_propagate_unlisted_upstream_code():
 
 @pytest.mark.parametrize("html", [None, "<b>今汐装备了声骸</b>"])
 def test_http_interactive_dictionary_substitution_and_quota_notice(html):
-    from wuwaterm.sentence import BUDGET_EXHAUSTED_NOTICE
+    from wuwaterm_telegram.outcome import BUDGET_EXHAUSTED_NOTICE
     from wuwaterm_telegram.bot import TranslationRequest, _http_translation_reply
 
     def handler(request):

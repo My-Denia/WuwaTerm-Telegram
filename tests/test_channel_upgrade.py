@@ -206,15 +206,11 @@ def test_output_checks_detect_ok_warning_and_critical_blocks():
     assert ok.severity == "ok"
     assert ok.action == "deliver"
 
-    num_warn = check_channel_translation(
-        "攻击力提升 20%，暴击率提升 15%",
-        "ATK increases by 20%.",
-        to_chinese=False,
-    )
-    assert num_warn.passed is True
-    assert num_warn.severity == "warning"
-    assert num_warn.action == "deliver_with_warning"
-    assert "number_missing" in num_warn.rule_counts
+    truncated = check_channel_translation("今汐登场" * 30, "Jinhsi.", to_chinese=False)
+    assert truncated.passed is True
+    assert truncated.severity == "warning"
+    assert truncated.action == "deliver_with_warning"
+    assert truncated.rule_counts == {"severe_truncation": 1}
 
     empty_block = check_channel_translation("今汐登场", "   ", to_chinese=False)
     assert empty_block.passed is False
@@ -2416,6 +2412,9 @@ class FakeCore:
 
     def retry_after_seconds(self):
         return 0.0
+
+    async def check_structure(self, segments):
+        return []
 
     async def translate_text(self, text, **kwargs):
         kwargs["before_llm_call"]()
