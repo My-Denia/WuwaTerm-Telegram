@@ -118,10 +118,13 @@ class ChannelCore:
             doc.markup.visible_segments,
             tuple(ProtectedStructure(markup) for markup in doc.markup.structures),
         )
-        with server_budget(budget) as model_budget:
-            result = await self.translator.translate_protected_async(
-                protected, to_chinese=doc.direction == "zh", execution_budget=model_budget
-            )
+        try:
+            with server_budget(budget) as model_budget:
+                result = await self.translator.translate_protected_async(
+                    protected, to_chinese=doc.direction == "zh", execution_budget=model_budget
+                )
+        except LLMTranslationError as exc:
+            return TranslationOutcome(kind=KIND_ERROR, text=str(exc), error_code=exc.reason)
         return TranslationOutcome(
             kind=KIND_LLM, text=restore_telegram_html(list(result.visible_segments), doc.markup),
             markup_used=True, to_chinese=doc.direction == "zh",

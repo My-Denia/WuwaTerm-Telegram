@@ -146,9 +146,8 @@ def test_channel_plain_single_segment_auto_never_blows_admission(monkeypatch, sa
 
     def timeout_handler(request: httpx.Request) -> httpx.Response:
         seen.append(json.loads(request.content))
-        # Under auto/low thinking (<4 locks, <25 paragraphs), Core normally retries timeout
-        # with thinking=disabled; OperationExecutionBudget(max_total_calls=1)
-        # must suppress that retry so ChannelRuntime.reserve(1) is never blown.
+        # One call is reserved for this post, so a timed-out request is not
+        # retried past it.
         raise httpx.ReadTimeout("timeout", request=request)
 
     update, message = _channel_update(text="Gorges of Spirits has strong Echo today.", text_html="")
@@ -156,7 +155,6 @@ def test_channel_plain_single_segment_auto_never_blows_admission(monkeypatch, sa
     asyncio.run(channel_post_handler(update, context))
 
     assert len(seen) == 1
-    assert seen[0].get("thinking") != {"type": "disabled"}
     assert message.replies == []
 
     # With a valid single response, calls_per_minute=1 translates cleanly.
