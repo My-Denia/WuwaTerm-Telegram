@@ -17,8 +17,6 @@ Write-ahead delivery durability & crash recovery:
     without message text (chat/message metadata, reason, expiry).
   - ``supersede`` keeps newer edits arriving while a post is active; on
     recovery, unknown delivery records are checked before promoting edits.
-  - Legacy ``in_flight`` entries without proof of full delivery in reply index
-    transition to ``delivery_unknown`` on load.
 
 Privacy & self-hosting invariants:
 - Pure in-memory bounded queue by default (``storage_path=None``).
@@ -216,7 +214,7 @@ class DeliveryRecord:
     reason: str = ""
     expected_chunks: int | None = None
     lease_id: int | None = None
-    source: str = "queue"  # "queue" | "direct" | "legacy_in_flight"
+    source: str = "queue"  # "queue" | "direct"
     chat_type: str = "supergroup"
     length_limit: int = 4096
 
@@ -1933,9 +1931,8 @@ class ChannelTaskQueue:
         now: float,
         allowed_states: frozenset[str] = _VALID_PERSISTED_TASK_STATES,
     ) -> ChannelTask | None:
-        # Both v0.7.0 and current `_serialize_task` always persist all 17 keys;
-        # missing any key fails closed rather than silently defaulting fields
-        # such as `is_edit`.
+        # `_serialize_task` always persists every key; a missing one fails closed
+        # rather than silently defaulting fields such as `is_edit`.
         raw_state = _require_str(item, "state", non_empty=True)
         if raw_state not in allowed_states:
             raise ValueError(f"invalid task state: {raw_state}")
@@ -1986,10 +1983,9 @@ class ChannelTaskQueue:
         self, item: dict, *, now: float
     ) -> tuple[DeliveryRecord | None, bool]:
         """Return ``(record, was_mutated_during_recovery)``."""
-        # `deliveries` is new in this version (no v0.7.0 legacy format): all 14
-        # keys emitted by `_serialize_delivery` must be present with valid types
-        # so missing `is_edit` or `expires_at` can never misclassify or clear a
-        # DELIVERY_UNKNOWN record.
+        # All 14 keys emitted by `_serialize_delivery` must be present with valid
+        # types so missing `is_edit` or `expires_at` can never misclassify or
+        # clear a DELIVERY_UNKNOWN record.
         chat_id = _require_strict_int(item, "chat_id")
         message_id = _require_strict_int(item, "message_id")
         raw_state = _require_str(item, "state", non_empty=True)
@@ -2056,64 +2052,6 @@ class ChannelTaskQueue:
             mutated,
         )
 
-    def _record_legacy_uncertain_task(self, item: dict, *, now: float) -> bool:
-        """Convert legacy v0.7.0 ``in_flight`` entry without complete reply to DELIVERY_UNKNOWN."""
-        # v0.7.0 `_serialize_task` always persists all 17 keys; require every key
-        # explicitly so missing `is_edit` cannot falsely clear an edit against an
-        # original reply in `reply_index`.
-        _require_str(item, "task_id", non_empty=True)
-        chat_id = _require_strict_int(item, "chat_id")
-        message_id = _require_strict_int(item, "message_id")
-        chat_type = _require_str(item, "chat_type")
-        _require_str(item, "plain")
-        _require_nullable_str(item, "html")
-        is_edit = _require_bool(item, "is_edit")
-        update_id = _require_nullable_strict_int(item, "update_id")
-        message_date_ts = _require_nullable_finite_float(item, "message_date_ts")
-        length_limit = _require_strict_int(item, "length_limit", minimum=1)
-        _require_strict_int(item, "attempts", minimum=0)
-        _require_finite_float(item, "created_at")
-        _require_finite_float(item, "updated_at")
-        _require_finite_float(item, "next_attempt_at")
-        _require_finite_float(item, "expires_at")
-        _require_str(item, "last_reason")
-
-        expires_at = self._compute_delivery_expiry(now, message_date_ts)
-        if expires_at <= now:
-            self._counts["expired"] += 1
-            return True
-        if self._reply_index_proves_complete(
-            self._reply_index,
-            chat_id=chat_id,
-            message_id=message_id,
-            is_edit=is_edit,
-            expected_chunks=None,
-            now=now,
-        ):
-            self._counts["completed"] += 1
-            return True
-        key = (chat_id, message_id)
-        if key not in self._deliveries:
-            self._deliveries[key] = DeliveryRecord(
-                chat_id=chat_id,
-                message_id=message_id,
-                state=ChannelTaskState.DELIVERY_UNKNOWN,
-                is_edit=is_edit,
-                update_id=update_id,
-                message_date_ts=message_date_ts,
-                recorded_at=now,
-                updated_at=now,
-                expires_at=expires_at,
-                reason="legacy_in_flight_recovery",
-                expected_chunks=None,
-                lease_id=None,
-                source="legacy_in_flight",
-                chat_type=chat_type,
-                length_limit=length_limit,
-            )
-            self._counts["delivery_unknown_recorded"] += 1
-        return True
-
     def _lock_corrupt_persistence(self, error_code: str, message: str) -> None:
         self._tasks.clear()
         self._pending_supersede.clear()
@@ -2178,6 +2116,9 @@ class ChannelTaskQueue:
                 "persistence_invalid_schema", "supersede_not_a_list"
             )
             return
+        # 0.19.1 and earlier kept edits buffered during a delivery under their
+        # own key. Read it so an upgrade keeps them; remove once 0.20.0 has run
+        # in production.
         delivery_supersede_entries = raw.get("delivery_supersede")
         if delivery_supersede_entries is not None and not isinstance(
             delivery_supersede_entries, list
@@ -2213,35 +2154,12 @@ class ChannelTaskQueue:
                 # Never evict valid unknown records on load.
                 self._deliveries[rec.post_key] = rec
 
-        # 2. Load tasks: strictly validate every row (fail closed on corrupt/unknown
-        #    or terminal states; convert valid legacy v0.7.0 `in_flight` to DELIVERY_UNKNOWN).
+        # 2. Load tasks: strictly validate every row (fail closed on corrupt,
+        #    unknown or terminal states).
         for item in entries:
             if not isinstance(item, dict):
                 self._lock_corrupt_persistence(
                     "persistence_invalid_tasks", "task_entry_not_dict"
-                )
-                return
-            try:
-                raw_state = _require_str(item, "state", non_empty=True)
-            except (KeyError, TypeError, ValueError) as exc:
-                self._lock_corrupt_persistence(
-                    "persistence_invalid_tasks", f"invalid_task_state:{safe_error_type(exc)}"
-                )
-                return
-            if raw_state == "in_flight":
-                try:
-                    self._record_legacy_uncertain_task(item, now=now)
-                except (KeyError, TypeError, ValueError, OverflowError) as exc:
-                    self._lock_corrupt_persistence(
-                        "persistence_invalid_tasks",
-                        f"invalid_legacy_in_flight:{safe_error_type(exc)}",
-                    )
-                    return
-                changed = True
-                continue
-            if raw_state not in _VALID_PERSISTED_TASK_STATES:
-                self._lock_corrupt_persistence(
-                    "persistence_invalid_tasks", "invalid_task_state"
                 )
                 return
             try:
@@ -2275,9 +2193,8 @@ class ChannelTaskQueue:
                 continue
             self._tasks[key] = task
 
-        # 3. Load buffered supersede edits (both regular `supersede` and
-        #    delivery-isolated `delivery_supersede`): fail closed on any malformed
-        #    row or non-pending state; check unknown records before promoting.
+        # 3. Load buffered edits: fail closed on any malformed row or non-pending
+        #    state; check unknown records before promoting.
         supersede_sections: list[tuple[str, list[object], str]] = []
         if isinstance(supersede_entries, list):
             supersede_sections.append(
@@ -2363,18 +2280,6 @@ class ChannelTaskQueue:
             )
         ]
         active_delivery_keys = {rec.post_key for rec in persisted_deliveries}
-        # Keys present in `deliveries` MUST NEVER appear in top-level `supersede`
-        # because v0.7.0 ignores `deliveries` and replays top-level `supersede`.
-        regular_supersede = [
-            self._serialize_task(task)
-            for task in self._pending_supersede.values()
-            if task.expires_at > now and task.post_key not in active_delivery_keys
-        ]
-        delivery_supersede = [
-            self._serialize_task(task)
-            for task in self._pending_supersede.values()
-            if task.expires_at > now and task.post_key in active_delivery_keys
-        ]
         payload: dict[str, object] = {
             "version": QUEUE_SCHEMA_VERSION,
             "tasks": [
@@ -2384,13 +2289,15 @@ class ChannelTaskQueue:
                 and task.expires_at > now
                 and task.post_key not in active_delivery_keys
             ],
-            "supersede": regular_supersede,
+            "supersede": [
+                self._serialize_task(task)
+                for task in self._pending_supersede.values()
+                if task.expires_at > now
+            ],
             "deliveries": [
                 self._serialize_delivery(rec) for rec in persisted_deliveries
             ],
         }
-        if delivery_supersede:
-            payload["delivery_supersede"] = delivery_supersede
         try:
             self.storage_path.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(
