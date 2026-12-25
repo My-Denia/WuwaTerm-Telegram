@@ -15,8 +15,16 @@ from importlib import metadata
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Literal
 
+import httpx
 from telegram import Update
-from telegram.error import BadRequest, RetryAfter, TelegramError, TimedOut
+from telegram.error import (
+    BadRequest,
+    Forbidden,
+    NetworkError,
+    RetryAfter,
+    TelegramError,
+    TimedOut,
+)
 from telegram.ext import ContextTypes
 
 
@@ -88,6 +96,7 @@ LOGGER = logging.getLogger(__name__)
 LONG_OUTPUT_MODE_SUFFIX = "plain-split"
 LONG_HTML_OUTPUT_MODE_SUFFIX = "html-split"
 FLOOD_RETRY_MAX_SLEEP_SECONDS = 60.0
+TRANSIENT_RETRY_DELAY = 1.5
 # Capacity rejections the owner should hear about. Content gates (language,
 # length, staleness, authorization) stay silent by design - they are policy,
 # not degradation.
@@ -656,6 +665,65 @@ async def send_with_flood_retry(send_callable, *, retry_gate=None):
                 LOGGER.warning("flood-wait retry aborted: delivery gate closed")
                 raise
         return await send_callable()
+
+
+# httpx failures that happen before any HTTP request byte is transmitted: TCP,
+# TLS or the proxy never got a working connection. `httpx.ConnectTimeout` is a
+# sibling of `httpx.ConnectError` rather than its subclass, so it is named too.
+_PRESEND_TRANSPORT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError)
+
+
+def is_presend_network_error(exc: TelegramError) -> bool:
+    """Whether a failed send provably never reached Telegram.
+
+    `python-telegram-bot` 22.8 raises `NetworkError(...) from err` for every
+    `httpx` transport failure, and that covers both directions. Only
+    `httpx.ConnectError`, `httpx.ConnectTimeout` and `httpx.ProxyError` mean the
+    connection itself never opened, so the POST was never written and Telegram
+    cannot have processed it; only those are safe to retry automatically.
+    `httpx.ReadError`, `httpx.RemoteProtocolError`, `httpx.WriteError`, an HTTP
+    status the gateway turned into a transport error, and a bare
+    `NetworkError("...")` with no cause all leave the outcome unknown: Telegram
+    may already have posted the message, and a retry would post it twice.
+    `BadRequest` is a `NetworkError` subclass in 22.8 and is excluded: Telegram
+    answered. PTB raises every `httpx` timeout, `ConnectTimeout` included, as
+    `TimedOut`, so the cause chain (chained with `from`) decides for those too.
+    """
+    if not isinstance(exc, NetworkError) or isinstance(exc, (BadRequest, Forbidden)):
+        return False
+    current = exc.__cause__ if exc.__cause__ is not None else exc.__context__
+    for _ in range(8):  # a real chain is one or two links; bound it anyway
+        if current is None:
+            return False
+        if isinstance(current, _PRESEND_TRANSPORT_ERRORS):
+            return True
+        if isinstance(current, httpx.HTTPError):
+            return False  # an httpx failure that may have reached Telegram
+        current = current.__cause__ if current.__cause__ is not None else current.__context__
+    return False
+
+
+async def send_with_presend_retry(send_callable, *, retry_gate):
+    """Run one send; a connection that never opened is retried once.
+
+    Only a failure `is_presend_network_error` accepts is retried: anything else
+    may have reached Telegram, and retrying would post the same text twice.
+    ``retry_gate`` (sync or async) re-checks volatile policy after the wait; a
+    closed gate re-raises the original error into the caller's failure handling.
+    """
+    try:
+        return await send_callable()
+    except TelegramError as exc:
+        if not is_presend_network_error(exc):
+            raise
+        await asyncio.sleep(TRANSIENT_RETRY_DELAY)
+        allowed = retry_gate()
+        if inspect.isawaitable(allowed):
+            allowed = await allowed
+        if not allowed:
+            raise
+    return await send_callable()
+
 
 async def _send_guarded(
     session: _DeliverySession,

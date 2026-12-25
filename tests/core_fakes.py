@@ -7,11 +7,12 @@ from unittest.mock import Mock
 import httpx
 from wuwaterm.application import (
     KIND_ERROR, KIND_LLM, LLMTranslationError, OperationExecutionBudget, SentenceTranslator,
-    TermService, TranslationOutcome, llm_configured,
+    TermService, llm_configured,
 )
 from wuwaterm.protected_text import ProtectedStructure, ProtectedText
 from wuwaterm_telegram.core_backend import HttpCoreBackend, HttpReviewBackend
 from wuwaterm_telegram.outcome import LLMTranslationError as BotTranslationError
+from wuwaterm_telegram.outcome import TranslationOutcome
 from wuwaterm_telegram.telegram_html import (
     restore_telegram_html,
 )

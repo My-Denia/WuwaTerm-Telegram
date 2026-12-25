@@ -9,7 +9,7 @@ import pytest
 from review_fakes import FakeBackend, wire_response
 from telegram.error import BadRequest, Forbidden, NetworkError, TimedOut
 
-from wuwaterm_telegram import review_bot
+from wuwaterm_telegram import channel, review_bot
 from wuwaterm_telegram.bot import (
     ADMIN_CACHE_KEY,
     CHAT_SETTINGS_KEY,
@@ -34,6 +34,13 @@ CHAT = 500
 def network_error(cause: Exception) -> NetworkError:
     """A `NetworkError` shaped like python-telegram-bot's `raise ... from err`."""
     error = NetworkError(f"httpx.{type(cause).__name__}: {cause}")
+    error.__cause__ = cause
+    return error
+
+
+def timed_out(cause: Exception) -> TimedOut:
+    """PTB raises every `httpx` timeout, `ConnectTimeout` included, as `TimedOut`."""
+    error = TimedOut()
     error.__cause__ = cause
     return error
 
@@ -839,7 +846,7 @@ def test_waiters_are_dropped_silently_when_the_chat_is_revoked_mid_review(tmp_pa
     assert source.state == "failed" and source.waiters == []
 
 
-def test_no_retry_once_a_part_of_the_result_is_already_in_the_chat(tmp_path, monkeypatch):
+def test_a_part_with_an_unknown_outcome_is_not_sent_again(tmp_path, monkeypatch):
     monkeypatch.setattr(
         review_bot, "format_report", lambda report, footer="": ["part one", "part two"]
     )
@@ -860,10 +867,10 @@ def test_no_retry_once_a_part_of_the_result_is_already_in_the_chat(tmp_path, mon
 
 
 def test_only_a_connection_that_never_opened_counts_as_provably_unsent():
-    classify = review_bot._is_presend_network_error
+    classify = channel.is_presend_network_error
     # The connection itself failed: no request byte reached Telegram.
     assert classify(network_error(httpx.ConnectError("connection refused")))
-    assert classify(network_error(httpx.ConnectTimeout("connect timed out")))
+    assert classify(timed_out(httpx.ConnectTimeout("connect timed out")))
     assert classify(network_error(httpx.ProxyError("proxy refused")))
     # The request may have been processed: retrying can post the report twice.
     assert not classify(NetworkError("read failed"))  # no cause at all
@@ -876,6 +883,7 @@ def test_only_a_connection_that_never_opened_counts_as_provably_unsent():
     )
     assert not classify(network_error(gateway_failure))
     assert not classify(TimedOut())
+    assert not classify(timed_out(httpx.ReadTimeout("read timed out")))
     assert not classify(BadRequest("can't parse entities"))  # a NetworkError subclass
     assert not classify(Forbidden("bot was kicked"))
     # PTB chains its own exception, so an extra link before the httpx one is walked.
@@ -887,7 +895,7 @@ def test_only_a_connection_that_never_opened_counts_as_provably_unsent():
 # Failures that provably happened before the request was written.
 PRE_SEND_FAILURES = {
     "connect_error": lambda: network_error(httpx.ConnectError("connection refused")),
-    "connect_timeout": lambda: network_error(httpx.ConnectTimeout("connect timed out")),
+    "connect_timeout": lambda: timed_out(httpx.ConnectTimeout("connect timed out")),
 }
 # Failures whose outcome is unknown: Telegram may already have the message.
 UNCERTAIN_FAILURES = {

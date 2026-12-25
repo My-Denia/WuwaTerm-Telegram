@@ -11,23 +11,18 @@ Handlers import `.bot` lazily; `bot.py` imports this module at load.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib import import_module
 from typing import Any, Iterator
 
-# python-telegram-bot and Core both require httpx; PTB wraps its errors as NetworkError.
-import httpx
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import (
     BadRequest,
     Forbidden,
-    NetworkError,
     RetryAfter,
     TelegramError,
-    TimedOut,
 )
 from telegram.ext import (
     Application,
@@ -37,7 +32,11 @@ from telegram.ext import (
 )
 
 
-from .channel import send_with_flood_retry
+from .channel import (
+    is_presend_network_error,
+    send_with_flood_retry,
+    send_with_presend_retry,
+)
 from .redaction import redact_id
 from .review_backend import ReviewBackend, infer_direction
 from .review_flow import MAX_REVIEW_PAIRS, ReviewAborted, run_review
@@ -156,9 +155,6 @@ WAITER_SLOTS_FULL_NOTICE = (
     "again to get the result."
 )
 RESEND_BUTTON_TEXT = "🔄 重新发送结果 / Resend"
-# One retry of a send that provably did not reach Telegram (a connection that
-# never opened). A send whose outcome is unknown is never retried.
-TRANSIENT_RETRY_DELAY = 1.5
 
 RESULT_HINT = (
     "用下方按钮逐条处理；/review last 回到上一条结果。\n"
@@ -700,7 +696,7 @@ async def _point_to_shared_result(
 
     if message is not None and target_id is not None:
         try:
-            sent = await _send_with_one_retry(send_pointer, gate)
+            sent = await send_with_presend_retry(send_pointer, retry_gate=gate)
         except TelegramError as exc:
             if not _missing_reply_target(exc):
                 await _notice_failed_delivery(update, job, exc, gate)
@@ -712,20 +708,13 @@ async def _point_to_shared_result(
         if not await gate():
             return
         try:
-            sent_messages = await _send_with_one_retry(
-                lambda: b.reply_to_user(
-                    update,
-                    text,
-                    retry_gate=lambda: b._passes_delivery_gate(update, context),
-                    reply_markup=markup,
-                ),
-                gate,
+            sent_messages = await b.reply_to_user(
+                update, text, retry_gate=gate, reply_markup=markup
             )
         except TelegramError as exc:
             await _notice_failed_delivery(update, job, exc, gate)
             return
-        if sent_messages is not None:
-            sent_ids.extend(_message_ids(sent_messages))
+        sent_ids.extend(_message_ids(sent_messages))
     job.result_message_ids = sent_ids
     job.delivered = bool(sent_ids)
 
@@ -741,44 +730,6 @@ def _missing_reply_target(exc: TelegramError) -> bool:
     return isinstance(exc, BadRequest) and "message to be replied not found" in str(exc).lower()
 
 
-# httpx failures that happen before any HTTP request byte is transmitted: TCP,
-# TLS or the proxy never got a working connection. `httpx.ConnectTimeout` is a
-# sibling of `httpx.ConnectError` rather than its subclass, so it is named too.
-_PRESEND_TRANSPORT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError)
-
-
-def _is_presend_network_error(exc: TelegramError) -> bool:
-    """Whether a failed send provably never reached Telegram.
-
-    `python-telegram-bot` 22.8 raises `NetworkError(...) from err` for every
-    `httpx` transport failure, and that covers both directions. Only
-    `httpx.ConnectError`, `httpx.ConnectTimeout` and `httpx.ProxyError` mean the
-    connection itself never opened, so the POST was never written and Telegram
-    cannot have processed it; only those are safe to retry automatically.
-    `httpx.ReadError`, `httpx.RemoteProtocolError`, `httpx.WriteError`, an HTTP
-    status the gateway turned into a transport error, and a bare
-    `NetworkError("...")` with no cause all leave the outcome unknown: Telegram
-    may already have posted the message, and a retry would post it twice.
-    `BadRequest` and `TimedOut` are `NetworkError` subclasses in 22.8 and are
-    excluded for the same reason. The cause chain is walked because PTB chains
-    the original error with `from`.
-    """
-    if not isinstance(exc, NetworkError) or isinstance(
-        exc, (BadRequest, Forbidden, TimedOut)
-    ):
-        return False
-    current = exc.__cause__ if exc.__cause__ is not None else exc.__context__
-    for _ in range(8):  # a real chain is one or two links; bound it anyway
-        if current is None:
-            return False
-        if isinstance(current, _PRESEND_TRANSPORT_ERRORS):
-            return True
-        if isinstance(current, httpx.HTTPError):
-            return False  # an httpx failure that may have reached Telegram
-        current = current.__cause__ if current.__cause__ is not None else current.__context__
-    return False
-
-
 def _delivery_failure_notice(exc: TelegramError, *, partial: bool) -> str:
     """Pick the notice that tells the truth about a failed result delivery.
 
@@ -789,7 +740,7 @@ def _delivery_failure_notice(exc: TelegramError, *, partial: bool) -> str:
     accurate. Everything else is uncertain and says so.
     """
     if not partial and (
-        _is_presend_network_error(exc) or isinstance(exc, (BadRequest, Forbidden, RetryAfter))
+        is_presend_network_error(exc) or isinstance(exc, (BadRequest, Forbidden, RetryAfter))
     ):
         return DELIVERY_FAILED_NOTICE
     return DELIVERY_FAILED_UNCERTAIN_NOTICE
@@ -825,28 +776,6 @@ async def _notice_failed_delivery(
     )
 
 
-async def _send_with_one_retry(send, gate, *, allow_retry: bool = True):
-    """Run one send, retrying a provably pre-send transport failure once.
-
-    Only a connection that never opened is retried: everything else may have
-    reached Telegram already, and retrying it would post the same result twice.
-    The retry re-checks `gate` after the wait, because authorization can change
-    while it waits. Returns `None` when the gate refused, which means the retry
-    was skipped. Every other failure re-raises: the caller keeps its own
-    handling. `allow_retry=False` is used once a chunk of the same result has
-    already reached the chat, where the outcome is uncertain by definition.
-    """
-    try:
-        return await send()
-    except TelegramError as exc:
-        if not allow_retry or not _is_presend_network_error(exc):
-            raise
-    await asyncio.sleep(TRANSIENT_RETRY_DELAY)
-    if not await gate():
-        return None
-    return await send()
-
-
 @contextmanager
 def _delivering(job: ReviewJob) -> Iterator[None]:
     job.delivering = True
@@ -877,10 +806,8 @@ async def _send_result(
 ) -> bool:
     """Send a finished job's stored result. It counts as reusable only once sent.
 
-    A send that provably never reached Telegram (the connection never opened)
-    is retried once, but only while no chunk of this result has been sent: once
-    a chunk is in the chat, the outcome of a later step is uncertain and a retry
-    could post part of the result twice. On any remaining failure the job stays
+    `reply_to_user` retries a chunk that provably never reached Telegram (the
+    connection never opened) once. On any remaining failure the job stays
     finished but undelivered, and the notice carries one button that sends this
     stored result again — so neither a resubmission nor that button costs a
     model call. The notice distinguishes a certain failure from an uncertain
@@ -897,29 +824,16 @@ async def _send_result(
     markup = summary_keyboard(job)
     sent_ids: list[int] = []
 
-    async def send_chunk(text: str, last: bool, first: bool):
-        return await b.reply_to_user(
-            update,
-            text,
-            parse_mode="HTML",
-            retry_gate=gate,
-            reply_markup=markup if last else None,
-            quote=first,
-        )
-
     try:
         for index, text in enumerate(messages):
-            sent = await _send_with_one_retry(
-                lambda: send_chunk(text, index == len(messages) - 1, index == 0),
-                gate,
-                allow_retry=not sent_ids,
+            sent = await b.reply_to_user(
+                update,
+                text,
+                parse_mode="HTML",
+                retry_gate=gate,
+                reply_markup=markup if index == len(messages) - 1 else None,
+                quote=index == 0,
             )
-            if sent is None:  # the retry was refused: nothing was sent
-                LOGGER.info(
-                    "review result retry stopped: delivery gate closed chat=%s",
-                    redact_id(job.chat_id),
-                )
-                return False
             sent_ids.extend(_message_ids(sent))
     except TelegramError as exc:
         await _notice_failed_delivery(update, job, exc, gate, partial=bool(sent_ids))

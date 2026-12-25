@@ -38,6 +38,7 @@ from .channel import (
     execute_queued_channel_task,
     resend_unknown_channel_post,
     send_with_flood_retry,
+    send_with_presend_retry,
 )
 from .channel_operations import (
     CHANNEL_OPERATIONS_KEY,
@@ -128,6 +129,11 @@ LOGGER = logging.getLogger(__name__)
 THROTTLE_NOTICE = (
     "本群消息过于频繁，请一分钟后再试。\n"
     "Rate limit reached for this chat. Try again in a minute."
+)
+RESULT_LOST_NOTICE = (
+    "网络出错，这条回复可能没送达或不完整；没看到完整回复请重新发送命令。\n"
+    "Network error: the reply may be missing or incomplete. If you do not see all of it, "
+    "send the command again."
 )
 DEFAULT_GROUP_TR_REJECT_TEXT = "仅群管理员可用 /tr\nOnly group admins can use /tr"
 DEFAULT_PRIVATE_TR_REJECT_TEXT = (
@@ -929,6 +935,72 @@ async def reply_to_user(
     return sent_messages
 
 
+async def _result_gate(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, *, log_label: str
+) -> bool:
+    """Delivery gate for a command's finished result.
+
+    A refusal stays silent. A check that could not run says so, because nothing
+    redelivers a command update and nobody was actually refused.
+    """
+    allowed = await _passes_delivery_gate(update, context)
+    if allowed:
+        return True
+    LOGGER.info(
+        "%s reply skipped: %s chat=%s incoming_message=%s",
+        log_label,
+        "admin check unavailable"
+        if allowed is None
+        else "authorization changed before delivery",
+        redact_id(chat_id_for(update)),
+        redact_id(getattr(update.effective_message, "message_id", None)),
+    )
+    if allowed is None:
+        await _say_result_lost(update, context)
+    return False
+
+
+async def _reply_result(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    text: str,
+    *,
+    parse_mode: str | None = None,
+    reply_markup=None,
+) -> list:
+    """Deliver a command's gated result, or say that it may not have arrived.
+
+    The notice never repeats the result: after a network failure Telegram may
+    already have it.
+    """
+    try:
+        return await reply_to_user(
+            update,
+            text,
+            parse_mode=parse_mode,
+            # A flood-wait or a retry can outlive a /revoke or /public off.
+            retry_gate=lambda: _passes_delivery_gate(update, context),
+            reply_markup=reply_markup,
+        )
+    except NetworkError as exc:
+        if not isinstance(exc, BadRequest):  # a BadRequest is Telegram's answer
+            await _say_result_lost(update, context)
+        raise
+
+
+async def _say_result_lost(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """One best-effort notice, in a chat that is still allowed."""
+    if is_group_chat(update):
+        chat = update.effective_chat
+        settings: ChatSettings = context.application.bot_data[CHAT_SETTINGS_KEY]
+        if chat is None or not settings.is_allowed(chat.id):
+            return
+    try:
+        await reply_to_user(update, RESULT_LOST_NOTICE)
+    except TelegramError as exc:
+        LOGGER.info("result notice not delivered error_type=%s", safe_error_type(exc))
+
+
 async def _send_reply_chunk_with_html_fallback(
     message,
     text: str,
@@ -978,16 +1050,20 @@ async def _send_reply_chunk(
     if reply_markup is not None:
         kwargs["reply_markup"] = reply_markup
     if reply_to_message_id is None:
-        return await send_with_flood_retry(
-            lambda: message.reply_text(text, do_quote=False, **kwargs),
-            retry_gate=retry_gate,
+        kwargs["do_quote"] = False
+    else:
+        kwargs["reply_to_message_id"] = reply_to_message_id
+
+    def send():
+        return send_with_flood_retry(
+            lambda: message.reply_text(text, **kwargs), retry_gate=retry_gate
         )
-    return await send_with_flood_retry(
-        lambda: message.reply_text(
-            text, reply_to_message_id=reply_to_message_id, **kwargs
-        ),
-        retry_gate=retry_gate,
-    )
+
+    # A gated send carries a result and gets one pre-send retry; a notice
+    # (no gate) is said once.
+    if retry_gate is None:
+        return await send()
+    return await send_with_presend_retry(send, retry_gate=retry_gate)
 
 
 def _bad_request_is_missing_reply_target(exc: BadRequest) -> bool:
@@ -1577,21 +1653,10 @@ async def _send_kb_lookup(
                 terms_checked=terms_checked,
                 terms_failed=terms_failed,
             )
-    # A slow backend or a flood-wait can outlive a /revoke or /public off:
-    # re-check silently before delivering anything, and again before any
-    # flood-wait retry inside reply_to_user.
-    if not await _passes_delivery_gate(update, context):
-        LOGGER.info(
-            "kb reply skipped: authorization changed before delivery chat=%s",
-            redact_id(chat_id_for(update)),
-        )
-        return
-    await reply_to_user(
-        update,
-        text,
-        parse_mode=parse_mode,
-        retry_gate=lambda: _passes_delivery_gate(update, context),
-    )
+    # A slow backend can outlive a /revoke or /public off: re-check before
+    # delivering anything.
+    if await _result_gate(update, context, log_label="kb"):
+        await _reply_result(update, context, text, parse_mode=parse_mode)
 
 
 _LONG_TEXT_PROGRESS_MIN_INTERVAL_SECONDS = 1.5
@@ -1765,13 +1830,7 @@ async def _translation_command(
             LOGGER.info("long-text progress cleanup failed")
         raise
     await progress.finish()
-    if not await _passes_delivery_gate(update, context):
-        LOGGER.info(
-            "translation reply skipped: authorization changed before delivery "
-            "chat=%s incoming_message=%s",
-            redact_id(chat_id_for(update)),
-            redact_id(getattr(message, "message_id", None)),
-        )
+    if not await _result_gate(update, context, log_label="translation"):
         return
     offer = review_bot.offer_translation_review(
         update,
@@ -1781,13 +1840,11 @@ async def _translation_command(
         direction=translated.review_direction,
         dictionary_miss=translated.dictionary_miss,
     )
-    sent = await reply_to_user(
+    sent = await _reply_result(
         update,
+        context,
         translated.text,
         parse_mode=translated.parse_mode,
-        # A flood-wait can outlive a /revoke or /public off; re-check before
-        # the retry actually delivers the translation.
-        retry_gate=lambda: _passes_delivery_gate(update, context),
         reply_markup=offer.markup if offer is not None else None,
     )
     if offer is not None:
@@ -2913,12 +2970,14 @@ async def _translation_actor(
 
 async def _passes_delivery_gate(
     update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> bool:
+) -> bool | None:
     """Silent pre-send auth check for non-blocking translation tasks.
 
     A slow LLM call can finish after /public off or /revoke has already changed
     the chat policy. Initial rejection remains user-visible; this late gate is
-    deliberately silent and consumes no reject or translation budget.
+    deliberately silent and consumes no reject or translation budget. ``None``
+    (falsy, so nothing is sent) means the admin check could not reach Telegram:
+    nobody was refused.
     """
     if is_group_chat(update):
         chat = update.effective_chat
@@ -2930,7 +2989,8 @@ async def _passes_delivery_gate(
         config: BotConfig = context.application.bot_data[CONFIG_KEY]
         if _is_owner(update, config):
             return True
-        if await _is_group_admin(update, context, use_cache=False):
+        admin = await _is_group_admin(update, context, use_cache=False)
+        if admin:
             return True
         message = update.effective_message
         if (
@@ -2938,7 +2998,7 @@ async def _passes_delivery_gate(
             or getattr(message, "sender_chat", None) is not None
         ):
             return False
-        return settings.is_public(chat.id)
+        return True if settings.is_public(chat.id) else admin
     chat = update.effective_chat
     if chat is None or chat.type != "private":
         return False
@@ -2951,7 +3011,7 @@ async def _is_group_admin(
     context: ContextTypes.DEFAULT_TYPE,
     *,
     use_cache: bool = True,
-) -> bool:
+) -> bool | None:
     """Pure admin check (no public-mode bypass).
 
     Used by /public itself — public mode must never let a non-admin flip
@@ -2960,6 +3020,8 @@ async def _is_group_admin(
     Control-plane callers (the /public toggle) pass ``use_cache=False`` so a
     just-demoted admin cannot keep changing chat-wide access on a stale
     5-minute cache verdict. The data plane (/tr) keeps the cache for cost.
+    ``None`` means Telegram could not be reached twice; callers treat it as a
+    refusal unless they have something better to say.
     """
     chat = update.effective_chat
     message = update.effective_message
@@ -2992,7 +3054,10 @@ async def _is_group_admin(
                 "get_chat_member retry failed error_type=%s",
                 safe_error_type(retry_exc),
             )
-            return False
+            unreachable = isinstance(retry_exc, NetworkError) and not isinstance(
+                retry_exc, BadRequest
+            )
+            return None if unreachable else False
     except TelegramError as exc:
         # Fail closed without caching; ids stay out of logs (quasi-sensitive).
         LOGGER.warning("get_chat_member failed error_type=%s", safe_error_type(exc))
