@@ -9,13 +9,14 @@ import pytest
 from review_fakes import FakeBackend, wire_response
 from telegram.error import BadRequest, Forbidden, NetworkError, TimedOut
 
-from wuwaterm_telegram import review_bot
+from wuwaterm_telegram import channel, review_bot
 from wuwaterm_telegram.bot import (
     ADMIN_CACHE_KEY,
     CHAT_SETTINGS_KEY,
     CONFIG_KEY,
     RATE_LIMITER_KEY,
     REJECT_LIMITER_KEY,
+    RESULT_LOST_NOTICE,
     THROTTLE_NOTICE,
     AdminStatusCache,
     BotConfig,
@@ -34,6 +35,13 @@ CHAT = 500
 def network_error(cause: Exception) -> NetworkError:
     """A `NetworkError` shaped like python-telegram-bot's `raise ... from err`."""
     error = NetworkError(f"httpx.{type(cause).__name__}: {cause}")
+    error.__cause__ = cause
+    return error
+
+
+def timed_out(cause: Exception) -> TimedOut:
+    """PTB raises every `httpx` timeout, `ConnectTimeout` included, as `TimedOut`."""
+    error = TimedOut()
     error.__cause__ = cause
     return error
 
@@ -839,7 +847,7 @@ def test_waiters_are_dropped_silently_when_the_chat_is_revoked_mid_review(tmp_pa
     assert source.state == "failed" and source.waiters == []
 
 
-def test_no_retry_once_a_part_of_the_result_is_already_in_the_chat(tmp_path, monkeypatch):
+def test_a_part_with_an_unknown_outcome_is_not_sent_again(tmp_path, monkeypatch):
     monkeypatch.setattr(
         review_bot, "format_report", lambda report, footer="": ["part one", "part two"]
     )
@@ -860,10 +868,10 @@ def test_no_retry_once_a_part_of_the_result_is_already_in_the_chat(tmp_path, mon
 
 
 def test_only_a_connection_that_never_opened_counts_as_provably_unsent():
-    classify = review_bot._is_presend_network_error
+    classify = channel.is_presend_network_error
     # The connection itself failed: no request byte reached Telegram.
     assert classify(network_error(httpx.ConnectError("connection refused")))
-    assert classify(network_error(httpx.ConnectTimeout("connect timed out")))
+    assert classify(timed_out(httpx.ConnectTimeout("connect timed out")))
     assert classify(network_error(httpx.ProxyError("proxy refused")))
     # The request may have been processed: retrying can post the report twice.
     assert not classify(NetworkError("read failed"))  # no cause at all
@@ -876,6 +884,7 @@ def test_only_a_connection_that_never_opened_counts_as_provably_unsent():
     )
     assert not classify(network_error(gateway_failure))
     assert not classify(TimedOut())
+    assert not classify(timed_out(httpx.ReadTimeout("read timed out")))
     assert not classify(BadRequest("can't parse entities"))  # a NetworkError subclass
     assert not classify(Forbidden("bot was kicked"))
     # PTB chains its own exception, so an extra link before the httpx one is walked.
@@ -887,7 +896,7 @@ def test_only_a_connection_that_never_opened_counts_as_provably_unsent():
 # Failures that provably happened before the request was written.
 PRE_SEND_FAILURES = {
     "connect_error": lambda: network_error(httpx.ConnectError("connection refused")),
-    "connect_timeout": lambda: network_error(httpx.ConnectTimeout("connect timed out")),
+    "connect_timeout": lambda: timed_out(httpx.ConnectTimeout("connect timed out")),
 }
 # Failures whose outcome is unknown: Telegram may already have the message.
 UNCERTAIN_FAILURES = {
@@ -948,6 +957,49 @@ def test_a_connection_that_never_opened_is_retried_once_and_arrives(tmp_path, fa
 
 
 PAIR_BODY = "/review 甲乙\n---\nthis is wrong"
+
+
+def test_a_review_held_by_an_unreachable_admin_check_says_so_and_is_kept(tmp_path):
+    backend = FakeBackend()
+    context, store, _ = make_context(tmp_path, backend)
+    unreachable = [True]
+
+    async def get_chat_member(chat_id, user_id):
+        if backend.calls and unreachable[0]:
+            raise NetworkError("blip")
+        return SimpleNamespace(status="administrator")
+
+    context.bot.get_chat_member = get_chat_member
+    group = dict(user_id=77, chat_type="supergroup")
+
+    held = command(context, PAIR_BODY, **group)
+    assert texts(held) == [RESULT_LOST_NOTICE]
+    unreachable[0] = False
+    again = command(context, PAIR_BODY, **group)
+
+    assert "语义疑点（实验性" in "\n".join(texts(again))
+    assert len(backend.calls) == 1
+
+
+def test_a_held_report_is_not_sent_to_a_requester_demoted_since(tmp_path):
+    backend = FakeBackend()
+    context, _, _ = make_context(tmp_path, backend)
+    status, down, calls = ["administrator"], [True], []
+
+    async def get_chat_member(chat_id, user_id):
+        calls.append(user_id)
+        if backend.calls and down[0]:
+            raise NetworkError("blip")
+        return SimpleNamespace(status=status[0])
+
+    context.bot.get_chat_member = get_chat_member
+    group = dict(user_id=77, chat_type="supergroup")
+    command(context, PAIR_BODY, **group)  # held: the admin check cannot run
+    status[0], down[0] = "member", False
+    before = len(calls)
+    again = command(context, PAIR_BODY, **group)  # the actor check is still cached
+
+    assert again.sent == [] and len(calls) > before
 
 
 def shared_pointer_setup(tmp_path):
