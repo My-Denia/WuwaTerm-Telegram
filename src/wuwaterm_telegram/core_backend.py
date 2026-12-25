@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 import logging
 import re
 import time
-from typing import Any, Awaitable, Callable, Iterator, Literal, Mapping, Sequence, TypeVar
+from typing import Any, Awaitable, Callable, Iterator, Literal, Mapping, TypeVar
 from urllib.parse import urlparse
 
 import httpx
@@ -41,7 +41,6 @@ LOGGER = logging.getLogger(__name__)
 CAPABILITY_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,63}\Z")
 
 CAP_DOCUMENT = "document-translation-v1"
-CAP_STRUCTURE_CHECK = "structure-check-v1"
 CAP_SEMANTIC_REVIEW = "semantic-review-v1"
 CAP_DICTIONARY_IDENTITY = "dictionary-identity-v1"
 CAP_AMBIGUOUS_MENTION = "ambiguous-mention-v1"
@@ -383,16 +382,6 @@ class CoreKnowledgeInspect:
     examples: tuple[CoreInspectExample, ...] = ()
     examples_available: bool = False
     truncated: bool = False
-
-
-@dataclass(frozen=True)
-class CoreStructureSegmentResult:
-    index: int
-    rule_ids: tuple[str, ...]
-    source_paragraphs: int
-    target_paragraphs: int
-    source_lines: int
-    target_lines: int
 
 
 # Allowlist of upstream Core API error codes safe to propagate and log.
@@ -1684,39 +1673,6 @@ class HttpCoreBackend:
             raise CoreBackendError("request") from exc
         except (ValueError, TypeError, IndexError, KeyError, AttributeError) as exc:
             raise CoreBackendError("invalid_response") from exc
-
-    async def check_structure(
-        self, segments: Sequence[tuple[str, str]]
-    ) -> list[CoreStructureSegmentResult]:
-        """Core's structure findings, or nothing when Core cannot answer."""
-        payload = {
-            "check_version": "structure-check-v1",
-            "segments": [
-                {"source": source, "target": target} for source, target in segments
-            ],
-        }
-        try:
-            meta = await self.probe_capabilities()
-            if CAP_STRUCTURE_CHECK not in meta.capabilities:
-                return []
-            resp = await self._client.post("/v1/structure-checks", json=payload)
-            resp.raise_for_status()
-            return [
-                CoreStructureSegmentResult(
-                    index=int(item["index"]),
-                    rule_ids=tuple(str(f["rule_id"]) for f in item["findings"]),
-                    source_paragraphs=int(item["layout"]["source_paragraphs"]),
-                    target_paragraphs=int(item["layout"]["target_paragraphs"]),
-                    source_lines=int(item["layout"]["source_lines"]),
-                    target_lines=int(item["layout"]["target_lines"]),
-                )
-                for item in resp.json()["segments"]
-            ]
-        except (CoreBackendError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-            LOGGER.warning(
-                "core structure check unavailable error_type=%s", type(exc).__name__
-            )
-            return []
 
     async def term_review(
         self, source: str, target: str, direction: str

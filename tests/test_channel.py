@@ -676,25 +676,15 @@ def test_channel_html_post_keeps_wrapper_markup_but_translates_to_english(
     assert "Wuthering Waves 3.7" in message.replies[0][0]
 
 
-@pytest.mark.parametrize(
-    ("edited_translation", "rules"),
-    [
-        ("\nThe update is ready\nXYZ", set()),
-        ("\nThe update is ready", {"output_check_rule:line_count_mismatch"}),
-    ],
-)
-def test_channel_formatted_edit_is_checked_against_the_text_sent(
-    monkeypatch, sample_db, tmp_path, edited_translation, rules
+def test_channel_formatted_edit_sample_records_the_text_sent(
+    monkeypatch, sample_db, tmp_path
 ):
     samples = tmp_path / "channel_samples.jsonl"
     enable_mock_llm(
         monkeypatch,
         [],
         lambda locked_text, _locks: html_with_segments(
-            locked_text,
-            "",
-            "[Wuthering Waves 3.7]",
-            edited_translation if "XYZ" in locked_text else "\nThe update is ready",
+            locked_text, "", "[Wuthering Waves 3.7]", "\nThe update is ready"
         ),
     )
     context = make_context(
@@ -720,8 +710,6 @@ def test_channel_formatted_edit_is_checked_against_the_text_sent(
         )
         asyncio.run(channel_post_handler(update, context))
 
-    outcomes = context.application.bot_data[CHANNEL_RUNTIME_KEY].snapshot().outcomes
-    assert {key for key in outcomes if key.startswith("output_check_rule:")} == rules
     record = json.loads(samples.read_text(encoding="utf-8").splitlines()[-1])
     assert record["edit"] is True
     assert record["source"] == message.text

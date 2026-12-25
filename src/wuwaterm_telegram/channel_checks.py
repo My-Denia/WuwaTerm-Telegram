@@ -1,8 +1,7 @@
 """Zero-cost checks on a translated post before it is published.
 
 Only what must never reach a channel blocks: an empty result and leaked internal
-placeholders. An extreme truncation is logged. Core's structure-check endpoint
-reports the other layout and number differences after delivery.
+placeholders. An extreme truncation is logged.
 """
 
 from __future__ import annotations

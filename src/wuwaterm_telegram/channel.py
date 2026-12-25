@@ -47,7 +47,6 @@ from .core_backend import (
 )
 from .limits import OperationExecutionBudget
 from .outcome import (
-    LLM_INPUT_CHAR_LIMIT,
     LLMTranslationError,
     TRANSLATION_UNAVAILABLE_NOTICE,
 )
@@ -2041,35 +2040,7 @@ async def _translate_and_deliver(state: _PostState) -> ChannelPostOutcome:
     if state.op_budget.is_cancelled:
         return _budget_cancelled(state, stage="skipped")
     state.delivery_session = state.new_session()
-    outcome = await _deliver_translation(state, text, parse_mode, mode)
-    if outcome.kind == "delivered":
-        await _log_structure_findings(state, text, parse_mode)
-    return outcome
-
-
-async def _log_structure_findings(
-    state: _PostState, translated: str, parse_mode: str | None
-) -> None:
-    """Record Core's layout and number findings for a delivered post."""
-    source = state.document.source
-    target = strip_telegram_html(translated) if parse_mode == "HTML" else translated
-    # Longer posts go through Core's document endpoint, which checks them itself.
-    if max(len(source), len(target)) > LLM_INPUT_CHAR_LIMIT:
-        return
-    for report in await state.http_backend.check_structure([(source, target)]):
-        if not report.rule_ids:
-            continue
-        for rule_id in report.rule_ids:
-            state.runtime.record("output_check_rule", rule_id)
-        LOGGER.info(
-            "channel_output_check severity=warning rules=%s chat=%s "
-            "incoming_message=%s src_paras=%s tgt_paras=%s",
-            ",".join(report.rule_ids),
-            redact_id(state.chat_id),
-            redact_id(state.message_id),
-            report.source_paragraphs,
-            report.target_paragraphs,
-        )
+    return await _deliver_translation(state, text, parse_mode, mode)
 
 
 async def _pre_translation_gates(state: _PostState) -> ChannelPostOutcome | None:

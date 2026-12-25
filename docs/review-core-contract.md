@@ -122,10 +122,7 @@ databases.
   than stripping all markup, falling back to plain text only when tag
   validation or Telegram delivery fails. Before delivery the bot blocks an empty
   result and a leaked internal placeholder and logs an extreme truncation
-  (`channel_checks.py`). After a delivered post of at most 2,000 characters a
-  side, `POST /v1/structure-checks` (`structure-check-v1`) reports number,
-  paragraph and line differences to the log and `/status`; the document endpoint
-  checks longer posts itself. Capacity
+  (`channel_checks.py`). Capacity
   rejections and transient LLM failures enqueue into a bounded recoverable
   `ChannelTaskQueue` (`channel_queue.py`) with exponential backoff, update-id
   version ordering, and edit superseding. When Core rejects a structurally

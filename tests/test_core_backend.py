@@ -13,7 +13,6 @@ from wuwaterm_telegram.core_backend import (
     CAP_DICTIONARY_IDENTITY,
     CAP_KNOWLEDGE_RETRIEVAL,
     CAP_SEMANTIC_REVIEW,
-    CAP_STRUCTURE_CHECK,
     CAP_DOCUMENT,
     CAPABILITY_TOKEN_RE,
     CoreBackendError,
@@ -46,7 +45,6 @@ def test_capability_tokens_follow_kebab_case_contract():
         CAP_DOCUMENT,
         CAP_DICTIONARY_FALLBACK,
         CAP_KNOWLEDGE_RETRIEVAL,
-        CAP_STRUCTURE_CHECK,
         CAP_SEMANTIC_REVIEW,
         CAP_DICTIONARY_IDENTITY,
     ):
@@ -70,7 +68,6 @@ def test_http_backend_negotiates_capabilities_strictly_via_capabilities_endpoint
                     "api_version": "v1",
                     "capabilities": [
                         CAP_DOCUMENT,
-                        CAP_STRUCTURE_CHECK,
                         CAP_DICTIONARY_IDENTITY,
                         "bad_underscore_token",  # must be ignored
                     ],
@@ -145,7 +142,6 @@ def test_http_backend_negotiates_dictionary_fallback_and_review():
                     "capabilities": [
                         CAP_DOCUMENT,
                         CAP_DICTIONARY_FALLBACK,
-                        CAP_STRUCTURE_CHECK,
                         CAP_SEMANTIC_REVIEW,
                     ],
                     "request_id": "req-cap-2",
@@ -162,29 +158,6 @@ def test_http_backend_negotiates_dictionary_fallback_and_review():
                     "direction": "en",
                     "dictionary_miss": False,
                     "request_id": "req-tr-plain",
-                },
-            )
-        if request.url.path == "/v1/structure-checks":
-            return httpx.Response(
-                200,
-                json={
-                    "request_id": "req-sc-1",
-                    "check_version": "structure-check-v1",
-                    "checks": ["empty_target", "numbers", "placeholders", "paragraphs"],
-                    "segments": [
-                        {
-                            "index": 0,
-                            "segment_id": None,
-                            "findings": [{"rule_id": "number_missing"}],
-                            "omitted_findings": 0,
-                            "layout": {
-                                "source_paragraphs": 1,
-                                "target_paragraphs": 1,
-                                "source_lines": 1,
-                                "target_lines": 1,
-                            },
-                        }
-                    ],
                 },
             )
         if request.url.path == "/v1/terms":
@@ -250,9 +223,6 @@ def test_http_backend_negotiates_dictionary_fallback_and_review():
             assert sent_bodies[0]["fallback"] == "dictionary"
 
             assert await backend.lookup_exact("今汐", to_chinese=False) == "Jinhsi"
-
-            checks = await backend.check_structure([("ATK +20%", "ATK")])
-            assert checks[0].rule_ids == ("number_missing",)
 
             review_adapter = HttpReviewBackend(backend)
             assert review_adapter.semantic_available() is True

@@ -85,13 +85,6 @@ class ChannelCore:
     def retry_after_seconds(self):
         return 0.0
 
-    async def check_structure(self, segments):
-        backend = api_backend(self.db)
-        try:
-            return await backend.check_structure(segments)
-        finally:
-            await backend.aclose()
-
     async def translate_text(self, text, **kwargs):
         from wuwaterm_telegram.channel import _run_coro_with_budget_cancel
 

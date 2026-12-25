@@ -2413,9 +2413,6 @@ class FakeCore:
     def retry_after_seconds(self):
         return 0.0
 
-    async def check_structure(self, segments):
-        return []
-
     async def translate_text(self, text, **kwargs):
         kwargs["before_llm_call"]()
         translated = "Translated crash test."
