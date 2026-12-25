@@ -1192,6 +1192,17 @@ async def _log_update_error(
     the error type name and the traceback frames (code paths) are logged.
     """
     error = getattr(context, "error", None)
+    # PTB hands a failed getUpdates over with no update, job or coroutine and
+    # retries by itself.
+    if (
+        update is None
+        and getattr(context, "job", None) is None
+        and getattr(context, "coroutine", None) is None
+        and isinstance(error, NetworkError)
+        and not isinstance(error, BadRequest)
+    ):
+        LOGGER.warning("getUpdates failed error_type=%s; retrying", safe_error_type(error))
+        return
     frames = ""
     if error is not None and error.__traceback__ is not None:
         frames = "".join(traceback.format_tb(error.__traceback__))

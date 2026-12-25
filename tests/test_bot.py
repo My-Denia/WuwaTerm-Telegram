@@ -1675,6 +1675,27 @@ def test_update_error_handler_logs_redacted_message_id(monkeypatch, caplog):
     assert "778899" not in caplog.text
 
 
+def test_polling_network_error_is_one_line_and_a_task_error_keeps_frames(caplog):
+    try:
+        raise NetworkError("unreachable")
+    except NetworkError as exc:
+        error = exc
+
+    with caplog.at_level(logging.WARNING, logger="wuwaterm_telegram.bot"):
+        asyncio.run(_log_update_error(None, SimpleNamespace(error=error)))
+
+    assert [record.getMessage() for record in caplog.records] == [
+        "getUpdates failed error_type=NetworkError; retrying"
+    ]
+    caplog.clear()
+
+    with caplog.at_level(logging.ERROR, logger="wuwaterm_telegram.bot"):
+        asyncio.run(_log_update_error(None, SimpleNamespace(error=error, coroutine=object())))
+
+    assert "update processing failed error_type=NetworkError" in caplog.text
+    assert "test_bot.py" in caplog.text
+
+
 def test_update_error_handler_tolerates_missing_error(caplog):
     with caplog.at_level(logging.ERROR, logger="wuwaterm_telegram.bot"):
         asyncio.run(_log_update_error(None, SimpleNamespace()))
