@@ -1,6 +1,6 @@
 # The real Core answers the HTTP API in the tests and runs scripts/channel_quality.py.
 # The bot itself neither installs nor imports it.
-wuwaterm @ https://github.com/My-Denia/WuwaTerm/releases/download/v0.33.0/wuwaterm-0.33.0-py3-none-any.whl \
-    --hash=sha256:acee0949504feb7d5821a67df8f73ccadf106b558e2d927e9be7e524f10832e9
-wuwaterm-text-kernel @ https://github.com/My-Denia/WuwaTerm/releases/download/v0.33.0/wuwaterm_text_kernel-0.4.4-cp311-abi3-manylinux_2_34_x86_64.whl \
-    --hash=sha256:b43b35759f59afd0deec4fff7a9e883f31f19de81d0c4c4d3459aa1bec9da80d
+wuwaterm @ https://github.com/My-Denia/WuwaTerm/releases/download/v0.42.0/wuwaterm-0.42.0-py3-none-any.whl \
+    --hash=sha256:c2d33fa83e0531788a3303687e7a67d6fad04281dcf93bbd40d17f3281ebb6cf
+wuwaterm-text-kernel @ https://github.com/My-Denia/WuwaTerm/releases/download/v0.42.0/wuwaterm_text_kernel-0.4.5-cp311-abi3-manylinux_2_34_x86_64.whl \
+    --hash=sha256:32620663160e8842fa992fc071b87c7b505012c3b738f9d93f9b781264cbe943

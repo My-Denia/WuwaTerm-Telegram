@@ -116,7 +116,6 @@ def _channel_context(
     translator = SentenceTranslator(
         sample_db,
         llm_transport=httpx.MockTransport(handler),
-        en_zh_protocol=True,
     )
     return SimpleNamespace(
         args=[],
@@ -191,7 +190,6 @@ def test_review_run_budget_and_cancellation_boundaries(monkeypatch, sample_db) -
     translator = SentenceTranslator(
         sample_db,
         llm_transport=httpx.MockTransport(ok_review_handler),
-        en_zh_protocol=True,
     )
     backend = review_backend(sample_db, translator)
 

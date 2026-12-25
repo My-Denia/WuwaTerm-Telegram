@@ -108,7 +108,7 @@ def answer_with(issue):
 
 
 def real_backend(sample_db, handler):
-    translator = SentenceTranslator(sample_db, llm_transport=httpx.MockTransport(handler), en_zh_protocol=True)
+    translator = SentenceTranslator(sample_db, llm_transport=httpx.MockTransport(handler))
     return live(sample_db, translator)
 
 
