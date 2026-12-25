@@ -457,6 +457,8 @@ async def _start_review(
         # Nothing to review and nothing to explain.
         await b.reply_to_user(update, REVIEW_USAGE_NOTICE)
         return
+    if any(p.status == PAIR_NEEDS_MANUAL_SPLIT for p in pairs):
+        LOGGER.info("review asked for blank lines")
 
     key = store.content_key(source, target, direction)
     mine = store.find_owner_duplicate(chat_id, key, _user_id(update))

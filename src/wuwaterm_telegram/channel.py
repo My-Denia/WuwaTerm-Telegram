@@ -1521,6 +1521,13 @@ def _classify_post(state: _PostState) -> ChannelPostOutcome | None:
     state.direction = "to_zh" if state.to_chinese else "to_en"
     if len(state.plain) > state.length_limit:
         return state.exit("skipped", "too_long", "permanent_skip")
+    # A marker only the folded view recognises is still in the text sent.
+    if strip_telegram_wrapper_noise(classified_plain) != classified_plain:
+        LOGGER.info(
+            "channel_input wrapper_marker_left chat=%s incoming_message=%s",
+            redact_id(state.chat_id),
+            redact_id(state.message_id),
+        )
     return None
 
 
