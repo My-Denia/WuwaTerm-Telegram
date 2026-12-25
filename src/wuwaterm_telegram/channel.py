@@ -122,6 +122,8 @@ _PRE_SEND_REJECT_MAP: dict[str, tuple[str, str, ChannelOutcomeKind]] = {
 }
 # ``_emit_unchecked`` results that mean no Bot API call happened.
 _PRE_SEND_REJECT_REASONS = frozenset({"gated", "aborted", *_PRE_SEND_REJECT_MAP})
+# A send or edit whose connection never opened: Telegram never saw it.
+TELEGRAM_UNREACHABLE = "telegram_unreachable"
 # Transient failure reasons eligible for bounded background queue recovery: this
 # adapter's own capacity and transport reasons plus Core's HTTP error codes.
 RECOVERABLE_CHANNEL_REASONS = frozenset(
@@ -142,6 +144,7 @@ RECOVERABLE_CHANNEL_REASONS = frozenset(
         "translation_unavailable",
         "connection_error",
         "output_check_blocked",
+        TELEGRAM_UNREACHABLE,
     }
 )
 
@@ -184,6 +187,7 @@ _DELIVERY_MISS_REASONS = frozenset(
         "delivery_persist_failed",
         "delivery_unknown_cap",
         "queue_persistence_corrupt",
+        TELEGRAM_UNREACHABLE,
     }
 )
 # Checked in order: an animation also carries ``document``.
@@ -628,7 +632,8 @@ async def send_with_flood_retry(send_callable, *, retry_gate=None):
 
     A 429 flood-wait guarantees the request was NOT executed, so a single
     retry cannot duplicate (unlike TimedOut/NetworkError, which may have
-    succeeded server-side and are deliberately not retried). Granularity is
+    succeeded server-side and are not retried here; `is_presend_network_error`
+    picks out the ones that cannot have, for callers to handle). Granularity is
     ONE API call: retrying a whole multi-chunk emit would resend chunks that
     were already delivered. A second RetryAfter propagates to the caller's
     normal error handling.
@@ -1784,7 +1789,9 @@ async def _settle_delivery(
         and not session.any_chunk_uncertain
         and outcome.reason != "delivery_persist_failed"
     ):
-        state.enqueue_for_recovery("rate_limited")
+        state.enqueue_for_recovery(
+            outcome.reason if outcome.reason == TELEGRAM_UNREACHABLE else "rate_limited"
+        )
     return outcome
 
 
@@ -2359,10 +2366,13 @@ async def _emit(
         # earlier chunk has an unknown delivery outcome.
         return ChannelPostOutcome("retryable_failure", err_name)
     except (TimedOut, TelegramError) as exc:
+        if not session.any_chunk_uncertain and is_presend_network_error(exc):
+            emit_event("delivery", TELEGRAM_UNREACHABLE)
+            return ChannelPostOutcome("retryable_failure", TELEGRAM_UNREACHABLE)
         err_name = safe_error_type(exc)
         session.mark_uncertain(err_name)
         emit_event("delivery", err_name)
-        # TimedOut/NetworkError may have succeeded server-side; never blind-resend.
+        # Any other failure may have succeeded server-side; never blind-resend.
         return ChannelPostOutcome("uncertain_delivery", err_name)
     if outcome in _PRE_SEND_REJECT_REASONS:
         return pre_send_reject(outcome)

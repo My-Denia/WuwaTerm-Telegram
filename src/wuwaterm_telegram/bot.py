@@ -131,9 +131,9 @@ THROTTLE_NOTICE = (
     "Rate limit reached for this chat. Try again in a minute."
 )
 RESULT_LOST_NOTICE = (
-    "网络出错，这条回复可能没送达或不完整；没看到完整回复请重新发送命令。\n"
+    "网络出错，这条回复可能没送达或不完整；没看到完整回复请重新发送命令或再点一次按钮。\n"
     "Network error: the reply may be missing or incomplete. If you do not see all of it, "
-    "send the command again."
+    "send the command or press the button again."
 )
 DEFAULT_GROUP_TR_REJECT_TEXT = "仅群管理员可用 /tr\nOnly group admins can use /tr"
 DEFAULT_PRIVATE_TR_REJECT_TEXT = (

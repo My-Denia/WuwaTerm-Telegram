@@ -565,8 +565,8 @@ async def _release_waiters(
     try:
         finished = job.state == STATE_DONE and job.report is not None
         for waiter in waiters:
-            if not await b._passes_delivery_gate(waiter.update, context):
-                continue  # the chat's policy changed while she waited
+            if not await b._result_gate(waiter.update, context, log_label="review waiter"):
+                continue  # refused while waiting (silent), or unchecked (told)
             if not finished:
                 await _best_effort(waiter.update, WAITERS_FAILED_NOTICE)
                 continue
@@ -698,6 +698,8 @@ async def _point_to_shared_result(
             sent_ids.extend(_message_ids([sent]))
     if not sent_ids:
         if not await gate():
+            if gate.allowed is None:
+                await b._say_result_lost(update, context)
             return
         try:
             sent_messages = await b.reply_to_user(
@@ -1037,11 +1039,11 @@ async def _send_revision(
         await query.answer(STALE_TOAST, show_alert=True)
         return
     await query.answer()
-    if not await b._passes_delivery_gate(update, context):
+    if not await b._result_gate(update, context, log_label="review revision"):
         return
     # Plain text on purpose: the user copies it.
-    await b.reply_to_user(
+    await b._reply_result(
         update,
+        context,
         f"修订后的译文（已采纳 {count} 条）：\n\n{revised}",
-        retry_gate=lambda: b._passes_delivery_gate(update, context),
     )
