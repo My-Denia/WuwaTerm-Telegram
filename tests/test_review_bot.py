@@ -16,6 +16,7 @@ from wuwaterm_telegram.bot import (
     CONFIG_KEY,
     RATE_LIMITER_KEY,
     REJECT_LIMITER_KEY,
+    RESULT_LOST_NOTICE,
     THROTTLE_NOTICE,
     AdminStatusCache,
     BotConfig,
@@ -956,6 +957,28 @@ def test_a_connection_that_never_opened_is_retried_once_and_arrives(tmp_path, fa
 
 
 PAIR_BODY = "/review 甲乙\n---\nthis is wrong"
+
+
+def test_a_review_held_by_an_unreachable_admin_check_says_so_and_is_kept(tmp_path):
+    backend = FakeBackend()
+    context, store, _ = make_context(tmp_path, backend)
+    unreachable = [True]
+
+    async def get_chat_member(chat_id, user_id):
+        if backend.calls and unreachable[0]:
+            raise NetworkError("blip")
+        return SimpleNamespace(status="administrator")
+
+    context.bot.get_chat_member = get_chat_member
+    group = dict(user_id=77, chat_type="supergroup")
+
+    held = command(context, PAIR_BODY, **group)
+    assert texts(held) == [RESULT_LOST_NOTICE]
+    unreachable[0] = False
+    again = command(context, PAIR_BODY, **group)
+
+    assert "语义疑点（实验性" in "\n".join(texts(again))
+    assert len(backend.calls) == 1
 
 
 def shared_pointer_setup(tmp_path):

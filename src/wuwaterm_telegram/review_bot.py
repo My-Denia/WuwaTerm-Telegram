@@ -496,8 +496,13 @@ async def _run_and_deliver(
     b = _b()
     store, backend = _store(context), _backend(context)
 
+    unreachable = False  # the last admin check could not reach Telegram
+
     async def gate() -> bool:
-        return await b._passes_delivery_gate(update, context)
+        nonlocal unreachable
+        allowed = await b._passes_delivery_gate(update, context)
+        unreachable = allowed is None
+        return bool(allowed)
 
     chat = update.effective_chat
     if chat is not None:
@@ -511,7 +516,11 @@ async def _run_and_deliver(
         )
     except ReviewAborted:
         store.fail(job)
-        LOGGER.info("review stopped: authorization changed chat=%s", redact_id(job.chat_id))
+        if unreachable:
+            LOGGER.info("review stopped: admin check unavailable chat=%s", redact_id(job.chat_id))
+            await b._say_result_lost(update, context)
+        else:
+            LOGGER.info("review stopped: authorization changed chat=%s", redact_id(job.chat_id))
         await _release_waiters(context, job)
         return
     except Exception as exc:  # noqa: BLE001 - one command must not take the bot down
@@ -525,8 +534,13 @@ async def _run_and_deliver(
             await _release_waiters(context, job)
         return
     if not await gate():
-        store.fail(job)
-        LOGGER.info("review result skipped: authorization changed chat=%s", redact_id(job.chat_id))
+        if unreachable:  # keep the report: the same submission sends it, no model call
+            store.finish(job, report)
+            LOGGER.info("review result held: admin check unavailable chat=%s", redact_id(job.chat_id))
+            await b._say_result_lost(update, context)
+        else:
+            store.fail(job)
+            LOGGER.info("review result skipped: authorization changed chat=%s", redact_id(job.chat_id))
         await _release_waiters(context, job)
         return
     store.finish(job, report)
