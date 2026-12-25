@@ -209,9 +209,10 @@ def test_installed_identity_has_no_token_or_network_requirement(tmp_path, monkey
     result = run_ops("identity", "--artifact-root", tmp_path)
     assert result.returncode == 0, result.stderr
     value = json.loads(result.stdout)
-    assert value["telegram_version"] == metadata.version("wuwaterm-telegram")
-    assert value["core_version"] == metadata.version("wuwaterm")
-    assert value["source_revision_claim"] is None and value["artifacts_matching_supplied_records"] is None
+    assert value == {
+        "telegram_version": metadata.version("wuwaterm-telegram"),
+        "source_revision_claim": None,
+    }
     assert "synthetic-token-never-print" not in result.stdout + result.stderr
 
 
@@ -222,49 +223,6 @@ def test_revision_must_be_valid_and_is_a_claim(tmp_path):
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["source_revision_claim"] == revision
     (tmp_path / ".build-revision").write_text("not-a-revision", encoding="ascii")
-    assert run_ops("identity", "--artifact-root", tmp_path).returncode == 1
-
-
-def test_identity_refuses_changed_wheel_or_lock_version(tmp_path):
-    import hashlib
-    wheels = tmp_path / "wheels"
-    wheels.mkdir()
-    core_version = metadata.version("wuwaterm")
-    core = wheels / f"wuwaterm-{core_version}-py3-none-any.whl"
-    telegram = wheels / "wuwaterm_telegram-0-py3-none-any.whl"
-    core.write_bytes(b"synthetic core artifact")
-    telegram.write_bytes(b"synthetic telegram artifact")
-    core_hash = hashlib.sha256(core.read_bytes()).hexdigest()
-    tg_hash = hashlib.sha256(telegram.read_bytes()).hexdigest()
-    lock = {"schema": 2, "repository": "My-Denia/WuwaTerm", "kind": "github-actions-artifact",
-            "filename": core.name, "version": core_version, "sha256": core_hash, "checkout_sha": "b" * 40}
-    (tmp_path / "core-lock.json").write_text(json.dumps(lock), encoding="utf-8")
-    (wheels / "core.filename").write_text(core.name, encoding="ascii")
-    (wheels / "telegram.filename").write_text(telegram.name, encoding="ascii")
-    (wheels / "telegram.sha256").write_text(tg_hash, encoding="ascii")
-    result = run_ops("identity", "--artifact-root", tmp_path)
-    assert result.returncode == 0, result.stderr
-    artifacts = json.loads(result.stdout)["artifacts_matching_supplied_records"]
-    assert artifacts["core_wheel_sha256"] == core_hash
-    assert artifacts["telegram_wheel_sha256"] == tg_hash
-    assert artifacts["core_producer_kind"] == "github-actions-artifact"
-    assert artifacts["core_source_revision_claim"] == "b" * 40
-    lock["kind"] = "github-release"
-    lock["source_commit"] = "c" * 40
-    (tmp_path / "core-lock.json").write_text(json.dumps(lock), encoding="utf-8")
-    result = run_ops("identity", "--artifact-root", tmp_path)
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout)["artifacts_matching_supplied_records"]["core_source_revision_claim"] == "c" * 40
-    lock["kind"] = "unknown"
-    (tmp_path / "core-lock.json").write_text(json.dumps(lock), encoding="utf-8")
-    assert run_ops("identity", "--artifact-root", tmp_path).returncode == 1
-    lock["kind"] = "github-release"
-    (tmp_path / "core-lock.json").write_text(json.dumps(lock), encoding="utf-8")
-    telegram.write_bytes(b"modified artifact")
-    assert run_ops("identity", "--artifact-root", tmp_path).returncode == 1
-    telegram.write_bytes(b"synthetic telegram artifact")
-    lock["version"] = "0.0.0"
-    (tmp_path / "core-lock.json").write_text(json.dumps(lock), encoding="utf-8")
     assert run_ops("identity", "--artifact-root", tmp_path).returncode == 1
 
 

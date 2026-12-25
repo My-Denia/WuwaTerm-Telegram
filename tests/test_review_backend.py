@@ -10,7 +10,6 @@ import pytest
 from wuwaterm.application import SentenceTranslator, TermService
 from wuwaterm_telegram.review_backend import (
     ReviewBackendError,
-    enforce_pair_limits,
     infer_direction,
 )
 from wuwaterm_telegram.review_flow import run_review
@@ -19,7 +18,6 @@ from wuwaterm_telegram.review_model import (
     PAIR_READY,
     SEMANTIC_DONE,
     VERDICT_NOT_EVALUATED,
-    PairInfo,
 )
 
 
@@ -39,16 +37,36 @@ def configure(monkeypatch, *, enabled=True, model=True):
         monkeypatch.setenv("WUWATERM_SEMANTIC_REVIEW_ENABLED", "1")
 
 
-def test_pairing_uses_segmentation_v1_and_never_guesses(sample_db):
+def test_pairing_is_by_paragraph_and_never_guesses(sample_db):
     backend = live(sample_db)
     ready = backend.plan_pairs("甲一\n\n乙二", "one\n\ntwo")
     assert [(p.status, p.source_len, p.target_len) for p in ready] == [(PAIR_READY, 6, 8)]  # merged
-    # 2001 unpunctuated characters against 1000: no trustworthy cut, nothing is sent.
-    (stuck,) = backend.plan_pairs("甲" * 2001, "a" * 1000)
+    # A line longer than the limit is never cut: nothing is sent for it.
+    (stuck,) = backend.plan_pairs("甲" * 1000 + "，" + "乙" * 1000, "a" * 900 + ", " + "b" * 900)
     assert stuck.status == PAIR_NEEDS_MANUAL_SPLIT
-    pairs = backend.plan_pairs("甲" * 1000 + "，" + "乙" * 1000, "a" * 900 + ", " + "b" * 900)
-    assert len(pairs) == 2 and all(p.hard_cut and p.status == PAIR_READY for p in pairs)
-    assert all(p.source_len <= 1800 and p.target_len <= 1800 for p in pairs)
+    over = backend.plan_pairs("甲" * 2001 + "\n\n乙", "a\n\nb")
+    assert [p.status for p in over] == [PAIR_NEEDS_MANUAL_SPLIT, PAIR_READY]
+    # Long texts whose paragraphs match are grouped up to the limit.
+    source = "甲" * 1000 + "\n\n" + "乙" * 1000
+    grouped = backend.plan_pairs(source, "a" * 900 + "\n\n" + "b" * 900)
+    assert [(p.status, p.source_len, p.target_len) for p in grouped] == [(PAIR_READY, 1000, 900)] * 2
+    (unequal,) = backend.plan_pairs(source, "a" * 900)
+    assert unequal.status == PAIR_NEEDS_MANUAL_SPLIT
+    # An oversized paragraph is paired line by line when the lines correspond.
+    source = "\n".join(ch * 700 for ch in "甲乙丙")
+    target = "\n".join(ch * 600 for ch in "abc")
+    by_line = backend.plan_pairs(source, target)
+    assert [
+        (p.status, source[p.source_core_start:p.source_core_end], target[p.target_core_start:p.target_core_end])
+        for p in by_line
+    ] == [
+        (PAIR_READY, "甲" * 700 + "\n" + "乙" * 700, "a" * 600 + "\n" + "b" * 600),
+        (PAIR_READY, "丙" * 700, "c" * 600),
+    ]
+    (uneven,) = backend.plan_pairs(source, target.replace("\n", " ", 1))
+    assert uneven.status == PAIR_NEEDS_MANUAL_SPLIT
+    (long_line,) = backend.plan_pairs("甲" * 2001 + "\n乙", "a\nb")
+    assert long_line.status == PAIR_NEEDS_MANUAL_SPLIT
 
 
 def test_the_dictionary_track_runs_on_the_real_core(sample_db):
@@ -96,15 +114,6 @@ def test_direction_is_the_language_of_the_translation():
     assert infer_direction("12345") == "en"
 
 
-def test_a_ready_pair_over_its_limit_is_downgraded_never_sent():
-    big = PairInfo(0, PAIR_READY, False, 0, 2001, 0, 2001, 0, 5, 0, 5, 1800)
-    empty = PairInfo(1, PAIR_READY, False, 0, 5, 0, 5, 0, 5, 0, 0, 1800)
-    ok = PairInfo(2, PAIR_READY, False, 0, 5, 0, 5, 0, 5, 0, 5, 1800)
-    assert [p.status for p in enforce_pair_limits([big, empty, ok])] == [
-        PAIR_NEEDS_MANUAL_SPLIT, PAIR_NEEDS_MANUAL_SPLIT, PAIR_READY,
-    ]
-
-
 def answer_with(issue):
     def handler(request: httpx.Request) -> httpx.Response:
         handler.requests.append(json.loads(request.content))
@@ -114,7 +123,7 @@ def answer_with(issue):
 
 
 def real_backend(sample_db, handler):
-    translator = SentenceTranslator(sample_db, llm_transport=httpx.MockTransport(handler), en_zh_protocol=True)
+    translator = SentenceTranslator(sample_db, llm_transport=httpx.MockTransport(handler))
     return live(sample_db, translator)
 
 

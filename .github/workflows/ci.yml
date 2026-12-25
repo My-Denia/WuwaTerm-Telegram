@@ -23,8 +23,8 @@ permissions:
 
 jobs:
   # A pull request is routed by the paths it touches, so a parser fix or a
-  # documentation change does not rebuild the wheel, the sdist, the image and
-  # the sealed bundle. A push to main and the reusable run release.yml starts
+  # documentation change does not rebuild the wheel, the sdist and the image.
+  # A push to main and the reusable run release.yml starts
   # run every layer; a path the route does not recognise widens the run instead
   # of skipping a layer.
   changes:
@@ -53,9 +53,8 @@ jobs:
             : > "$RUNNER_TEMP/changed-paths"
           fi
           python scripts/ci_route.py --event "$EVENT" < "$RUNNER_TEMP/changed-paths" >> "$GITHUB_OUTPUT"
-  # The light layer: the suite and ruff against the source tree and the locked
-  # Core wheels. Nothing is built, installed from a built wheel or sealed, so a
-  # parser or callback change costs a test run instead of a package build.
+  # The light layer: the suite and ruff against the source tree. Nothing is
+  # packaged, so a parser or callback change costs a test run.
   unit:
     needs: changes
     if: needs.changes.outputs.route == 'unit'
@@ -65,30 +64,13 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-      # Keyed by the lock, so a new Core pin is a new key and a fresh download.
-      # A restored wheel is still checked against the lock below: a cache hit
-      # skips the download, never the verification.
-      - name: Restore the pinned Core wheels
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}/core-wheel
-          key: core-wheel-${{ runner.os }}-${{ hashFiles('core-lock.json') }}
-      - name: Verify the pinned Core release
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python scripts/fetch_core.py --reuse-verified --lock core-lock.json --output-dir "$RUNNER_TEMP/core-wheel"
-      - name: Install the verified wheels and the locked dependencies
+      - name: Install the locked dependencies, the test-only Core and the project
         run: |
           python -m venv "$RUNNER_TEMP/unit-env"
-          core=("$RUNNER_TEMP"/core-wheel/wuwaterm-*.whl)
-          native=("$RUNNER_TEMP"/core-wheel/wuwaterm_text_kernel-*.whl)
-          test "${#core[@]}" -eq 1 && test "${#native[@]}" -eq 1
-          test -f "${core[0]}" && test -f "${native[0]}"
-          "$RUNNER_TEMP/unit-env/bin/python" -m pip install --disable-pip-version-check --no-deps "${core[0]}" "${native[0]}"
           "$RUNNER_TEMP/unit-env/bin/python" -m pip install --disable-pip-version-check --no-deps --require-hashes -r requirements.lock
-          # The suite reads the installed distribution's version and startup
-          # probe, so the product itself has to be installed, not just imported
-          # from src. Editable is not enough: the metadata comes from the build.
+          "$RUNNER_TEMP/unit-env/bin/python" -m pip install --disable-pip-version-check --no-deps --require-hashes -r tests/requirements-core.txt
+          # The suite reads the installed distribution's version, so the product
+          # itself has to be installed, not just imported from src.
           "$RUNNER_TEMP/unit-env/bin/python" -m pip install --disable-pip-version-check --no-deps .
           "$RUNNER_TEMP/unit-env/bin/python" -m pip check
       - name: Run Telegram tests from the source tree
@@ -96,9 +78,8 @@ jobs:
           "$RUNNER_TEMP/unit-env/bin/python" -m pip install --disable-pip-version-check 'pytest>=8,<10' 'fastapi>=0.115,<1' 'pypinyin>=0.54,<1' 'ruff>=0.16,<0.18'
           "$RUNNER_TEMP/unit-env/bin/python" tests/run_isolated.py -q
           "$RUNNER_TEMP/unit-env/bin/python" -m ruff check src tests scripts
-  # The full layer: the locked wheel, sdist and install probe, then the sealed
-  # bundle handed to the pinned Core. It runs the suite once, against the
-  # installed wheel, and `unit` stays out of its way.
+  # The full layer: the locked wheel, sdist and image. It runs the suite once,
+  # against the installed wheel, and `unit` stays out of its way.
   package:
     needs: changes
     if: needs.changes.outputs.route == 'full'
@@ -108,163 +89,62 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-      # Core authors the probe; this copy must stay byte-identical to it. Change
-      # the digest only together with Core's scripts/install_probe.py.
-      - name: Verify the install probe matches Core's copy
-        run: echo "5d4e3579e9c1e34c621415c53ee6619f6c6240d574ca7aae80033878d380bf0d  scripts/install_probe.py" | sha256sum -c -
       - name: Verify dependency lock matches pyproject.toml
         run: |
           python -m pip install --disable-pip-version-check uv==0.11.3
           uv lock --check
-          uv export --locked --format requirements-txt --no-emit-project --no-emit-package wuwaterm > "$RUNNER_TEMP/requirements.lock"
-          diff -u requirements.lock "$RUNNER_TEMP/requirements.lock"
-      # The committed lock is the trust root. A missing release, a moved tag or
-      # a mismatched wheel stops here before pip. The token belongs to this
-      # consumer repository and only raises GitHub API rate limits.
-      - name: Verify the pinned Core release
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python scripts/fetch_core.py --lock core-lock.json --output-dir artifacts
-      - name: Record the Core and Telegram versions this run verifies
-        run: python scripts/ci_binding.py "$GITHUB_SHA" --summary "$GITHUB_STEP_SUMMARY"
-      # `delivery-handoff` seals the bundle from these exact bytes, so the same
-      # release assets are not pulled a second time in this run.
-      - uses: actions/upload-artifact@v7
-        with:
-          name: core-wheels
-          path: |
-            artifacts/wuwaterm-*.whl
-            artifacts/wuwaterm_text_kernel-*.whl
-          if-no-files-found: error
+          uv export --locked --format requirements-txt --no-emit-project > "$RUNNER_TEMP/requirements.lock"
+          diff -u <(tail -n +3 requirements.lock) <(tail -n +3 "$RUNNER_TEMP/requirements.lock")
       - name: Build distribution
         run: |
           python -m pip install build twine
           python -m build
           python -m twine check --strict dist/*
-          (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS)
-      - name: Verify and install the wheels with locked dependencies
+      # Core is installed only after these checks: every module of the shipped
+      # package has to import without it.
+      - name: Install the wheel and the source distribution with locked dependencies
         run: |
-          python -m venv "$RUNNER_TEMP/wheel-env"
-          core=(artifacts/wuwaterm-*.whl)
-          native=(artifacts/wuwaterm_text_kernel-*.whl)
-          telegram=(dist/*.whl)
-          test "${#core[@]}" -eq 1 && test "${#native[@]}" -eq 1 && test "${#telegram[@]}" -eq 1
-          sha=$(sha256sum "${telegram[0]}" | cut -d' ' -f1)
-          "$RUNNER_TEMP/wheel-env/bin/python" scripts/install_verified.py --lock core-lock.json --core "${core[0]}" --native "${native[0]}" --telegram "${telegram[0]}" --telegram-sha256 "$sha"
-          "$RUNNER_TEMP/wheel-env/bin/python" -m pip check
-          "$RUNNER_TEMP/wheel-env/bin/wuwaterm-telegram" --help
-          "$RUNNER_TEMP/wheel-env/bin/python" -m wuwaterm_telegram --help
-          "$RUNNER_TEMP/wheel-env/bin/python" -c "from wuwaterm import native_kernel; assert native_kernel.native_kernel_available()"
-          "$RUNNER_TEMP/wheel-env/bin/python" -c "import importlib.util; assert importlib.util.find_spec('fastapi') is None; assert importlib.util.find_spec('pypinyin') is None"
-      - name: Install source distribution with verified Core
+          check='import importlib, pkgutil, wuwaterm_telegram as p; from importlib.util import find_spec; assert find_spec("wuwaterm") is None; [importlib.import_module(m.name) for m in pkgutil.walk_packages(p.__path__, p.__name__ + ".") if not m.name.endswith("__main__")]'
+          echo "IMPORT_CHECK=$check" >> "$GITHUB_ENV"
+          for kind in whl tar.gz; do
+            python -m venv "$RUNNER_TEMP/$kind-env"
+            "$RUNNER_TEMP/$kind-env/bin/python" -m pip install --no-deps --require-hashes -r requirements.lock
+            "$RUNNER_TEMP/$kind-env/bin/python" -m pip install --no-deps dist/*."$kind"
+            "$RUNNER_TEMP/$kind-env/bin/python" -m pip check
+            "$RUNNER_TEMP/$kind-env/bin/python" -I -c "$check"
+            "$RUNNER_TEMP/$kind-env/bin/wuwaterm-telegram" --help
+          done
+      # Core's deploy/setup.sh runs `docker load` on image.oci.tar and reads the
+      # "Loaded image:" line, so the archive has to come back under its tag.
+      - name: Build the image and load it back from its archive
         run: |
-          python -m venv "$RUNNER_TEMP/sdist-env"
-          (cd dist && sha256sum -c SHA256SUMS)
-          "$RUNNER_TEMP/sdist-env/bin/python" -m pip install --no-deps artifacts/*.whl dist/*.tar.gz
-          "$RUNNER_TEMP/sdist-env/bin/python" -m pip install --no-deps --require-hashes -r requirements.lock
-          "$RUNNER_TEMP/sdist-env/bin/python" -m pip check
-          "$RUNNER_TEMP/sdist-env/bin/python" -c "from wuwaterm import native_kernel; assert native_kernel.native_kernel_available()"
-          "$RUNNER_TEMP/sdist-env/bin/wuwaterm-telegram" --help
-      - name: Run Telegram tests
+          docker build --build-arg WUWATERM_SOURCE_REVISION="$GITHUB_SHA" -t wuwaterm-telegram:ci -f deploy/Dockerfile .
+          docker save wuwaterm-telegram:ci -o "$RUNNER_TEMP/image.oci.tar"
+          docker rmi wuwaterm-telegram:ci
+          docker load -i "$RUNNER_TEMP/image.oci.tar" | grep -x 'Loaded image: wuwaterm-telegram:ci'
+          docker run --rm --entrypoint python wuwaterm-telegram:ci -I -c "$IMPORT_CHECK"
+          docker run --rm wuwaterm-telegram:ci --help
+          docker run --rm --entrypoint python wuwaterm-telegram:ci -m wuwaterm_telegram.operations identity
+      - name: Run Telegram tests against the installed wheel
         run: |
-          "$RUNNER_TEMP/wheel-env/bin/python" -m pip install 'pytest>=8,<10' 'fastapi>=0.115,<1' 'pypinyin>=0.54,<1' 'ruff>=0.16,<0.18'
-          "$RUNNER_TEMP/wheel-env/bin/python" tests/run_isolated.py --installed -q
-          "$RUNNER_TEMP/wheel-env/bin/python" -m ruff check src tests scripts
+          "$RUNNER_TEMP/whl-env/bin/python" -m pip install --no-deps --require-hashes -r tests/requirements-core.txt
+          "$RUNNER_TEMP/whl-env/bin/python" -m pip install 'pytest>=8,<10' 'fastapi>=0.115,<1' 'pypinyin>=0.54,<1' 'ruff>=0.16,<0.18'
+          "$RUNNER_TEMP/whl-env/bin/python" tests/run_isolated.py --installed -q
+          "$RUNNER_TEMP/whl-env/bin/python" -m ruff check src tests scripts
       - uses: actions/upload-artifact@v7
         with:
           name: telegram-package
           path: |
             dist/*.whl
             dist/*.tar.gz
-            dist/SHA256SUMS
           if-no-files-found: error
-  # The producer's own claim about a bundle is worth nothing to the consumer.
-  # This job builds a real bundle and hands it to the pinned Core release's own
-  # component_artifact.py, which alone decides whether acquisition would work.
-  delivery-handoff:
-    needs: [changes, package]
-    if: needs.changes.outputs.route == 'full'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      # The wheel comes from this run's own artifact, through the same read scope
-      # the other jobs use to fetch one.
-      actions: read
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.11'
-      - uses: actions/download-artifact@v8
-        with:
-          name: telegram-package
-          path: dist
-      - name: Read the pinned Core source
-        id: core
-        run: |
-          python - <<'PY' >> "$GITHUB_OUTPUT"
-          import json
-          lock = json.load(open("core-lock.json", encoding="utf-8"))
-          assert lock["repository"] == "My-Denia/WuwaTerm"
-          print("repository=" + lock["repository"])
-          print("tag=" + lock["tag"])
-          print("commit=" + lock["source_commit"])
-          PY
-      # The verifier that judges the bundle is the pinned release's own file,
-      # checked out at the commit the lock names. It sits outside the workspace
-      # so the build's source archive stays exactly the checked-out commit.
-      - name: Check out Core at the pinned commit
-        env:
-          CORE_REPOSITORY: ${{ steps.core.outputs.repository }}
-          CORE_TAG: ${{ steps.core.outputs.tag }}
-          CORE_COMMIT: ${{ steps.core.outputs.commit }}
-        run: |
-          git init -q "$RUNNER_TEMP/core-source"
-          git -C "$RUNNER_TEMP/core-source" remote add origin "https://github.com/$CORE_REPOSITORY"
-          git -C "$RUNNER_TEMP/core-source" fetch -q --depth 1 origin "refs/tags/$CORE_TAG"
-          git -C "$RUNNER_TEMP/core-source" checkout -q --detach FETCH_HEAD
-          test "$(git -C "$RUNNER_TEMP/core-source" rev-parse HEAD)" = "$CORE_COMMIT"
-      # `package` verified these exact wheels against the lock before uploading
-      # them, and the builder checks the same digests again while it seals the
-      # bundle, so this job does not pull the same release assets a second time.
-      - uses: actions/download-artifact@v8
-        with:
-          name: core-wheels
-          path: ${{ runner.temp }}/core-wheel
-      - name: Record the Core and Telegram versions this run verifies
-        run: python scripts/ci_binding.py "$GITHUB_SHA" --summary "$GITHUB_STEP_SUMMARY"
-      - name: Build, seal and self-check the delivery bundle
-        run: |
-          core=("$RUNNER_TEMP"/core-wheel/wuwaterm-*.whl)
-          native=("$RUNNER_TEMP"/core-wheel/wuwaterm_text_kernel-*.whl)
-          telegram=(dist/*.whl)
-          test "${#core[@]}" -eq 1 && test "${#native[@]}" -eq 1 && test "${#telegram[@]}" -eq 1
-          # The builder never pulls; the base image digest is recorded in the bundle.
-          docker pull python:3.11-slim
-          python scripts/build_delivery.py --out "$RUNNER_TEMP/delivery" --commit "$GITHUB_SHA" \
-            --core-wheel "${core[0]}" --native-wheel "${native[0]}" --telegram-wheel "${telegram[0]}" --authority local-source \
-            --core-tool "$RUNNER_TEMP/core-source/scripts/component_artifact.py" 9>&-
-      - name: Acquire and verify the sealed bundle with the pinned Core
-        env:
-          CORE_TOOL: ${{ runner.temp }}/core-source/scripts/component_artifact.py
-        run: |
-          mapfile -t attempts < <(find "$RUNNER_TEMP/delivery/attempts" -mindepth 1 -maxdepth 1 -type d)
-          test "${#attempts[@]}" -eq 1
-          mkdir -p "$RUNNER_TEMP/deploy-store/.deployments"
-          python -I -B "$CORE_TOOL" acquire \
-            --bundle "${attempts[0]}/bundle/bundle.json" --root "$RUNNER_TEMP/deploy-store" 9>&- \
-            > "$RUNNER_TEMP/acquire.json"
-          acquisition=$(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["receipt"]["acquisition_id"])' \
-            "$RUNNER_TEMP/acquire.json")
-          python -I -B "$CORE_TOOL" verify \
-            --receipt "$RUNNER_TEMP/deploy-store/.deployments/artifacts/acquisitions/$acquisition.json" 9>&-
   # One check to require, whatever the route was: the layers the route asked
   # for succeeded and the layers it skipped really were skipped. A job moved
   # between routes without updating this matrix fails here instead of passing
   # with a gap, and a cancelled or failed change fails here too.
   ci-gate:
     if: always()
-    needs: [changes, unit, package, delivery-handoff]
+    needs: [changes, unit, package]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

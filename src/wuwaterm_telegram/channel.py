@@ -19,22 +19,12 @@ from telegram import Update
 from telegram.error import BadRequest, RetryAfter, TelegramError, TimedOut
 from telegram.ext import ContextTypes
 
-from wuwaterm.application import (
-    LLMTranslationError,
-    OperationExecutionBudget,
-    TRANSLATION_UNAVAILABLE_NOTICE,
-    count_cjk,
-    count_latin,
-)
-from wuwaterm.logging_utils import redact_id, safe_error_type, safe_text_len
-from wuwaterm.normalize import normalize_prose_text
 
 from .document import Document
 from .channel_checks import check_channel_translation
 from .channel_operations import (
     CHANNEL_OPERATIONS_KEY,
     ChannelOperation,
-    ChannelOperationBudget,
     ChannelOperationKind,
     ChannelOperationRegistry,
     compute_content_key,
@@ -55,10 +45,19 @@ from .core_backend import (
     CoreBackendError,
     HttpCoreBackend,
 )
-from .core_compat import (
+from .limits import OperationExecutionBudget
+from .outcome import (
+    LLMTranslationError,
+    TRANSLATION_UNAVAILABLE_NOTICE,
+)
+from .prose import (
+    count_cjk,
+    count_latin,
+    normalize_prose_text,
     source_to_chinese,
     strip_telegram_wrapper_noise,
 )
+from .redaction import redact_id, safe_error_type, safe_text_len
 from .runtime_keys import (
     CHANNEL_CAPACITY_NOTIFIER_KEY,
     CHANNEL_QUEUE_KEY,
@@ -973,9 +972,7 @@ def _try_abort_superseded_operations(state: "_PostState") -> list[ChannelOperati
     # still runs as a new post and does not yield.
     allowed_kinds: frozenset[ChannelOperationKind] = frozenset({"original", "edit"})
     if any(op.kind == "edit" for op in active_ops):
-        pipeline_plain = strip_telegram_wrapper_noise(
-            state.raw_plain, preserve_source=True
-        )
+        pipeline_plain = strip_telegram_wrapper_noise(state.raw_plain)
         required_calls = Document(pipeline_plain, state.raw_html, None).required_calls
         if _edit_lacks_headroom(state.runtime, required_calls):
             allowed_kinds = frozenset({"original"})
@@ -1236,7 +1233,7 @@ class _PostState:
     pipeline_plain: str = ""
     required_calls: int = 0
     document: Document | None = None
-    op_budget: ChannelOperationBudget | None = None
+    op_budget: OperationExecutionBudget | None = None
 
     @property
     def message_id(self) -> int:
@@ -1505,7 +1502,7 @@ def _classify_post(state: _PostState) -> ChannelPostOutcome | None:
         return ChannelPostOutcome("permanent_skip", "no_text")
     if not state.had_raw_html:
         state.event("received", "no_html_plain_fallback")
-    pipeline_plain = strip_telegram_wrapper_noise(state.plain, preserve_source=True)
+    pipeline_plain = strip_telegram_wrapper_noise(state.plain)
     state.pipeline_plain = pipeline_plain
     # Classification and direction use the folded view released adapters
     # always used: NFKC can turn full-width Latin into ASCII or compatibility
@@ -1545,10 +1542,8 @@ def _plan_operation(state: _PostState) -> None:
         and getattr(http_backend, "_clock", time.monotonic) is not time.monotonic
     ):
         op_clock = http_backend._clock
-    state.op_budget = ChannelOperationBudget(
+    state.op_budget = OperationExecutionBudget(
         max_total_calls=state.required_calls,
-        max_corrective_calls=0,
-        max_corrective_calls_per_segment=0,
         timeout_seconds=_compute_channel_operation_timeout_seconds(
             state.context,
             state.config,
@@ -1797,17 +1792,16 @@ def _translation_failed(
 ) -> ChannelPostOutcome:
     """Classify one failed translation attempt into its post outcome."""
     reason = getattr(exc, "reason", "translation_unavailable")
-    failure_stage = getattr(exc, "failure_stage", None) or "none"
     if reason == "cancelled":
-        return _budget_cancelled(state, mode=failure_stage)
+        return _budget_cancelled(state)
     if reason == "timeout" and state.expired():
         stale_reason = "stale_before_llm" if started_calls == 0 else "stale"
-        state.event("skipped", stale_reason, mode=failure_stage)
+        state.event("skipped", stale_reason)
         return ChannelPostOutcome("expired", stale_reason)
     gated = reason in {"stale_before_llm", "authorization_changed_before_llm"}
     if gated:
-        return state.exit("skipped", reason, "expired", mode=failure_stage)
-    return state.recover("llm", reason, mode=failure_stage)
+        return state.exit("skipped", reason, "expired")
+    return state.recover("llm", reason)
 
 
 def _check_translation(
@@ -2036,13 +2030,10 @@ async def _translate_and_deliver(state: _PostState) -> ChannelPostOutcome:
         return ChannelPostOutcome("retryable_failure", "output_check_blocked")
     if output_check.action == "deliver_with_warning":
         LOGGER.info(
-            "channel_output_check severity=warning rules=%s chat=%s "
-            "incoming_message=%s src_paras=%s tgt_paras=%s",
+            "channel_output_check severity=warning rules=%s chat=%s incoming_message=%s",
             output_check.rule_summary(),
             redact_id(state.chat_id),
             redact_id(state.message_id),
-            output_check.source_paragraphs,
-            output_check.target_paragraphs,
         )
     if not state.authorized():
         return state.exit("skipped", "authorization_changed_before_delivery", "expired")

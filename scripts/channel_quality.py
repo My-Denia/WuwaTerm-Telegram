@@ -219,10 +219,11 @@ def cmd_ingest(args) -> int:
 
 
 async def _translate_like_production(backend, plain: str, html_text: str, to_chinese: bool):
-    from wuwaterm.application import OperationExecutionBudget, LLMTranslationError
     from wuwaterm_telegram.channel import _translate_channel_input
     from wuwaterm_telegram.core_backend import CoreBackendError
     from wuwaterm_telegram.document import Document
+    from wuwaterm_telegram.limits import OperationExecutionBudget
+    from wuwaterm_telegram.outcome import LLMTranslationError
     from wuwaterm_telegram.telegram_html import strip_telegram_html
 
     doc = Document(plain, html_text, to_chinese)
@@ -241,7 +242,7 @@ async def _translate_like_production(backend, plain: str, html_text: str, to_chi
 async def _translate_async(args) -> int:
     _ensure_src()
     _guard_peak(args.allow_peak)
-    from wuwaterm.application import LLMTranslationError
+    from wuwaterm_telegram.outcome import LLMTranslationError
     from wuwaterm_telegram.review_backend import STOP_CODES
 
     posts = _read_jsonl(args.data_dir / "posts.jsonl")

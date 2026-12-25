@@ -2,15 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from html import escape, unescape
 from html.parser import HTMLParser
 import re
 from typing import Callable
-
-from wuwaterm.application import (
-    ProtectedStructure,
-    ProtectedText,
-)
 
 from .telegram_text import TELEGRAM_TEXT_MESSAGE_LIMIT, telegram_text_units
 
@@ -119,6 +115,18 @@ class TelegramHTMLIntegrityError(ValueError):
     """Translated HTML no longer contains the protected source structure."""
 
 
+@dataclass(frozen=True)
+class ProtectedText:
+    """Visible text runs and the markup between them; one more run than markup."""
+
+    visible_segments: tuple[str, ...]
+    structures: tuple[str, ...] = ()
+
+    def render(self) -> str:
+        pairs = zip(self.visible_segments, (*self.structures, ""), strict=True)
+        return "".join(text + markup for text, markup in pairs)
+
+
 def telegram_html_has_tags(html_text: str | None) -> bool:
     """True when ``html_text`` contains at least one HTML tag."""
     return bool(html_text and _HTML_TAG_PRESENT_RE.search(html_text))
@@ -172,13 +180,13 @@ def protect_telegram_html(html_text: str) -> ProtectedText:
     """Keep tags local and send visible text, including decoded entities."""
     normalized = normalize_telegram_html(html_text)
     segments: list[str] = []
-    structures: list[ProtectedStructure] = []
+    structures: list[str] = []
     cursor = 0
     for start, end in _structural_spans(normalized):
         if normalized[start] != "<":
             continue
         segments.append(unescape(normalized[cursor:start]))
-        structures.append(ProtectedStructure(normalized[start:end]))
+        structures.append(normalized[start:end])
         cursor = end
     segments.append(unescape(normalized[cursor:]))
     return ProtectedText(tuple(segments), tuple(structures))

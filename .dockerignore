@@ -1,0 +1,10 @@
+# Only what deploy/Dockerfile reads, so .env and state/ never enter the build context.
+*
+!pyproject.toml
+!requirements.lock
+!README.md
+!LICENSE
+!PROVENANCE.md
+!src
+**/__pycache__
+**/*.egg-info

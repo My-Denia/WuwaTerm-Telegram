@@ -23,13 +23,8 @@ def load_fixture(name: str) -> tuple[dict, dict]:
     return request, response
 
 
-def pair(index: int, source: str, target: str, s0: int, t0: int, *, status=PAIR_READY, hard_cut=False, limit=1800) -> PairInfo:
-    return PairInfo(
-        index=index, status=status, hard_cut=hard_cut,
-        source_start=s0, source_end=s0 + len(source), source_core_start=s0, source_core_end=s0 + len(source),
-        target_start=t0, target_end=t0 + len(target), target_core_start=t0, target_core_end=t0 + len(target),
-        limit=limit,
-    )
+def pair(index: int, source: str, target: str, s0: int, t0: int, *, status=PAIR_READY) -> PairInfo:
+    return PairInfo(index, status, s0, s0 + len(source), t0, t0 + len(target))
 
 
 def wire_response(source: str, target: str, *, find: str, replacement: str | None = "REPL", confidence="high") -> dict:

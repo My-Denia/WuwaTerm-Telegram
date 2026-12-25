@@ -1,8 +1,8 @@
 """Choose the CI layers a change needs from the paths it touches.
 
-`route=docs` skips the suite, the package build and the delivery handoff,
-`route=unit` runs the suite from the source tree, and `route=full` also builds
-the locked package and hands a real bundle to the pinned Core.
+`route=docs` skips the suite and the package build, `route=unit` runs the suite
+from the source tree, and `route=full` also builds the locked package and the
+image.
 
 Only a pull request is routed; a push to main and the reusable run release.yml
 starts always run every layer. A path outside these sets widens the run to
@@ -19,23 +19,18 @@ import sys
 # packaged documents travel inside the wheel, but only as data files.
 DOCS = ("*.md", "docs/**", "assets/**", "LICENSE")
 
-# Packaging inputs and the files that state what this adapter needs from Core:
-# the lock, the resolver inputs, the build and verification scripts, the
-# container context, the workflows, and the Core client, compatibility probe,
-# review boundary and product identity.
-BINDING = (
-    "core-lock.json",
+# Packaging inputs: the resolver inputs, the test-only Core pin, the build and CI
+# scripts, the container context and the workflows.
+PACKAGING = (
     "pyproject.toml",
     "uv.lock",
     "requirements.lock",
     "MANIFEST.in",
+    ".dockerignore",
+    "tests/requirements-core.txt",
     "deploy/**",
     "scripts/**",
     ".github/**",
-    "src/wuwaterm_telegram/core_backend.py",
-    "src/wuwaterm_telegram/core_compat.py",
-    "src/wuwaterm_telegram/operations.py",
-    "src/wuwaterm_telegram/review_backend.py",
 )
 
 # Everything else the suite exercises: the adapter's own logic and its tests.
@@ -68,9 +63,9 @@ def decide(paths: list[str], event: str) -> tuple[str, str]:
         return "full", f"a {event} run is not routed"
     if not paths:
         return "full", "no changed paths to route"
-    binding = [path for path in paths if routed(path, BINDING)]
-    if binding:
-        return "full", "packaging or Core binding: " + ", ".join(sorted(binding)[:5])
+    packaging = [path for path in paths if routed(path, PACKAGING)]
+    if packaging:
+        return "full", "packaging: " + ", ".join(sorted(packaging)[:5])
     rest = [path for path in paths if not routed(path, DOCS)]
     if not rest:
         return "docs", f"{len(paths)} documentation paths"

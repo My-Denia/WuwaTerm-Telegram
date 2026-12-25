@@ -40,7 +40,6 @@ from wuwaterm_telegram.core_backend import (
     CAP_KNOWLEDGE_RETRIEVAL,
     CAP_DOCUMENT,
     CAP_SEMANTIC_REVIEW,
-    CAP_STRUCTURE_CHECK,
     HttpCoreBackend,
     HttpReviewBackend,
 )
@@ -73,7 +72,6 @@ class _SwappableCoreState:
             self.source_commit = "1111111111111111111111111111111111111111"
             self.term_count = 100
             self.capabilities = [
-                CAP_STRUCTURE_CHECK,
                 CAP_DICTIONARY_IDENTITY,
                 CAP_DOCUMENT,
                 CAP_SEMANTIC_REVIEW,
@@ -84,7 +82,6 @@ class _SwappableCoreState:
             self.source_commit = "2222222222222222222222222222222222222222"
             self.term_count = 128
             self.capabilities = [
-                CAP_STRUCTURE_CHECK,
                 CAP_DICTIONARY_IDENTITY,
                 CAP_DOCUMENT,
                 CAP_SEMANTIC_REVIEW,
@@ -373,33 +370,6 @@ def swappable_core_http_server(*, required_token: str | None = None):
                         "dropped_unanchored": 0,
                         "omitted_issues": 0,
                         "truncated_reason": None,
-                    },
-                )
-                return
-
-            if path == "/v1/structure-checks":
-                segments = body.get("segments") or []
-                self._send_json(
-                    200,
-                    {
-                        "request_id": "req-sc-1",
-                        "check_version": "structure-check-v1",
-                        "checks": ["empty_target", "numbers", "placeholders", "paragraphs"],
-                        "segments": [
-                            {
-                                "index": idx,
-                                "segment_id": None,
-                                "findings": [],
-                                "omitted_findings": 0,
-                                "layout": {
-                                    "source_paragraphs": 1,
-                                    "target_paragraphs": 1,
-                                    "source_lines": 1,
-                                    "target_lines": 1,
-                                },
-                            }
-                            for idx, _seg in enumerate(segments)
-                        ],
                     },
                 )
                 return

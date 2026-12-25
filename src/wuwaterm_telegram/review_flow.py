@@ -14,8 +14,8 @@ import inspect
 import logging
 from typing import Awaitable, Callable
 
-from wuwaterm.application import OperationExecutionBudget
 
+from .limits import OperationExecutionBudget
 from .review_backend import (
     STOP_CODES,
     ReviewBackend,
@@ -148,8 +148,6 @@ async def run_review(
     failed_in_a_row = 0
     run_budget = OperationExecutionBudget(
         max_total_calls=len(ready),
-        max_corrective_calls=0,
-        max_corrective_calls_per_segment=0,
     )
     for pair in ready:
         if gate is not None and not await gate():

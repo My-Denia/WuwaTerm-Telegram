@@ -23,7 +23,7 @@ from telegram.ext import (
 )
 
 from bot_fakes import html_with_segments, placeholder_for
-from wuwaterm.logging_utils import REDACTION_SECRET_ENV, redact_id
+from wuwaterm_telegram.redaction import REDACTION_SECRET_ENV, redact_id
 from wuwaterm_telegram.bot import (
     ADMIN_CACHE_KEY,
     CHANNEL_REPLY_INDEX_KEY,
@@ -91,11 +91,10 @@ from wuwaterm_telegram.core_backend import (
     CoreKnowledgeResult,
 )
 from wuwaterm_telegram.channel_runtime import ChannelRuntime
-from wuwaterm.sentence import (
+from wuwaterm.sentence import LLMTranslationError, SentenceTranslator
+from wuwaterm_telegram.outcome import (
     BUDGET_EXHAUSTED_NOTICE,
-    LLMTranslationError,
     TRANSLATION_UNAVAILABLE_NOTICE,
-    SentenceTranslator,
 )
 from wuwaterm_telegram.settings import ChatSettings, ChatSettingsDurabilityError
 from wuwaterm_telegram.telegram_text import telegram_text_units
@@ -1674,6 +1673,27 @@ def test_update_error_handler_logs_redacted_message_id(monkeypatch, caplog):
 
     assert "incoming_message=id:" in caplog.text
     assert "778899" not in caplog.text
+
+
+def test_polling_network_error_is_one_line_and_a_task_error_keeps_frames(caplog):
+    try:
+        raise NetworkError("unreachable")
+    except NetworkError as exc:
+        error = exc
+
+    with caplog.at_level(logging.WARNING, logger="wuwaterm_telegram.bot"):
+        asyncio.run(_log_update_error(None, SimpleNamespace(error=error)))
+
+    assert [record.getMessage() for record in caplog.records] == [
+        "getUpdates failed error_type=NetworkError; retrying"
+    ]
+    caplog.clear()
+
+    with caplog.at_level(logging.ERROR, logger="wuwaterm_telegram.bot"):
+        asyncio.run(_log_update_error(None, SimpleNamespace(error=error, coroutine=object())))
+
+    assert "update processing failed error_type=NetworkError" in caplog.text
+    assert "test_bot.py" in caplog.text
 
 
 def test_update_error_handler_tolerates_missing_error(caplog):
@@ -4540,7 +4560,7 @@ def test_revoke_save_failure_keeps_chat_denied_and_unserved(monkeypatch, sample_
 
 def test_telegram_reply_renders_outcomes_at_the_adapter_seam():
     """Wording, parse mode and the strip fallback live in bot.py, not below."""
-    from wuwaterm.application import KIND_LLM, TranslationOutcome
+    from wuwaterm_telegram.outcome import KIND_LLM, TranslationOutcome
     from wuwaterm_telegram.bot import (
         TranslationReply,
         _telegram_reply,
@@ -5008,10 +5028,10 @@ def test_t2_post_stop_cancels_direct_translating_and_marks_hung_direct_deliverin
     sample_db, tmp_path
 ):
     import time
+    from wuwaterm_telegram.limits import OperationExecutionBudget
     from wuwaterm_telegram.channel_operations import (
         CHANNEL_OPERATIONS_KEY,
         ChannelOperation,
-        ChannelOperationBudget,
     )
     from wuwaterm_telegram.channel_queue import ChannelTaskQueue
     from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
@@ -5035,7 +5055,7 @@ def test_t2_post_stop_cancels_direct_translating_and_marks_hung_direct_deliverin
         update_id=1,
         kind="original",
         content_key="k1",
-        budget=ChannelOperationBudget(max_total_calls=1),
+        budget=OperationExecutionBudget(max_total_calls=1),
         phase="translating",
     )
     del_op = ChannelOperation(
@@ -5044,7 +5064,7 @@ def test_t2_post_stop_cancels_direct_translating_and_marks_hung_direct_deliverin
         update_id=2,
         kind="original",
         content_key="k2",
-        budget=ChannelOperationBudget(max_total_calls=1),
+        budget=OperationExecutionBudget(max_total_calls=1),
         phase="delivering",
     )
     registry.register(tr_op)

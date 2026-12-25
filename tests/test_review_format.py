@@ -49,8 +49,8 @@ def suggestion(effect="none", replacement="new text"):
     return Suggestion(Span(0, 4, "abcd"), replacement, effect)
 
 
-def pair(index=0, status="ready", hard_cut=False, src=(0, 10), tgt=(0, 20)):
-    return PairInfo(index, status, hard_cut, 0, 10, *src, 0, 20, *tgt, 100)
+def pair(index=0, status="ready", src=(0, 10), tgt=(0, 20)):
+    return PairInfo(index, status, *src, *tgt)
 
 
 def report(**kw):
@@ -246,7 +246,7 @@ def test_pair_notes_in_one_notes_block():
             pair(0, "needs_manual_split", src=(0, 1234), tgt=(0, 567)),
             pair(1, "untranslated"),
             pair(2, "unpaired_target"),
-            pair(3, "ready", hard_cut=True),
+            pair(3, "ready"),
         ),
         segments=(SegmentOutcome(3, "complete", dropped_unanchored=2, omitted_issues=3),),
     )
@@ -257,7 +257,6 @@ def test_pair_notes_in_one_notes_block():
     assert "第 1 段原文 1234 字、译文 567 字，无法可靠配对，未审校。请在原文和译文的对应位置各插入空行后重新提交。" in notes
     assert "第 2 段译文为空，未审校" in notes
     assert "译文多出一段（可能为增译），未审校" in notes
-    assert "第 4 段是强制切分，边界附近可能误判" in notes
     assert "另有 2 条疑点因无法定位被丢弃" in notes
     assert "另有 3 条因篇幅未显示" in notes
 

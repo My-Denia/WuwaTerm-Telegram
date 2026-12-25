@@ -11,7 +11,7 @@ requires-python = ">=3.11"
 license = {text = "MIT"}
 authors = [{name = "Peter"}]
 dependencies = [
-  "wuwaterm>=0.32.2,<1.0",
+  "httpx>=0.27,<0.29",
   "python-telegram-bot>=22.7,<23",
 ]
 
@@ -24,12 +24,8 @@ wuwaterm-telegram = "wuwaterm_telegram.cli:main"
 # bundle (GHSA-6q48-6c7w-9gw2 / PYSEC-2026-4320) as a re-lock guard.
 constraint-dependencies = ["certifi>=2026.10.19"]
 
-[tool.uv.sources]
-# Matches the reviewed Core release wheel pinned in core-lock.json.
-wuwaterm = { url = "https://github.com/My-Denia/WuwaTerm/releases/download/v0.33.0/wuwaterm-0.33.0-py3-none-any.whl" }
-
 [tool.setuptools.data-files]
-"share/doc/wuwaterm-telegram" = ["PROVENANCE.md", "docs/artifact-verification.md"]
+"share/doc/wuwaterm-telegram" = ["PROVENANCE.md"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

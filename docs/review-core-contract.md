@@ -1,23 +1,27 @@
 # Core contract: channel auto-translation, `/tr`, and `/review`
 
-This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (minimum `>=0.32.2,<1.0`; pinned to Core `0.33.0`, commit `87446af8`, ADR 0018, 0019, and 0022, `docs/segmentation-v1.md`, `contracts/semantic-review-v1/`). Startup validates the installed Python helpers. The HTTP client requires a Core API URL and uses `/v1/capabilities` to negotiate optional features. Core owns both databases.
+The adapter is a client of the WuwaTerm Core `/v1` HTTP API and installs no Core
+package (the test suite pins one to serve the API). It requires a Core API URL
+and uses `/v1/capabilities` to negotiate optional features. Core owns both
+databases.
 
 ## What the adapter uses
 
 - `POST /v1/semantic-reviews` returns the semantic issues. The adapter creates one
-  run-scoped `OperationExecutionBudget(max_total_calls=len(ready),
-  max_corrective_calls=0, max_corrective_calls_per_segment=0)` in
-  `review_flow.py`, cancels it on authorization abort or task cancellation,
+  run-scoped `OperationExecutionBudget(max_total_calls=len(ready))` (`limits.py`)
+  in `review_flow.py`, cancels it on authorization abort or task cancellation,
   and maps `operation_budget` to `llm_budget_exhausted` and `cancelled` to
   `ReviewAborted`.
 - `semantic-review-v1` is advertised by Core when enabled. Semantic review is experimental and **off by
   default** (`WUWATERM_SEMANTIC_REVIEW_ENABLED`). With the flag off, or no model
   configured, `/review` runs the dictionary track only and says semantic issues
   are not enabled; no model is called and the `/tr` review button is not shown.
-- `wuwaterm.segmentation`: `SEGMENT_LIMIT` and `pair_segments(source, target,
-  limit)`; statuses `ready`, `needs_manual_split`, `untranslated`,
-  `unpaired_target`. A ready pair is re-checked against its limit before any
-  request.
+- Pairing is local (`review_backend.plan_pairs`): paragraphs are grouped up to
+  1,800 characters a side, with statuses `ready`, `needs_manual_split`,
+  `untranslated` and `unpaired_target`. A paragraph over the limit is paired line
+  by line when both sides have the same number of lines and each line fits.
+  Otherwise it is left for the user to split, as are long texts whose paragraph
+  counts differ; nothing is cut inside a line.
 - `POST /v1/reviews` with `review_version="review-v2"` runs the dictionary track.
   `direction` is the language of the translation. The term findings come from
   Core's CJK matcher (`wuwaterm-cjk-matcher-v9` through Core 0.12.0,
@@ -117,9 +121,9 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (minim
   Telegram delivery requires a complete document and a current post version.
   HTML replies (>4,096 UTF-16 units) split into balanced HTML chunks rather
   than stripping all markup, falling back to plain text only when tag
-  validation or Telegram delivery fails. Before delivery, zero-cost
-  `wuwaterm.structural_checks.check_segment_structure` (`structure-check-v1`)
-  verifies numbers, paragraphs, placeholders, and non-empty output. Capacity
+  validation or Telegram delivery fails. Before delivery the bot blocks an empty
+  result and a leaked internal placeholder and logs an extreme truncation
+  (`channel_checks.py`). Capacity
   rejections and transient LLM failures enqueue into a bounded recoverable
   `ChannelTaskQueue` (`channel_queue.py`) with exponential backoff, update-id
   version ordering, and edit superseding. When Core rejects a structurally
@@ -131,25 +135,21 @@ This adapter targets the WuwaTerm Core range declared in `pyproject.toml` (minim
   `<tg-time unix="..." format="...">` (validated Bot API 10.0 format tokens),
   and normalizes PTB 22.8's `<pre><code class="{language}">` to Telegram Bot
   API's `<pre><code class="language-{language}">` on input and delivery.
-- The bot uses the pinned Python helper
-  `strip_telegram_wrapper_noise(value, preserve_source=True)` on plain text.
-  It removes screenshot markers and tidies whitespace at the removal sites,
-  preserving full-width spelling, punctuation and unrelated blank lines.
-  Channel language thresholds and local direction decisions use a normalized
-  copy. Short plain HTTP requests leave automatic direction to Core.
+- The bot strips wrapper markers from plain text itself
+  (`prose.strip_telegram_wrapper_noise`). It removes screenshot markers and
+  leaves every other character as written, including full-width spelling,
+  punctuation and unrelated blank lines; a marker spelled in full-width letters
+  stays. Channel language thresholds and local direction decisions use a
+  normalized copy. Short plain HTTP requests leave automatic direction to Core.
   Dictionary queries trim surrounding whitespace on a separate copy.
   HTML payloads stay untouched so placeholders remain aligned. Line-leading
   comparators (`>50% Energy Regen`) and non-marker hashtags (`#spoilersafe ...`,
   `#剧透警告 今汐`) are preserved.
-- Automatic direction (Core 0.13.0): with no `--to`, Core reads the direction
-  from the normalized user text, and text containing CJK characters goes to
-  Chinese only when its Latin letters outnumber the CJK characters more than
-  four to one (`0.12.0` translated to English whenever any CJK character was
-  present). Wrapper markers left in the text count as Latin letters, so the
-  adapter strips them from the text Core reads (including a formatted
-  message's plain text), and linked-channel posts take their direction from
-  Core's shared resolver through `core_compat.source_to_chinese` (which wraps
-  Core's `_resolve_to_chinese`) instead of forcing a direction here.
+- Automatic direction: Core reads the direction of a request without `--to` from
+  the normalized text. Linked-channel posts apply the same rule locally
+  (`prose.source_to_chinese`): text containing CJK characters goes to Chinese
+  only when its Latin letters outnumber them more than four to one. CJK here
+  means Han ideographs and Hangul.
 
 Telegram `0.5.0` aligns `/tr`, `channel.py`, and `/review` with Core `0.12.0`'s
 `OperationExecutionBudget`, cancellation boundaries, and failure taxonomy while

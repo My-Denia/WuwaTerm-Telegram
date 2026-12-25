@@ -1,52 +1,26 @@
 """Regressions for the Telegram adapter's preserve-source views.
 
-The adapter strips Telegram wrapper furniture once with
-``preserve_source=True`` and sends that source-faithful text to Core. The
-folded NFKC view is only for local decisions: language classification,
-dictionary side, markup direction and long-draft direction.
+The adapter strips Telegram wrapper markers once and sends that
+source-faithful text to Core. The folded NFKC view is only for local decisions:
+language classification, dictionary side, markup direction and long-draft
+direction.
 """
 from __future__ import annotations
 
 import asyncio
-import importlib
 from types import SimpleNamespace
 
 import httpx
-import pytest
 
-from wuwaterm.application import (
+from wuwaterm_telegram import bot as botmod
+from wuwaterm_telegram import channel as channelmod
+from wuwaterm_telegram.bot import TranslationRequest
+from wuwaterm_telegram.core_backend import HttpCoreBackend
+from wuwaterm_telegram.outcome import (
     EMPTY_INPUT_MESSAGE,
     KIND_LLM,
     TranslationOutcome,
 )
-from wuwaterm_telegram import bot as botmod
-from wuwaterm_telegram import channel as channelmod
-from wuwaterm_telegram import core_compat
-from wuwaterm_telegram.bot import TranslationRequest
-from wuwaterm_telegram.core_backend import HttpCoreBackend
-from wuwaterm_telegram.core_compat import CoreCompatibilityError
-
-
-def test_verify_core_compatibility_requires_preserve_source(monkeypatch):
-    normalize = importlib.import_module("wuwaterm.normalize")
-    original = normalize.strip_telegram_wrapper_noise
-
-    def legacy_strip(value, *, keep_paragraphs=False):
-        return original(value)
-
-    monkeypatch.setattr(normalize, "strip_telegram_wrapper_noise", legacy_strip)
-    with pytest.raises(CoreCompatibilityError) as raised:
-        core_compat.verify_core_compatibility()
-    assert "preserve_source" in str(raised.value.__cause__)
-
-
-def test_preserve_source_keeps_the_written_form():
-    assert (
-        core_compat.strip_telegram_wrapper_noise(
-            "[spoiler] 今汐？　ＡＢＣ", preserve_source=True
-        )
-        == "今汐？　ＡＢＣ"
-    )
 
 
 class _RecordingBackend:
