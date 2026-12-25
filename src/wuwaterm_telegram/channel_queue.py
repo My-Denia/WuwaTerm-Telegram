@@ -45,7 +45,7 @@ import tempfile
 import time
 from typing import TYPE_CHECKING, Awaitable, Callable
 
-from wuwaterm.logging_utils import redact_id, safe_error_type
+from .redaction import redact_id, safe_error_type
 
 if TYPE_CHECKING:
     from .document import Document

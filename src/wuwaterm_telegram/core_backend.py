@@ -14,30 +14,23 @@ from urllib.parse import urlparse
 
 import httpx
 
-from wuwaterm import llm_transport
-from wuwaterm.application import (
+from .document import Document
+from .limits import OperationExecutionBudget, current_execution_budget
+from .outcome import (
+    BUDGET_EXHAUSTED_NOTICE,
     KIND_ERROR,
     KIND_LLM,
     LLMTranslationError,
-    OperationExecutionBudget,
     TRANSLATION_ERROR_CODES,
     TRANSLATION_UNAVAILABLE_NOTICE,
     TranslationOutcome,
 )
-from wuwaterm.segmentation import (
-    SEGMENT_LIMIT,
-    pair_segments,
-)
-from wuwaterm.sentence import BUDGET_EXHAUSTED_NOTICE
-from wuwaterm.structural_checks import check_segment_structure
-
-from .document import Document
 from .review_backend import (
     CODE_INTERNAL,
     CODE_UNAVAILABLE,
     ReviewBackendError,
     TermReview,
-    enforce_pair_limits,
+    plan_pairs,
 )
 from .review_model import PairInfo, Span, TermFinding, VERDICT_VERIFIED
 
@@ -648,8 +641,7 @@ def _resolve_execution_budget(
 ) -> OperationExecutionBudget | None:
     if execution_budget is not None:
         return execution_budget
-    active = llm_transport.current_execution_budget()
-    return active if isinstance(active, OperationExecutionBudget) else None
+    return current_execution_budget()
 
 
 def _check_budget_before_call(
@@ -659,15 +651,8 @@ def _check_budget_before_call(
 ) -> None:
     if budget is None:
         return
-    if not consume_slot or getattr(budget, "_in_attempt_depth", 0) > 0:
-        if budget.is_cancelled:
-            raise LLMTranslationError(
-                TRANSLATION_UNAVAILABLE_NOTICE, reason="cancelled"
-            )
-        if budget.deadline_expired():
-            raise LLMTranslationError(
-                TRANSLATION_UNAVAILABLE_NOTICE, reason="timeout"
-            )
+    if not consume_slot or budget.in_attempt:
+        budget.check_not_stopped()
         return
     budget.check_can_continue()
 
@@ -679,7 +664,7 @@ def _budget_call_attempt(
     if budget is None:
         yield
         return
-    if getattr(budget, "_in_attempt_depth", 0) > 0:
+    if budget.in_attempt:
         _check_budget_before_call(budget, consume_slot=False)
         yield
         return
@@ -1601,7 +1586,7 @@ class HttpCoreBackend:
                 TRANSLATION_UNAVAILABLE_NOTICE,
                 error_code=exc.code
                 if isinstance(exc, CoreBackendError)
-                else exc.diagnostic.reason,
+                else exc.reason,
             )
 
     async def translate_document(
@@ -1703,57 +1688,35 @@ class HttpCoreBackend:
     async def check_structure(
         self, segments: Sequence[tuple[str, str]]
     ) -> list[CoreStructureSegmentResult]:
-        if not segments:
-            return []
-        meta = await self.probe_capabilities()
-        if CAP_STRUCTURE_CHECK in meta.capabilities:
-            payload = {
-                "check_version": "structure-check-v1",
-                "segments": [
-                    {"source": source, "target": target}
-                    for source, target in segments
-                ],
-            }
-            try:
-                resp = await self._client.post("/v1/structure-checks", json=payload)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    out: list[CoreStructureSegmentResult] = []
-                    for item in data.get("segments", []):
-                        layout = item.get("layout", {})
-                        out.append(
-                            CoreStructureSegmentResult(
-                                index=int(item.get("index", len(out))),
-                                rule_ids=tuple(
-                                    str(f["rule_id"])
-                                    for f in item.get("findings", [])
-                                    if isinstance(f, Mapping) and "rule_id" in f
-                                ),
-                                source_paragraphs=int(layout.get("source_paragraphs", 0)),
-                                target_paragraphs=int(layout.get("target_paragraphs", 0)),
-                                source_lines=int(layout.get("source_lines", 0)),
-                                target_lines=int(layout.get("target_lines", 0)),
-                            )
-                        )
-                    return out
-            except (httpx.HTTPError, ValueError, KeyError):
-                LOGGER.warning("core HTTP structure-checks failed; falling back locally")
-
-        # Fallback: zero-cost local deterministic structure checks.
-        results: list[CoreStructureSegmentResult] = []
-        for idx, (source, target) in enumerate(segments):
-            report = check_segment_structure(source, target)
-            results.append(
+        """Core's structure findings, or nothing when Core cannot answer."""
+        payload = {
+            "check_version": "structure-check-v1",
+            "segments": [
+                {"source": source, "target": target} for source, target in segments
+            ],
+        }
+        try:
+            meta = await self.probe_capabilities()
+            if CAP_STRUCTURE_CHECK not in meta.capabilities:
+                return []
+            resp = await self._client.post("/v1/structure-checks", json=payload)
+            resp.raise_for_status()
+            return [
                 CoreStructureSegmentResult(
-                    index=idx,
-                    rule_ids=tuple(f.rule_id for f in report.findings),
-                    source_paragraphs=report.layout.source_paragraphs,
-                    target_paragraphs=report.layout.target_paragraphs,
-                    source_lines=report.layout.source_lines,
-                    target_lines=report.layout.target_lines,
+                    index=int(item["index"]),
+                    rule_ids=tuple(str(f["rule_id"]) for f in item["findings"]),
+                    source_paragraphs=int(item["layout"]["source_paragraphs"]),
+                    target_paragraphs=int(item["layout"]["target_paragraphs"]),
+                    source_lines=int(item["layout"]["source_lines"]),
+                    target_lines=int(item["layout"]["target_lines"]),
                 )
+                for item in resp.json()["segments"]
+            ]
+        except (CoreBackendError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            LOGGER.warning(
+                "core structure check unavailable error_type=%s", type(exc).__name__
             )
-        return results
+            return []
 
     async def term_review(
         self, source: str, target: str, direction: str
@@ -1914,24 +1877,7 @@ class HttpReviewBackend:
         return self.semantic_available()
 
     def plan_pairs(self, source: str, target: str) -> list[PairInfo]:
-        pairs = [
-            PairInfo(
-                index=item.index,
-                status=item.status,
-                hard_cut=bool(item.hard_cut),
-                source_start=item.source.start,
-                source_end=item.source.end,
-                source_core_start=item.source.core_start,
-                source_core_end=item.source.core_end,
-                target_start=item.target.start,
-                target_end=item.target.end,
-                target_core_start=item.target.core_start,
-                target_core_end=item.target.core_end,
-                limit=SEGMENT_LIMIT,
-            )
-            for item in pair_segments(source, target, SEGMENT_LIMIT)
-        ]
-        return enforce_pair_limits(pairs)
+        return plan_pairs(source, target)
 
     async def term_review(
         self, source: str, target: str, direction: str

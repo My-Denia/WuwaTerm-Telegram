@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from dataclasses import dataclass
-import hashlib
 from importlib import metadata
 import json
 import os
@@ -14,7 +13,6 @@ import re
 import stat
 import sys
 
-from .core_compat import CoreCompatibilityError, installed_core_version
 from .state_paths import state_paths
 
 
@@ -22,7 +20,6 @@ _KINDS = {
     "chat-settings": ("chat_settings.json", "WUWATERM_SETTINGS_PATH"),
     "channel-replies": ("channel_replies.json", "WUWATERM_CHANNEL_REPLY_INDEX_PATH"),
 }
-_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _REVISION = re.compile(r"[0-9a-f]{40}\Z")
 
 
@@ -30,93 +27,19 @@ class OperationsError(ValueError):
     """The identity or requested state plan cannot be established safely."""
 
 
-def _digest(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def _filename(value: object) -> str:
-    if not isinstance(value, str) or not value or Path(value).name != value or "\\" in value:
-        raise OperationsError("invalid wheel filename")
-    return value
-
-
-def _artifacts(root: Path, core_version: str) -> dict[str, str] | None:
-    lock_path = root / "core-lock.json"
-    wheels = root / "wheels"
-    if not lock_path.exists() and not wheels.exists():
-        return None
-    lock_bytes = lock_path.read_bytes()
-    lock = json.loads(lock_bytes)
-    if (not isinstance(lock, dict) or lock.get("schema") != 2
-            or lock.get("repository") != "My-Denia/WuwaTerm"):
-        raise OperationsError("invalid Core lock")
-    core_sha = lock.get("sha256")
-    core_name = _filename(lock.get("filename"))
-    if not isinstance(core_sha, str) or not _SHA256.fullmatch(core_sha):
-        raise OperationsError("invalid Core wheel digest")
-    listed_core = _filename((wheels / "core.filename").read_text(encoding="ascii").strip())
-    telegram_name = _filename((wheels / "telegram.filename").read_text(encoding="ascii").strip())
-    telegram_sha = (wheels / "telegram.sha256").read_text(encoding="ascii").strip()
-    if not _SHA256.fullmatch(telegram_sha):
-        raise OperationsError("invalid Telegram wheel digest")
-    if (
-        listed_core != core_name
-        or core_name != f"wuwaterm-{core_version}-py3-none-any.whl"
-        or _digest(wheels / core_name) != core_sha
-        or _digest(wheels / telegram_name) != telegram_sha
-        or lock.get("version") != core_version
-    ):
-        raise OperationsError("artifact, installed Core version, or supplied lock mismatch")
-    producer = lock.get("kind")
-    source = lock.get("checkout_sha") if producer == "github-actions-artifact" else (
-        lock.get("source_commit") if producer == "github-release" else None
-    )
-    if not isinstance(source, str) or not _REVISION.fullmatch(source):
-        raise OperationsError("invalid Core source identity in lock")
-    artifacts = {
-        "core_lock_sha256": hashlib.sha256(lock_bytes).hexdigest(),
-        "core_wheel_sha256": core_sha,
-        "telegram_wheel_sha256": telegram_sha,
-        "core_producer_kind": producer,
-        "core_source_revision_claim": source,
-    }
-    # The native kernel wheel is bound only when the image carries its listing;
-    # a listing the lock does not pin is an artifact mismatch, not a detail.
-    native_listing = wheels / "native.filename"
-    if native_listing.exists() or "native_kernel" in lock:
-        if not native_listing.exists():
-            raise OperationsError("missing native kernel listing for pinned native kernel")
-        native = lock.get("native_kernel")
-        if not isinstance(native, dict):
-            raise OperationsError("native kernel listing without a pinned native kernel")
-        native_name = _filename(native.get("filename"))
-        native_sha = native.get("sha256")
-        if not isinstance(native_sha, str) or not _SHA256.fullmatch(native_sha):
-            raise OperationsError("invalid native kernel wheel digest")
-        listed_native = _filename(native_listing.read_text(encoding="ascii").strip())
-        if listed_native != native_name or _digest(wheels / native_name) != native_sha:
-            raise OperationsError("native kernel artifact mismatch")
-        artifacts["native_kernel_wheel_sha256"] = native_sha
-    return artifacts
-
-
 def identity(root: Path = Path("/app")) -> dict[str, object]:
-    """Describe installed versions and available, locally checked build inputs.
+    """Describe the installed version and the revision claimed by the image build.
 
-    A revision passed to the image build is a claim. It is not evidence that
-    the wheel was built from that commit or that a running bot is ready.
+    The revision is whatever the build passed in; it is not evidence that the
+    installed files came from that commit or that a running bot is ready.
     """
-    telegram_version = metadata.version("wuwaterm-telegram")
-    core_version = installed_core_version()
     source_file = root / ".build-revision"
     revision = source_file.read_text(encoding="ascii").strip() if source_file.exists() else ""
     if revision and not _REVISION.fullmatch(revision):
         raise OperationsError("invalid build revision")
     return {
-        "telegram_version": telegram_version,
-        "core_version": core_version,
+        "telegram_version": metadata.version("wuwaterm-telegram"),
         "source_revision_claim": revision or None,
-        "artifacts_matching_supplied_records": _artifacts(root, core_version),
     }
 
 
@@ -435,7 +358,7 @@ def main(argv: list[str] | None = None) -> int:
     except OperationsError as exc:
         print(f"could not determine {args.command}: {exc}", file=sys.stderr)
         return 1
-    except (CoreCompatibilityError, OSError, UnicodeError, ValueError, metadata.PackageNotFoundError) as exc:
+    except (OSError, UnicodeError, ValueError, metadata.PackageNotFoundError) as exc:
         print(f"could not determine {args.command}: {type(exc).__name__}", file=sys.stderr)
         return 1
     print(json.dumps(result, sort_keys=True))

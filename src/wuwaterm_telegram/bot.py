@@ -31,17 +31,6 @@ from telegram.ext import (
     filters,
 )
 
-from wuwaterm.application import (
-    DEFAULT_LLM_MAX_CONCURRENCY,
-    EMPTY_INPUT_MESSAGE,
-    KIND_LLM,
-    LLM_INPUT_CHAR_LIMIT,
-    SlidingWindowRateLimiter as PerChatRateLimiter,
-    TranslationOutcome,
-    input_too_long_message,
-)
-from wuwaterm.logging_utils import redact_id, safe_error_type, safe_text_len
-from wuwaterm.normalize import normalize_prose_text
 
 from .channel import (
     RULE_SKIP_LABELS,
@@ -80,13 +69,19 @@ from .core_backend import (
     redact_core_endpoint,
     resolve_core_mode,
 )
-from .core_compat import (
-    source_to_chinese,
-    strip_telegram_wrapper_noise,
-    verify_core_compatibility,
-)
 from . import poll_health
 from . import review_bot
+from .limits import SlidingWindowRateLimiter as PerChatRateLimiter
+from .outcome import (
+    DEFAULT_LLM_MAX_CONCURRENCY,
+    EMPTY_INPUT_MESSAGE,
+    KIND_LLM,
+    LLM_INPUT_CHAR_LIMIT,
+    TranslationOutcome,
+    input_too_long_message,
+)
+from .prose import normalize_prose_text, source_to_chinese, strip_telegram_wrapper_noise
+from .redaction import redact_id, safe_error_type, safe_text_len
 from .runtime_keys import (
     ADMIN_CACHE_KEY,
     CHANNEL_QUEUE_KEY,
@@ -1427,7 +1422,6 @@ def _fsync_state_parent(path: Path) -> None:
 
 
 def run_bot(db_path: str | Path, token: str | None = None) -> None:
-    verify_core_compatibility()
     logging.basicConfig(
         level=os.getenv("WUWATERM_LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
@@ -2779,7 +2773,7 @@ async def _http_translation_reply(
     progress: _LongTextProgress | None = None,
 ) -> TranslationReply:
     """Serve `/tr` and `/sentence` via an independent Core HTTP service."""
-    prepared = strip_telegram_wrapper_noise(request.text, preserve_source=True)
+    prepared = strip_telegram_wrapper_noise(request.text)
     if not prepared.strip():
         return TranslationReply(EMPTY_INPUT_MESSAGE)
     if len(prepared) > input_limit:
