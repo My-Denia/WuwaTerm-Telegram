@@ -50,6 +50,7 @@ from wuwaterm_telegram.bot import (
     PUBLIC_STATUS_ON,
     PUBLIC_USAGE_NOTICE,
     RATE_LIMITER_KEY,
+    RESULT_LOST_NOTICE,
     REJECT_LIMITER_KEY,
     SENTENCE_USAGE_NOTICE,
     TERM_USAGE_NOTICE,
@@ -1399,6 +1400,80 @@ def test_reply_flood_wait_gives_up_after_one_retry(sample_db):
 
     assert message.replies == []
     assert len(message.reply_kwargs) == 2  # one attempt + one retry
+
+
+def transport_failure(cause: Exception) -> NetworkError:
+    """A `NetworkError` shaped like python-telegram-bot's `raise ... from err`."""
+    error = NetworkError(f"httpx.{type(cause).__name__}: {cause}")
+    error.__cause__ = cause
+    return error
+
+
+def test_a_result_part_that_never_left_is_sent_again(monkeypatch, sample_db):
+    translated = "A" * (TELEGRAM_TEXT_MESSAGE_LIMIT + 17)
+    enable_mock_llm(monkeypatch, [], lambda _locked_text, _locks: translated)
+    update, message = fake_update(
+        reply_raises=lambda _text, _kwargs, attempt: (
+            transport_failure(httpx.ConnectError("refused")) if attempt == 2 else None
+        )
+    )
+
+    asyncio.run(term_command(update, fake_context(sample_db, ["测" * 100])))
+
+    assert "".join(text for text, _ in message.replies) == translated
+    assert len(message.reply_kwargs) == 3  # two parts and one retry of the second
+
+
+def test_a_result_that_may_have_arrived_is_not_sent_again(sample_db):
+    update, message = fake_update(
+        reply_raises=lambda _text, _kwargs, attempt: (
+            transport_failure(httpx.ReadError("read failed")) if attempt == 1 else None
+        )
+    )
+
+    with pytest.raises(NetworkError):
+        asyncio.run(term_command(update, fake_context(sample_db, ["声骸"])))
+
+    assert message.replies == [(RESULT_LOST_NOTICE, None)]
+    assert len(message.reply_kwargs) == 2  # the result once, then the notice
+
+
+def test_a_result_refused_after_the_retry_wait_stays_silent(sample_db):
+    context = fake_context(sample_db, ["声骸"], member_status="member")
+    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
+    settings.set_public(-2001, True)
+
+    def fail_as_public_closes(_text, _kwargs, attempt):
+        settings.set_public(-2001, False)
+        return transport_failure(httpx.ConnectError("refused")) if attempt == 1 else None
+
+    update, message = fake_update(
+        chat_id=-2001, chat_type="supergroup", user_id=42, reply_raises=fail_as_public_closes
+    )
+
+    with pytest.raises(NetworkError):
+        asyncio.run(term_command(update, context))
+
+    assert message.replies == []
+
+
+def test_a_result_withheld_because_the_admin_check_failed_says_so(sample_db):
+    calls = []
+
+    async def admin_then_unreachable(chat_id, user_id):
+        calls.append((chat_id, user_id))
+        if len(calls) > 1:
+            raise NetworkError("blip")
+        return SimpleNamespace(status="administrator")
+
+    update, message = fake_update(chat_id=-2001, chat_type="supergroup", user_id=42)
+    context = fake_context(sample_db, ["声骸"])
+    context.bot.get_chat_member = admin_then_unreachable
+
+    asyncio.run(term_command(update, context))
+
+    assert len(calls) == 3  # the actor pre-check, then the gate and its retry
+    assert message.replies == [(RESULT_LOST_NOTICE, 101)]
 
 
 def test_group_admin_check_retries_transient_failure(monkeypatch, caplog, sample_db):
