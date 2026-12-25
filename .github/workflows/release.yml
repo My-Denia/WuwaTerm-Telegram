@@ -11,113 +11,10 @@ permissions:
 jobs:
   validate:
     uses: ./.github/workflows/ci.yml
-  # One image per tag, built from the tagged commit with the reviewed Core wheel.
-  # The sealed bundle is a build claim for offline verification and acquisition;
-  # nothing is pushed to a registry or deployed here.
-  image-bundle:
-    needs: validate
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.11'
-      - name: Read the pinned Core source
-        id: core
-        run: |
-          python - <<'PY' >> "$GITHUB_OUTPUT"
-          import json
-          lock = json.load(open("core-lock.json", encoding="utf-8"))
-          assert lock["repository"] == "My-Denia/WuwaTerm"
-          print("repository=" + lock["repository"])
-          print("tag=" + lock["tag"])
-          print("commit=" + lock["source_commit"])
-          PY
-      # The bundle is judged by the pinned release's own verifier, checked out at
-      # the commit the lock names and kept outside the workspace so the build's
-      # source archive stays exactly the checked-out tag commit.
-      - name: Check out Core at the pinned commit
-        env:
-          CORE_REPOSITORY: ${{ steps.core.outputs.repository }}
-          CORE_TAG: ${{ steps.core.outputs.tag }}
-          CORE_COMMIT: ${{ steps.core.outputs.commit }}
-        run: |
-          git init -q "$RUNNER_TEMP/core-source"
-          git -C "$RUNNER_TEMP/core-source" remote add origin "https://github.com/$CORE_REPOSITORY"
-          git -C "$RUNNER_TEMP/core-source" fetch -q --depth 1 origin "refs/tags/$CORE_TAG"
-          git -C "$RUNNER_TEMP/core-source" checkout -q --detach FETCH_HEAD
-          test "$(git -C "$RUNNER_TEMP/core-source" rev-parse HEAD)" = "$CORE_COMMIT"
-      - name: Fetch the pinned Core wheel
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: python scripts/fetch_core.py --lock core-lock.json --output-dir artifacts
-      - uses: actions/download-artifact@v8
-        with:
-          name: telegram-package
-          path: dist
-      - name: Build and seal the image bundle
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          (cd dist && sha256sum -c SHA256SUMS)
-          core=(artifacts/wuwaterm-*.whl)
-          native=(artifacts/wuwaterm_text_kernel-*.whl)
-          telegram=(dist/*.whl)
-          test "${#core[@]}" -eq 1 && test "${#native[@]}" -eq 1 && test "${#telegram[@]}" -eq 1
-          # The builder never pulls; the base image digest is recorded in the bundle.
-          docker pull python:3.11-slim
-          python scripts/build_delivery.py --out delivery --commit "$GITHUB_SHA" --tag "$RELEASE_TAG" \
-            --core-wheel "${core[0]}" --native-wheel "${native[0]}" --telegram-wheel "${telegram[0]}" --authority official-ci \
-            --core-tool "$RUNNER_TEMP/core-source/scripts/component_artifact.py" 9>&-
-      # The attempt directory is named after a never-reused ID; publishing must not
-      # depend on it. Stage the four release files under fixed names, plus the inputs
-      # offline verification needs, so the download side reads exactly these paths.
-      - name: Stage the sealed attempt for publication
-        run: |
-          attempts=(delivery/attempts/*/)
-          test "${#attempts[@]}" -eq 1
-          attempt="${attempts[0]}"
-          mkdir -p release-assets
-          cp "$attempt/bundle/bundle.json" "$attempt/bundle/install-probe.json" \
-            "$attempt/bundle/image.oci.tar" "$attempt/inputs/source.tar" release-assets/
-          cp -r "$attempt/inputs/wheels" release-assets/wheels
-          (cd release-assets && sha256sum bundle.json install-probe.json image.oci.tar source.tar > SHA256SUMS)
-          (cd release-assets && sha256sum -c SHA256SUMS)
-      # The download side holds only the six published files. Rebuilding the
-      # attempt layout from them and acquiring it proves the release is
-      # consumable without any internal CI state: no attempt directory, no
-      # wheels artifact, no workspace.
-      - name: Prove the published files acquire with the pinned Core
-        env:
-          CORE_TOOL: ${{ runner.temp }}/core-source/scripts/component_artifact.py
-        run: |
-          attempts=(delivery/attempts/*/)
-          test "${#attempts[@]}" -eq 1
-          attempt_id=$(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["attempt_id"])' \
-            "${attempts[0]}bundle/bundle.json")
-          stage="$RUNNER_TEMP/public-handoff/attempts/$attempt_id"
-          mkdir -p "$stage/bundle" "$stage/inputs/wheels" "$RUNNER_TEMP/public-store/.deployments"
-          cp release-assets/bundle.json release-assets/install-probe.json release-assets/image.oci.tar \
-            "$stage/bundle/"
-          cp release-assets/source.tar "$stage/inputs/"
-          cp dist/*.whl artifacts/*.whl "$stage/inputs/wheels/"
-          python -I -B "$CORE_TOOL" acquire \
-            --bundle "$stage/bundle/bundle.json" --root "$RUNNER_TEMP/public-store" 9>&- \
-            > "$RUNNER_TEMP/public-acquire.json"
-          acquisition=$(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["receipt"]["acquisition_id"])' \
-            "$RUNNER_TEMP/public-acquire.json")
-          python -I -B "$CORE_TOOL" verify \
-            --receipt "$RUNNER_TEMP/public-store/.deployments/artifacts/acquisitions/$acquisition.json" 9>&-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: telegram-image-bundle
-          path: release-assets
-          if-no-files-found: error
+  # One image per tag, built from the tagged commit and published with the
+  # distributions. Nothing is pushed to a registry or deployed here.
   publish:
-    needs: [validate, image-bundle]
+    needs: validate
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -127,45 +24,28 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-      - name: Require stable matching Core and Telegram versions
+      - name: Require the tag to name the project version
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-        run: python scripts/release_preflight.py --lock core-lock.json --tag "$RELEASE_TAG"
+        run: |
+          python - <<'PY'
+          import os, re, tomllib
+          with open("pyproject.toml", "rb") as handle:
+              version = tomllib.load(handle)["project"]["version"]
+          if not re.fullmatch(r"\d+\.\d+\.\d+", version) or os.environ["RELEASE_TAG"] != f"v{version}":
+              raise SystemExit("release tag must match a stable project version")
+          PY
       - uses: actions/download-artifact@v8
         with:
           name: telegram-package
-          path: dist
-      - uses: actions/download-artifact@v8
-        with:
-          name: telegram-image-bundle
-          path: release-assets
-      - name: Verify artifacts and publish
+          path: public
+      # Core's deploy/setup.sh downloads image.oci.tar and SHA256SUMS by these names.
+      - name: Build the image and publish
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          (cd dist && sha256sum -c SHA256SUMS)
-          # The staged bundle keeps the digest it was sealed with, independent of the
-          # attempt ID and of how the artifact was packed.
-          (cd release-assets && sha256sum -c SHA256SUMS)
-          # Exactly the paths the release publishes. Offline verification of the
-          # bundle also needs release-assets/wheels, which stays in the artifact and
-          # is deliberately not published.
-          test -f release-assets/bundle.json
-          test -f release-assets/install-probe.json
-          test -f release-assets/image.oci.tar
-          test -f release-assets/source.tar
-          # One published SHA256SUMS covers every published file, with plain
-          # basenames. Core's deploy/setup.sh greps for " <wheel>$" and feeds that
-          # line to sha256sum -c from the download directory, so the wheel line has
-          # to survive here unchanged.
-          mkdir -p public
-          cp dist/*.whl dist/*.tar.gz release-assets/bundle.json release-assets/install-probe.json \
-            release-assets/image.oci.tar release-assets/source.tar public/
-          (cd public && sha256sum *.whl *.tar.gz bundle.json install-probe.json image.oci.tar source.tar \
-            > SHA256SUMS)
-          (cd public && sha256sum -c SHA256SUMS)
-          test "$(wc -l < public/SHA256SUMS)" -eq 6
-          wheel=$(cd public && ls *.whl)
-          test "$(grep -c "  $wheel\$" public/SHA256SUMS)" -eq 1
+          docker build --build-arg WUWATERM_SOURCE_REVISION="$GITHUB_SHA" -t "wuwaterm-telegram:$RELEASE_TAG" -f deploy/Dockerfile .
+          docker save "wuwaterm-telegram:$RELEASE_TAG" -o public/image.oci.tar
+          (cd public && sha256sum *.whl *.tar.gz image.oci.tar > SHA256SUMS && sha256sum -c SHA256SUMS)
           gh release create "$RELEASE_TAG" --verify-tag --generate-notes public/*

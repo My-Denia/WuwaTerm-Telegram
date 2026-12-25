@@ -1,58 +1,24 @@
-FROM python:3.11-slim
+FROM python:3.11-slim AS build
+WORKDIR /src
+COPY pyproject.toml README.md LICENSE PROVENANCE.md ./
+COPY src ./src
+RUN pip wheel --no-cache-dir --no-deps --wheel-dir /dist .
 
+FROM python:3.11-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 # Chat settings and channel state; mount a persistent volume here (deploy/docker-compose.yml mounts state/).
 ENV WUWATERM_STATE_DIR=/app/state
 WORKDIR /app
-# The reviewed lock is absent from an explicit local-Core context (see below).
-COPY pyproject.toml requirements.lock core-lock.json* ./
-COPY scripts ./scripts
-COPY src/wuwaterm_telegram/core_compat.py ./src/wuwaterm_telegram/core_compat.py
-COPY wheels ./wheels
+COPY requirements.lock ./
+RUN pip install --no-cache-dir --no-deps --require-hashes -r requirements.lock
+RUN --mount=type=bind,from=build,source=/dist,target=/dist \
+    pip install --no-cache-dir --no-deps /dist/*.whl && pip check
 
-# Optional for a build supplied with an offline dependency wheelhouse.
-ARG PIP_NO_INDEX
-ARG PIP_FIND_LINKS
 ARG WUWATERM_SOURCE_REVISION=""
-# Empty: the reviewed core-lock.json decides the Core wheel. Non-empty: an
-# explicit local Core whose bytes must hash to this value; the context then has
-# no lock. Set by scripts/prepare_docker_context.py --local-core-wheel.
-ARG CORE_WHEEL_SHA256=""
-
-# A build-supplied source revision is a claim, not proof tying the wheel to it.
+# A build-supplied source revision is a claim, not proof of what was installed.
 RUN python -c 'import pathlib,re,sys; r=sys.argv[1]; assert not r or re.fullmatch("[0-9a-f]{40}", r), "invalid source revision"; pathlib.Path("/app/.build-revision").write_text(r, encoding="ascii")' "$WUWATERM_SOURCE_REVISION"
 LABEL org.opencontainers.image.revision="$WUWATERM_SOURCE_REVISION"
 
-# The context builder verifies every wheel. Repeat the checks inside the image
-# before pip sees any artifact, then install the wheels and the locked runtime
-# dependency hashes. The native kernel wheel is present whenever the context
-# carries wheels/native.filename: the reviewed lock requires it, an explicit
-# local build may supply it with --local-native-wheel.
-RUN set -eu; \
-    core="$(cat wheels/core.filename)"; telegram="$(cat wheels/telegram.filename)"; \
-    telegram_sha="$(cat wheels/telegram.sha256)"; \
-    native=""; test ! -f wheels/native.filename || native="$(cat wheels/native.filename)"; \
-    if [ -n "$CORE_WHEEL_SHA256" ]; then \
-      { test ! -e core-lock.json || { echo "a local Core build must not carry core-lock.json" >&2; exit 1; }; }; \
-      set -- --local-core-wheel "wheels/$core" --local-core-sha256 "$CORE_WHEEL_SHA256" \
-        --telegram "wheels/$telegram" --telegram-sha256 "$telegram_sha"; \
-      test -z "$native" || set -- "$@" --local-native-wheel "wheels/$native" --local-native-sha256 "$(cat wheels/native.sha256)"; \
-    else \
-      set -- --lock core-lock.json --core "wheels/$core" \
-        --telegram "wheels/$telegram" --telegram-sha256 "$telegram_sha"; \
-      test -z "$native" || set -- "$@" --native "wheels/$native"; \
-    fi; \
-    python scripts/install_verified.py "$@"; \
-    python -m pip check; \
-    { [ -z "$native" ] || python -c 'from wuwaterm.native_kernel import native_kernel_available; assert native_kernel_available()'; }
-
-# Keep this the last RUN: it may only add the report, so a consumer can prove from
-# the image layers that nothing it describes changed afterwards. The probe itself
-# was copied above (/app/scripts/install_probe.py), in an earlier layer.
-RUN python -I -B scripts/install_probe.py --product telegram \
-    --dist wuwaterm --dist wuwaterm-telegram \
-    --out /usr/local/share/wuwaterm/install-probe.json
-
 ENTRYPOINT ["wuwaterm-telegram"]
-# Core's component verifier requires this legacy state migration anchor.
+# --db only locates state files left beside a database by older releases.
 CMD ["--db", "/app/data/terms.db"]
