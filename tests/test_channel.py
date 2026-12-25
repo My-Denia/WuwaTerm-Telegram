@@ -545,8 +545,9 @@ def _capture_llm(monkeypatch, *, answer=None):
 
 
 def test_channel_plain_post_strips_wrapper_markers_before_translation(
-    monkeypatch, sample_db
+    monkeypatch, sample_db, caplog
 ):
+    caplog.set_level(logging.INFO, logger="wuwaterm_telegram.channel")
     seen = _capture_llm(monkeypatch)
     update, message = channel_update(
         text="[Wuthering Waves 3.7]\n[spoiler]\n> 今汐登场", text_html="", message_id=4030
@@ -561,6 +562,15 @@ def test_channel_plain_post_strips_wrapper_markers_before_translation(
     assert "spoiler" not in locked_text.casefold()
     assert not locked_text.lstrip().startswith(">")
     assert "Wuthering Waves" not in message.replies[0][0]
+    assert "wrapper_marker_left" not in caplog.text
+
+    # Full-width letters are no longer recognised; the log says one stayed in.
+    update, _ = channel_update(
+        text="［ｓｐｏｉｌｅｒ］\n今汐登场", text_html="", message_id=4031
+    )
+    asyncio.run(channel_post_handler(update, context))
+
+    assert caplog.text.count("wrapper_marker_left") == 1
 
 
 def test_mixed_language_posts_follow_the_shared_core_direction(

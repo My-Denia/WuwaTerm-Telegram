@@ -163,13 +163,15 @@ def test_no_input_shows_usage_and_costs_nothing(tmp_path):
     assert context.application.bot_data[RATE_LIMITER_KEY].allow(CHAT)  # slot untouched
 
 
-def test_manual_split_explains_and_sends_no_request(tmp_path):
+def test_manual_split_explains_and_sends_no_request(tmp_path, caplog):
+    caplog.set_level("INFO", logger=review_bot.LOGGER.name)
     backend = FakeBackend()
     context, _, _ = make_context(tmp_path, backend)
     message = command(context, "/review 甲\n\n乙\n---\nonly one block")
     body = "\n".join(texts(message))
     assert backend.calls == [] and "无法可靠配对" in body and "插入空行" in body
     assert "未检查" in body  # nothing was checked, so no "all clear" is implied
+    assert "review asked for blank lines" in caplog.text
 
 
 def test_same_content_twice_points_to_the_first_result_without_a_second_call(tmp_path):
