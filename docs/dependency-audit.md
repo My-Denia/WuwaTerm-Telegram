@@ -4,25 +4,20 @@
 bot container installs carries a critical or high advisory.
 
 `uv.lock` and its exported `requirements.lock` pin the PyPI runtime dependency
-graph with SHA-256 hashes, `core-lock.json` pins the Core wheel's SHA-256, and
-`deploy/Dockerfile` installs both wheels and `requirements.lock` via
-`scripts/install_verified.py` (`--no-deps` and `--require-hashes`). The audited
-object is the exact pinned runtime set the bot container installs.
+graph with SHA-256 hashes. `deploy/Dockerfile` installs `requirements.lock` with
+`--no-deps` and `--require-hashes` and then the project's own wheel. The audited
+object is that pinned runtime set.
 
 ## What it audits
 
-The job obtains the same two wheels the release flow uses — the pinned Core
-wheel through the lock, the Telegram wheel from `python -m build` — and installs
-them through `scripts/install_verified.py`, the installer CI and the image use.
-It then runs `pip check`, freezes the environment, and drops the two `wuwaterm`
-distributions from the freeze. Those are local wheels rather than PyPI
-releases, and `pip freeze` writes them as `<name> @ file://...`, which would
-also put a local path into the uploaded report. What remains is the runtime
-set; at the time of writing it is eight pinned packages.
+The job installs `requirements.lock` the same way, runs `pip check` and freezes
+the environment. The project itself is not part of the set; at the time of
+writing the set is eight pinned packages. The test-only Core pin in
+`tests/requirements-core.txt` is not installed into the image and is not audited.
 
 A green audit over a short or empty list is the failure this gate exists to
-prevent, so the input is checked before it is trusted: fewer than four pins, no
-`python-telegram-bot`, or a `wuwaterm` line in the set fails the run.
+prevent, so the input is checked before it is trusted: fewer than four pins or
+no `python-telegram-bot` fails the run.
 
 `pip-audit`, pinned to `2.10.1`, reads the frozen pins with `--no-deps` from its
 own environment, so its own dependencies never join the set being audited.
@@ -49,10 +44,9 @@ and do not fail the run.
 
 ## When it runs
 
-Every push to `main`; a pull request that changes one of the resolver, lock, or
-gate inputs (`pyproject.toml`, `requirements.lock`, `core-lock.json`,
-`scripts/install_verified.py`, `scripts/verify_wheels.py`, `scripts/fetch_core.py`,
-`scripts/core_lock.py`, `scripts/check_dependency_advisories.py`,
+Every push to `main`; a pull request that changes one of the resolver or gate
+inputs (`pyproject.toml`, `requirements.lock`,
+`scripts/check_dependency_advisories.py`,
 `tests/test_dependency_advisories.py`, or the workflow itself); the weekly
 schedule, Tuesdays 03:41 UTC; and manual dispatch. Advisories are published
 against versions that never change, so a week without a commit can still turn
@@ -79,33 +73,20 @@ once a week for the schedule, and gate the release flow — which reuses `ci.yml
 
 ## Running it locally
 
-From a clean checkout, these mirror the workflow's steps. The build tool gets
-its own venv so a managed system Python is enough; the venv paths and `status`
-stand in for the runner's `$RUNNER_TEMP` and `$PIP_AUDIT_STATUS`.
+These mirror the workflow's steps. The venv paths and `status` stand in for the
+runner's `$RUNNER_TEMP` and `$PIP_AUDIT_STATUS`.
 
 ```bash
 set -euo pipefail
 
-python scripts/fetch_core.py --lock core-lock.json --output-dir artifacts
-
-python -m venv .audit-build
-.audit-build/bin/python -m pip install --disable-pip-version-check build
-.audit-build/bin/python -m build
-
 python -m venv .audit-runtime
-core=(artifacts/*.whl); telegram=(dist/*.whl)
-sha=$(sha256sum "${telegram[0]}" | cut -d' ' -f1)
-.audit-runtime/bin/python scripts/install_verified.py \
-  --lock core-lock.json --core "${core[0]}" \
-  --telegram "${telegram[0]}" --telegram-sha256 "$sha"
+.audit-runtime/bin/python -m pip install --disable-pip-version-check --no-deps --require-hashes -r requirements.lock
 .audit-runtime/bin/python -m pip check
-.audit-runtime/bin/python -m pip freeze > installed.txt
-grep -v '^wuwaterm' installed.txt > runtime-set.txt
+.audit-runtime/bin/python -m pip freeze > runtime-set.txt
 count=$(grep -c '==' runtime-set.txt || true)
 echo "resolved ${count} pinned packages"
 test "$count" -ge 4
 grep -q '^python-telegram-bot==' runtime-set.txt
-! grep -q '^wuwaterm' runtime-set.txt
 
 python -m venv .audit-tool
 .audit-tool/bin/python -m pip install --disable-pip-version-check 'pip-audit==2.10.1'
@@ -115,17 +96,15 @@ status=0
 python scripts/check_dependency_advisories.py pip-audit.json --audit-exit "$status"
 ```
 
-A leftover `build/` directory from an earlier local build shadows the module,
-so start from a clean checkout or remove it before the build step.
-`installed.txt`, `runtime-set.txt`, `pip-audit.json` and the three venvs are
-not ignored by git; remove them when done.
+`runtime-set.txt`, `pip-audit.json` and the two venvs are not ignored by git;
+remove them when done.
 
 ## Reading a failure
 
 The job is `resolved runtime dependencies (critical/high)`. Each blocking
 advisory gets an annotation naming the package, the advisory ID and the fix
-version. The run keeps `dependency-audit-report-<run_attempt>` — `pip-audit.json`,
-`runtime-set.txt` and `installed.txt` — on success and on failure, so the report
+version. The run keeps `dependency-audit-report-<run_attempt>` — `pip-audit.json`
+and `runtime-set.txt` — on success and on failure, so the report
 is the evidence for both outcomes. The attempt number is in the name because an
 artifact name must be unique within a run: without it, re-running a failed job
 after the advisory was fixed would fail on the upload instead of reporting the

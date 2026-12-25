@@ -6,14 +6,9 @@ from bisect import bisect_left
 from itertools import accumulate
 from typing import Any
 
-from wuwaterm.application import (
-    KIND_LLM,
-    LLM_INPUT_CHAR_LIMIT,
-    ProtectedText,
-    TranslationOutcome,
-)
-
+from .outcome import KIND_LLM, LLM_INPUT_CHAR_LIMIT, TranslationOutcome
 from .telegram_html import (
+    ProtectedText,
     TelegramHTMLIntegrityError,
     protect_telegram_html,
     restore_telegram_html,
@@ -48,8 +43,7 @@ class Document:
         if self.markup:
             offsets = accumulate(map(len, self.markup.visible_segments))
             body["structures"] = [
-                dict(at=at, hint=item.visible_context[:32])
-                for at, item in zip(offsets, self.markup.structures)
+                dict(at=at, hint="") for at, _ in zip(offsets, self.markup.structures)
             ]
             body["fallback_to_plain"] = True
         elif dictionary:
@@ -131,13 +125,9 @@ class Document:
                 if end == len(self.source)
                 else bisect_left(offsets, end, lo=1, hi=len(offsets) - 1) - 1
             )
-            if not validate_telegram_html(
-                "".join(t.original for t in structures[:left])
-            ):
+            if not validate_telegram_html("".join(structures[:left])):
                 raise TelegramHTMLIntegrityError("format crosses plain fallback")
-            if not validate_telegram_html(
-                "".join(t.original for t in structures[left:right])
-            ):
+            if not validate_telegram_html("".join(structures[left:right])):
                 raise TelegramHTMLIntegrityError("unbalanced plain fallback")
             plain = (
                 self.source[start : segment["core_start"]]

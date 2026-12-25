@@ -36,9 +36,9 @@ from telegram.ext import (
     ContextTypes,
 )
 
-from wuwaterm.logging_utils import redact_id
 
 from .channel import send_with_flood_retry
+from .redaction import redact_id
 from .review_backend import ReviewBackend, infer_direction
 from .review_flow import MAX_REVIEW_PAIRS, ReviewAborted, run_review
 from .review_format import format_issue_card, format_report, summary_line

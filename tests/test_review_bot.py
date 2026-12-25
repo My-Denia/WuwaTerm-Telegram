@@ -344,12 +344,12 @@ def test_replying_to_a_tr_result_reviews_it_and_an_unknown_reply_explains(tmp_pa
 
 
 def test_translation_reply_carries_the_plain_text_for_llm_results_only():
-    from wuwaterm.application import KIND_EXACT, KIND_LLM, TranslationOutcome
+    from wuwaterm_telegram.outcome import KIND_LLM, TranslationOutcome
 
     llm = _telegram_reply(TranslationOutcome(kind=KIND_LLM, text="Hello", dictionary_miss=True))
     assert llm.review_target == "Hello" and llm.review_direction == "en"
     assert llm.text == "Hello"  # a dictionary miss never leaks into the sent text
-    exact = _telegram_reply(TranslationOutcome(kind=KIND_EXACT, text="Echo"))
+    exact = _telegram_reply(TranslationOutcome(kind="exact", text="Echo"))
     assert exact.review_target is None
 
 

@@ -121,20 +121,14 @@ class TermFinding:
 
 @dataclass(frozen=True)
 class PairInfo:
-    """One pair from segmentation-v1. Regions carry their core range."""
+    """One reviewed pair: the text each side covers, without surrounding space."""
 
     index: int
     status: str
-    hard_cut: bool
-    source_start: int
-    source_end: int
     source_core_start: int
     source_core_end: int
-    target_start: int
-    target_end: int
     target_core_start: int
     target_core_end: int
-    limit: int
 
     @property
     def source_len(self) -> int:
@@ -177,10 +171,6 @@ class ReviewReport:
     @property
     def unpaired_target_pairs(self) -> tuple[PairInfo, ...]:
         return tuple(p for p in self.pairs if p.status == PAIR_UNPAIRED_TARGET)
-
-    @property
-    def hard_cut_pairs(self) -> tuple[PairInfo, ...]:
-        return tuple(p for p in self.pairs if p.hard_cut and p.status == PAIR_READY)
 
     @property
     def conflicts(self) -> tuple[TermFinding, ...]:

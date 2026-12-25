@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """Fail the locked-dependency audit when an advisory is critical or high.
 
-`uv.lock` and its exported `requirements.lock` pin the runtime PyPI dependencies,
-`core-lock.json` pins the Core wheel's SHA-256, and `deploy/Dockerfile` installs
-both wheels and `requirements.lock` through `scripts/install_verified.py` with
-`--no-deps` and `--require-hashes`. The workflow installs
-that exact set as the image does, freezes it, and hands the pinned list to
-pip-audit.
+`uv.lock` and its exported `requirements.lock` pin the runtime PyPI
+dependencies, and `deploy/Dockerfile` installs `requirements.lock` with
+`--no-deps` and `--require-hashes`. The workflow installs that exact set as the
+image does, freezes it, and hands the pinned list to pip-audit.
 
 `pip-audit` names the advisory and the version that fixes it. It does not report
 severity, so "fail on high and critical, report the rest" needs a second source.

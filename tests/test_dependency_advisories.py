@@ -271,12 +271,11 @@ def test_the_audited_input_is_the_locked_runtime_set():
     """The workflow installs locked pins, freezes, then audits."""
     text = WORKFLOW.read_text()
 
-    assert "requirements.lock" in text
-    assert "scripts/install_verified.py" in text
+    assert "--require-hashes -r requirements.lock" in text
     assert "pip freeze" in text
     assert "--no-deps" in text
     assert "pip-audit==2.10.1" in text
-    for trigger in ("pyproject.toml", "requirements.lock", "core-lock.json", "dependency-audit.yml"):
+    for trigger in ("pyproject.toml", "requirements.lock", "dependency-audit.yml"):
         assert trigger in text
     assert "cron:" in text
     assert "workflow_dispatch:" in text

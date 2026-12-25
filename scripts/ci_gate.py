@@ -12,9 +12,9 @@ import argparse
 import json
 
 EXPECTED = {
-    "docs": {"changes": "success", "unit": "skipped", "package": "skipped", "delivery-handoff": "skipped"},
-    "unit": {"changes": "success", "unit": "success", "package": "skipped", "delivery-handoff": "skipped"},
-    "full": {"changes": "success", "unit": "skipped", "package": "success", "delivery-handoff": "success"},
+    "docs": {"changes": "success", "unit": "skipped", "package": "skipped"},
+    "unit": {"changes": "success", "unit": "success", "package": "skipped"},
+    "full": {"changes": "success", "unit": "skipped", "package": "success"},
 }
 
 

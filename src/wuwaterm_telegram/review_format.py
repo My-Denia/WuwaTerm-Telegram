@@ -349,8 +349,6 @@ def _note_lines(report: ReviewReport) -> list[str]:
         if p.status == PAIR_UNPAIRED_TARGET
     ]
     capped(extra, len(extra) - _MAX_NOTES_PER_KIND)
-    cut = [f"第 {p.index + 1} 段是强制切分，边界附近可能误判" for p in report.hard_cut_pairs]
-    capped(cut, len(cut) - _MAX_NOTES_PER_KIND)
     dropped = sum(s.dropped_unanchored for s in report.segments)
     if dropped > 0:
         lines.append(f"另有 {dropped} 条疑点因无法定位被丢弃")

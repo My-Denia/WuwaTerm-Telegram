@@ -14,7 +14,7 @@ import secrets
 import time
 from typing import Callable, Literal
 
-from wuwaterm.application import OperationExecutionBudget
+from .limits import OperationExecutionBudget
 
 
 CHANNEL_OPERATIONS_KEY = "wuwaterm_channel_operations"
@@ -36,25 +36,6 @@ def compute_content_key(plain: str, html_text: str | None) -> str:
         separators=(",", ":"),
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
-
-
-@dataclass
-class ChannelOperationBudget(OperationExecutionBudget):
-    """``OperationExecutionBudget`` that fires cancel callbacks strictly once.
-
-    Core's native ``add_cancel_callback`` (present since Core 0.17.0)
-    owns registration and dispatch; this subclass only guards
-    ``cancel`` so a second cancel does not re-invoke the callbacks.
-    """
-
-    @property
-    def cancel_callback_count(self) -> int:
-        return len(getattr(self, "_cancel_callbacks", ()))
-
-    def cancel(self, reason: str | None = None) -> None:
-        if self.is_cancelled:
-            return
-        super().cancel(reason)
 
 
 @dataclass
