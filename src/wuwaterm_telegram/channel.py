@@ -688,10 +688,12 @@ def is_presend_network_error(exc: TelegramError) -> bool:
     `BadRequest` is a `NetworkError` subclass in 22.8 and is excluded: Telegram
     answered. PTB raises every `httpx` timeout, `ConnectTimeout` included, as
     `TimedOut`, so the cause chain (chained with `from`) decides for those too.
+    `__context__` is not followed: an error that was merely being handled says
+    nothing about whether this send left.
     """
     if not isinstance(exc, NetworkError) or isinstance(exc, (BadRequest, Forbidden)):
         return False
-    current = exc.__cause__ if exc.__cause__ is not None else exc.__context__
+    current = exc.__cause__
     for _ in range(8):  # a real chain is one or two links; bound it anyway
         if current is None:
             return False
@@ -699,30 +701,38 @@ def is_presend_network_error(exc: TelegramError) -> bool:
             return True
         if isinstance(current, httpx.HTTPError):
             return False  # an httpx failure that may have reached Telegram
-        current = current.__cause__ if current.__cause__ is not None else current.__context__
+        current = current.__cause__
     return False
 
 
 async def send_with_presend_retry(send_callable, *, retry_gate):
-    """Run one send; a connection that never opened is retried once.
+    """Send one result message: at most one flood wait and one pre-send retry.
 
-    Only a failure `is_presend_network_error` accepts is retried: anything else
-    may have reached Telegram, and retrying would post the same text twice.
-    ``retry_gate`` (sync or async) re-checks volatile policy after the wait; a
-    closed gate re-raises the original error into the caller's failure handling.
+    `send_with_flood_retry` handles RetryAfter. Inside it, a failure
+    `is_presend_network_error` accepts is retried once; anything else may have
+    reached Telegram, and retrying would post the same text twice.
+    ``retry_gate`` (sync or async) re-checks volatile policy after either wait;
+    a closed gate re-raises the original error into the caller's handling.
     """
-    try:
+    retried = False
+
+    async def send():
+        nonlocal retried
+        try:
+            return await send_callable()
+        except TelegramError as exc:
+            if retried or not is_presend_network_error(exc):
+                raise
+            retried = True
+            await asyncio.sleep(TRANSIENT_RETRY_DELAY)
+            allowed = retry_gate()
+            if inspect.isawaitable(allowed):
+                allowed = await allowed
+            if not allowed:
+                raise
         return await send_callable()
-    except TelegramError as exc:
-        if not is_presend_network_error(exc):
-            raise
-        await asyncio.sleep(TRANSIENT_RETRY_DELAY)
-        allowed = retry_gate()
-        if inspect.isawaitable(allowed):
-            allowed = await allowed
-        if not allowed:
-            raise
-    return await send_callable()
+
+    return await send_with_flood_retry(send, retry_gate=retry_gate)
 
 
 async def _send_guarded(

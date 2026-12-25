@@ -981,6 +981,27 @@ def test_a_review_held_by_an_unreachable_admin_check_says_so_and_is_kept(tmp_pat
     assert len(backend.calls) == 1
 
 
+def test_a_held_report_is_not_sent_to_a_requester_demoted_since(tmp_path):
+    backend = FakeBackend()
+    context, _, _ = make_context(tmp_path, backend)
+    status, down, calls = ["administrator"], [True], []
+
+    async def get_chat_member(chat_id, user_id):
+        calls.append(user_id)
+        if backend.calls and down[0]:
+            raise NetworkError("blip")
+        return SimpleNamespace(status=status[0])
+
+    context.bot.get_chat_member = get_chat_member
+    group = dict(user_id=77, chat_type="supergroup")
+    command(context, PAIR_BODY, **group)  # held: the admin check cannot run
+    status[0], down[0] = "member", False
+    before = len(calls)
+    again = command(context, PAIR_BODY, **group)  # the actor check is still cached
+
+    assert again.sent == [] and len(calls) > before
+
+
 def shared_pointer_setup(tmp_path):
     """A first member's result is in the chat; a second member submits the pair."""
     backend = FakeBackend(

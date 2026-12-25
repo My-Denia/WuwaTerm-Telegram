@@ -971,19 +971,22 @@ async def _reply_result(
     """Deliver a command's gated result, or say that it may not have arrived.
 
     The notice never repeats the result: after a network failure Telegram may
-    already have it.
+    already have it. A refusal during a retry wait stays silent.
     """
+    # A flood-wait or a retry can outlive a /revoke or /public off.
+    gate = DeliveryGate(update, context)
     try:
         return await reply_to_user(
             update,
             text,
             parse_mode=parse_mode,
-            # A flood-wait or a retry can outlive a /revoke or /public off.
-            retry_gate=lambda: _passes_delivery_gate(update, context),
+            retry_gate=gate,
             reply_markup=reply_markup,
         )
-    except NetworkError as exc:
-        if not isinstance(exc, BadRequest):  # a BadRequest is Telegram's answer
+    except TelegramError as exc:
+        # A BadRequest is Telegram's answer, not a lost send.
+        lost = isinstance(exc, NetworkError) and not isinstance(exc, BadRequest)
+        if gate.allowed is None or (gate.allowed and lost):
             await _say_result_lost(update, context)
         raise
 
@@ -1055,14 +1058,12 @@ async def _send_reply_chunk(
         kwargs["reply_to_message_id"] = reply_to_message_id
 
     def send():
-        return send_with_flood_retry(
-            lambda: message.reply_text(text, **kwargs), retry_gate=retry_gate
-        )
+        return message.reply_text(text, **kwargs)
 
     # A gated send carries a result and gets one pre-send retry; a notice
     # (no gate) is said once.
     if retry_gate is None:
-        return await send()
+        return await send_with_flood_retry(send)
     return await send_with_presend_retry(send, retry_gate=retry_gate)
 
 
@@ -3004,6 +3005,21 @@ async def _passes_delivery_gate(
         return False
     config: BotConfig = context.application.bot_data[CONFIG_KEY]
     return _is_owner(update, config)
+
+
+class DeliveryGate:
+    """The delivery gate for one result, keeping its last answer in ``allowed``.
+
+    What follows a failed send reads that answer instead of asking again.
+    """
+
+    def __init__(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        self._update, self._context = update, context
+        self.allowed: bool | None = True
+
+    async def __call__(self) -> bool | None:
+        self.allowed = await _passes_delivery_gate(self._update, self._context)
+        return self.allowed
 
 
 async def _is_group_admin(

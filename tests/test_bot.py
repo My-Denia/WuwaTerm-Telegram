@@ -1438,6 +1438,25 @@ def test_a_result_that_may_have_arrived_is_not_sent_again(sample_db):
     assert len(message.reply_kwargs) == 2  # the result once, then the notice
 
 
+def test_a_result_refused_after_the_retry_wait_stays_silent(sample_db):
+    context = fake_context(sample_db, ["声骸"], member_status="member")
+    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
+    settings.set_public(-2001, True)
+
+    def fail_as_public_closes(_text, _kwargs, attempt):
+        settings.set_public(-2001, False)
+        return transport_failure(httpx.ConnectError("refused")) if attempt == 1 else None
+
+    update, message = fake_update(
+        chat_id=-2001, chat_type="supergroup", user_id=42, reply_raises=fail_as_public_closes
+    )
+
+    with pytest.raises(NetworkError):
+        asyncio.run(term_command(update, context))
+
+    assert message.replies == []
+
+
 def test_a_result_withheld_because_the_admin_check_failed_says_so(sample_db):
     calls = []
 

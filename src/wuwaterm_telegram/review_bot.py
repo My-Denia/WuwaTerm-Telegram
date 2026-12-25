@@ -495,14 +495,7 @@ async def _run_and_deliver(
 ) -> None:
     b = _b()
     store, backend = _store(context), _backend(context)
-
-    unreachable = False  # the last admin check could not reach Telegram
-
-    async def gate() -> bool:
-        nonlocal unreachable
-        allowed = await b._passes_delivery_gate(update, context)
-        unreachable = allowed is None
-        return bool(allowed)
+    gate = b.DeliveryGate(update, context)
 
     chat = update.effective_chat
     if chat is not None:
@@ -516,7 +509,7 @@ async def _run_and_deliver(
         )
     except ReviewAborted:
         store.fail(job)
-        if unreachable:
+        if gate.allowed is None:
             LOGGER.info("review stopped: admin check unavailable chat=%s", redact_id(job.chat_id))
             await b._say_result_lost(update, context)
         else:
@@ -532,16 +525,6 @@ async def _run_and_deliver(
             await b.reply_to_user(update, FAILED_NOTICE)
         finally:
             await _release_waiters(context, job)
-        return
-    if not await gate():
-        if unreachable:  # keep the report: the same submission sends it, no model call
-            store.finish(job, report)
-            LOGGER.info("review result held: admin check unavailable chat=%s", redact_id(job.chat_id))
-            await b._say_result_lost(update, context)
-        else:
-            store.fail(job)
-            LOGGER.info("review result skipped: authorization changed chat=%s", redact_id(job.chat_id))
-        await _release_waiters(context, job)
         return
     store.finish(job, report)
     try:
@@ -693,19 +676,14 @@ async def _point_to_shared_result(
     sent_ids: list[int] = []
     message = update.effective_message
     target_id = source.result_message_ids[0] if source.result_message_ids else None
+    gate = b.DeliveryGate(update, context)
 
-    async def gate() -> bool:
-        return await b._passes_delivery_gate(update, context)
-
-    async def send_pointer():
-        return await send_with_flood_retry(
-            lambda: message.reply_text(
-                text,
-                reply_to_message_id=target_id,
-                allow_sending_without_reply=False,
-                reply_markup=markup,
-            ),
-            retry_gate=gate,
+    def send_pointer():
+        return message.reply_text(
+            text,
+            reply_to_message_id=target_id,
+            allow_sending_without_reply=False,
+            reply_markup=markup,
         )
 
     if message is not None and target_id is not None:
@@ -770,8 +748,9 @@ async def _notice_failed_delivery(
 ) -> None:
     """Tell the requester the result did not arrive, with a resend button.
 
-    Silent when `gate` no longer passes: a revoked or disallowed chat gets no
-    new message. The notice is best-effort and never retried, and the job stays
+    Silent when `gate` refuses: a revoked or disallowed chat gets no new
+    message. A check that could not run still gets the notice, which carries no
+    report. The notice is best-effort and never retried, and the job stays
     undelivered so the button and the next identical submission both send the
     stored report without a model call.
     """
@@ -781,7 +760,9 @@ async def _notice_failed_delivery(
         type(exc).__name__,
     )
     job.delivered = False
-    if not await gate():
+    # Ask again only after a yes: it may have been withdrawn during a slow failure.
+    allowed = await gate() if gate.allowed else gate.allowed
+    if allowed is False:
         return
     await _best_effort(
         update,
@@ -830,9 +811,17 @@ async def _send_result(
     b = _b()
     report = job.report
     assert report is not None
-
-    async def gate() -> bool:
-        return await b._passes_delivery_gate(update, context)
+    gate = b.DeliveryGate(update, context)
+    # The actor check may be a cached one and the report may have waited, so ask
+    # live before any of it leaves.
+    if not await gate():
+        if gate.allowed is None:  # keep the report: asking again sends it
+            LOGGER.info("review result held: admin check unavailable chat=%s", redact_id(job.chat_id))
+            await b._say_result_lost(update, context)
+        else:
+            _store(context).fail(job)
+            LOGGER.info("review result skipped: authorization changed chat=%s", redact_id(job.chat_id))
+        return False
 
     messages = format_report(report, footer=RESULT_HINT)
     markup = summary_keyboard(job)
@@ -977,7 +966,6 @@ async def _resend_result(
     update: Update, context: ContextTypes.DEFAULT_TYPE, job: ReviewJob
 ) -> None:
     """Send a finished job's stored result again, without another review."""
-    b = _b()
     query = update.callback_query
     if job.delivering or job.delivered:
         if query is not None:
@@ -985,10 +973,6 @@ async def _resend_result(
         return
     try:
         with _delivering(job):
-            if not await b._passes_delivery_gate(update, context):
-                if query is not None:
-                    await query.answer(DENIED_TOAST, show_alert=True)
-                return
             if query is not None:
                 await query.answer()
             await _send_result(update, context, job)
