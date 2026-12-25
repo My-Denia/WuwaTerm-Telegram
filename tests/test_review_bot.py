@@ -1488,3 +1488,95 @@ def test_user_id_none_never_collides_across_jobs_last_or_callbacks(tmp_path, mon
     assert offer is not None
     denied_tr = press(context, f"rv:{offer.record.id}:g", tr_msg, user_id=None, **group)
     assert denied_tr.answers == [(review_bot.NOT_OWNER_TOAST, True)]
+
+
+def admins_except(context, down):
+    """Everyone is a group admin; the lookup for a user in `down` cannot reach Telegram."""
+
+    async def get_chat_member(chat_id, user_id):
+        if user_id in down:
+            raise NetworkError("blip")
+        return SimpleNamespace(status="administrator")
+
+    context.bot.get_chat_member = get_chat_member
+
+
+def test_a_waiter_whose_admin_check_cannot_run_is_told_and_gets_no_report(tmp_path):
+    backend, context, store = waiting_setup(tmp_path)
+    context.application.bot_data[CHAT_SETTINGS_KEY].set_public(CHAT, False)
+    down: set[int] = set()
+    admins_except(context, down)
+    group = dict(chat_type="supergroup")
+
+    async def scenario():
+        first = Msg(20, SHARED)
+        task = asyncio.create_task(
+            review_bot.review_command(update_for(first, user_id=77, **group), context)
+        )
+        await asyncio.wait_for(backend.started.wait(), 5)
+        _, waiting = await queue_waiter(context, store, user_id=88, message_id=21, group=group)
+        down.add(88)
+        backend.release.set()
+        await task
+        return waiting
+
+    waiting = asyncio.run(scenario())
+    assert texts(waiting) == [review_bot.WAITER_NOTICE, RESULT_LOST_NOTICE]
+    down.clear()
+    again = command(context, SHARED, user_id=88, message_id=22, **group)
+    assert "刚审校过" in "\n".join(texts(again)) and len(backend.calls) == 1
+
+
+def test_a_missing_pointer_target_with_no_admin_check_is_not_silent(tmp_path):
+    backend, context, _, first, group = shared_pointer_setup(tmp_path)
+    context.application.bot_data[CHAT_SETTINGS_KEY].set_public(CHAT, False)
+    down: set[int] = set()
+    admins_except(context, down)
+
+    class TargetGone(Msg):
+        def maybe_fail(self, attempt):
+            if attempt == 1:
+                down.add(88)
+                raise BadRequest("Message to be replied not found")
+
+    message = TargetGone(21, PAIR_BODY)
+    asyncio.run(review_bot.review_command(update_for(message, user_id=88, **group), context))
+    assert texts(message) == [RESULT_LOST_NOTICE]
+    down.clear()
+    again = command(context, PAIR_BODY, user_id=88, message_id=22, **group)
+    assert "语义疑点（实验性" in "\n".join(texts(again)) and len(backend.calls) == 1
+
+
+@pytest.mark.parametrize("trouble", ["admin_check", "send"])
+def test_a_revised_translation_that_does_not_arrive_is_reported(tmp_path, trouble):
+    backend = FakeBackend(
+        answer=lambda s, t: wire_response(s, t, find="wrong", replacement="right")
+    )
+    context, store, _ = make_context(tmp_path, backend)
+    lookups_left: list[int] = []
+
+    async def get_chat_member(chat_id, user_id):
+        if lookups_left:
+            if lookups_left[0] == 0:
+                raise NetworkError("blip")
+            lookups_left[0] -= 1
+        return SimpleNamespace(status="administrator")
+
+    context.bot.get_chat_member = get_chat_member
+    group = dict(user_id=77, chat_type="supergroup")
+    command(context, "/review 甲乙\n---\nthis is wrong now", **group)
+    job = newest_done(store)
+    keyboard = Msg(job.result_message_ids[-1], "summary")
+    press(context, f"rv:{job.id}:a:1", keyboard, **group)
+
+    if trouble == "admin_check":
+        lookups_left.append(1)  # the button's own check passes, the delivery check cannot run
+        press(context, f"rv:{job.id}:f", keyboard, **group)
+    else:
+        keyboard.fail_times = 2  # the send and its one retry never leave
+        with pytest.raises(NetworkError):  # still reaches the error log
+            press(context, f"rv:{job.id}:f", keyboard, **group)
+    assert texts(keyboard) == [RESULT_LOST_NOTICE]
+    lookups_left.clear()
+    press(context, f"rv:{job.id}:f", keyboard, **group)
+    assert "this is right now" in keyboard.sent[-1][0]
