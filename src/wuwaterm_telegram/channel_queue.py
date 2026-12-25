@@ -5,7 +5,8 @@ Explicit single-enum task/delivery state machine:
                                          -> delivery_unknown (never auto-resent)
                            -> pending    (cancel during translating, or backoff retry)
             -> failed / expired          (terminal task states)
-    delivering -> pending                (explicit 429 RetryAfter when no prior chunk is unknown)
+    delivering -> pending                (429 RetryAfter, or a connection that never opened,
+                                          when no prior chunk is unknown)
 
 Write-ahead delivery durability & crash recovery:
 - When disk persistence is enabled, ``_persist()`` returns ``bool`` and

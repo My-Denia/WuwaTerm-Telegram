@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from telegram.error import BadRequest, RetryAfter, TelegramError
+from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
 
 from bot_fakes import html_with_segments, placeholder_for
 from wuwaterm_telegram.redaction import REDACTION_SECRET_ENV, redact_id
@@ -495,6 +495,93 @@ def test_channel_tag_loss_uses_bounded_recovery(monkeypatch, sample_db, recovers
     assert context.bot.sent_messages == ([(-2001, good)] if recovers else [])
     assert queue.get(-2001, message.message_id) is None
     assert queue.stats().failed == (0 if recovers else 1)
+
+
+def _failed_send(cause: Exception) -> NetworkError:
+    """A `NetworkError` shaped like python-telegram-bot's `raise ... from err`."""
+    error = NetworkError(f"httpx.{type(cause).__name__}: {cause}")
+    error.__cause__ = cause
+    return error
+
+
+def _queued_app(context):
+    from wuwaterm_telegram.channel import execute_queued_channel_task
+    from wuwaterm_telegram.channel_queue import ChannelTaskQueue
+    from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
+
+    app = context.application
+    app.bot = context.bot
+    queue = ChannelTaskQueue(base_backoff_seconds=0)
+    app.bot_data[CHANNEL_QUEUE_KEY] = queue
+
+    async def replay(task):
+        return await execute_queued_channel_task(app, task)
+
+    return queue, replay
+
+
+@pytest.mark.parametrize(
+    ("cause", "never_left"),
+    [(httpx.ConnectError("refused"), True), (httpx.ReadError("reset"), False)],
+)
+def test_only_a_post_that_never_left_is_queued_again(monkeypatch, sample_db, cause, never_left):
+    from wuwaterm_telegram.channel import _handle_channel_post
+
+    enable_mock_llm(monkeypatch, [], lambda _text, _locks: "translated")
+    update, message = channel_update(text=CN_TEXT)
+    context = make_context(sample_db)
+    queue, replay = _queued_app(context)
+    index = context.application.bot_data[CHANNEL_REPLY_INDEX_KEY]
+
+    async def failing_reply(*_args, **_kwargs):
+        raise _failed_send(cause)
+
+    message.reply_text = failing_reply
+
+    async def run():
+        outcome = await _handle_channel_post(update, context)
+        assert [row["outcome"] for row in index.missed_posts()] == ["delivery"]
+        assert queue.has_delivery_unknown(-2001, message.message_id) is not never_left
+        assert (queue.get(-2001, message.message_id) is not None) is never_left
+        assert await queue.process_once(replay) is never_left
+        return outcome
+
+    outcome = asyncio.run(run())
+    assert outcome.kind == ("retryable_failure" if never_left else "uncertain_delivery")
+    assert context.bot.sent_messages == ([(-2001, "translated")] if never_left else [])
+    assert len(index.missed_posts()) == (0 if never_left else 1)
+
+
+def test_a_retry_after_a_later_part_never_left_does_not_repeat_the_first(monkeypatch, sample_db):
+    from wuwaterm_telegram.channel import _handle_channel_post
+
+    translated = "A" * (TELEGRAM_TEXT_MESSAGE_LIMIT + 17)
+    enable_mock_llm(monkeypatch, [], lambda _text, _locks: translated)
+    update, message = channel_update(text=CN_TEXT)
+    context = make_context(sample_db)
+    queue, replay = _queued_app(context)
+    send = message.reply_text
+
+    async def second_part_never_leaves(text, **kwargs):
+        if message.replies:
+            raise _failed_send(httpx.ConnectError("refused"))
+        return await send(text, **kwargs)
+
+    message.reply_text = second_part_never_leaves
+
+    async def run():
+        await _handle_channel_post(update, context)
+        assert await queue.process_once(replay)
+
+    asyncio.run(run())
+    first, second = message.replies[0][0], context.bot.sent_messages[0][1]
+    assert first + second == translated and len(message.replies) == 1
+    assert len(context.bot.sent_messages) == 1
+    # The first part is edited in place under its own id, not posted again.
+    assert [(text, reply_id) for text, _, _, reply_id in context.bot.edits] == [
+        (first, message.message_id + 1000)
+    ]
+    assert not queue.has_delivery_unknown(-2001, message.message_id)
 
 
 def test_channel_no_html_falls_back_to_plain_pipeline(monkeypatch, sample_db, caplog):
