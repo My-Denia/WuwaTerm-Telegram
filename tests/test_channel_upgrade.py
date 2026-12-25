@@ -1993,139 +1993,6 @@ def test_t2_waiting_edit_and_supersede_respect_unknown_tombstone(
     assert "待恢复的编辑正文SECRET" not in storage.read_text(encoding="utf-8")
 
 
-def test_t2_legacy_in_flight_conversion_and_v070_backward_compatibility(tmp_path):
-    import json
-    import subprocess
-    import sys
-
-    now = 3000.0
-    reply_path = tmp_path / "channel_replies.json"
-    queue_path = tmp_path / "channel_queue.json"
-
-    # Prepare reply index:
-    # - 6501: no reply (legacy in_flight -> DELIVERY_UNKNOWN)
-    # - 6502: partial reply 1/2 (legacy in_flight -> DELIVERY_UNKNOWN)
-    # - 6503: complete reply [9503] for original post (legacy in_flight -> COMPLETED)
-    # - 6504: complete old reply [9504], but legacy in_flight is_edit=True -> DELIVERY_UNKNOWN
-    reply_index = ChannelReplyIndex(
-        ttl_seconds=86400.0, storage_path=reply_path, clock=lambda: now
-    )
-    reply_index.remember_many(-2001, 6502, (9502,), complete=False, expected_chunks=2, now=now)
-    reply_index.remember_many(-2001, 6503, (9503,), complete=True, expected_chunks=1, now=now)
-    reply_index.remember_many(-2001, 6504, (9504,), complete=True, expected_chunks=1, now=now)
-
-    # Confirm reply index disk schema stays unchanged (version 1).
-    from wuwaterm_telegram.channel_reply_schema import (
-        CHANNEL_REPLY_INDEX_VERSION,
-        parse_channel_reply_payload,
-    )
-
-    reply_raw = json.loads(reply_path.read_text(encoding="utf-8"))
-    assert reply_raw["version"] == CHANNEL_REPLY_INDEX_VERSION == 1
-    parsed = parse_channel_reply_payload(reply_raw)
-    assert parsed.malformed is False and len(parsed.entries) == 3
-
-    def _legacy_task(msg_id: int, state: str, *, is_edit: bool = False) -> dict:
-        return {
-            "task_id": f"-2001:{msg_id}:1",
-            "chat_id": -2001,
-            "message_id": msg_id,
-            "chat_type": "supergroup",
-            "plain": f"BODY_{msg_id}",
-            "html": None,
-            "is_edit": is_edit,
-            "update_id": msg_id,
-            "message_date_ts": now,
-            "length_limit": 4096,
-            "state": state,
-            "attempts": 1,
-            "created_at": now,
-            "updated_at": now,
-            "next_attempt_at": now,
-            "expires_at": now + 3600.0,
-            "last_reason": "timeout",
-        }
-
-    queue_path.write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "tasks": [
-                    _legacy_task(6500, "pending"),
-                    _legacy_task(6501, "in_flight"),
-                    _legacy_task(6502, "in_flight"),
-                    _legacy_task(6503, "in_flight"),
-                    _legacy_task(6504, "in_flight", is_edit=True),
-                ],
-                "supersede": [],
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    reloaded = ChannelTaskQueue(
-        post_max_age_seconds=86400.0,
-        storage_path=queue_path,
-        reply_index=reply_index,
-        clock=lambda: now + 1.0,
-    )
-    assert reloaded.get(-2001, 6500) is not None
-    assert reloaded.get(-2001, 6500).state == ChannelTaskState.PENDING
-    assert reloaded.has_delivery_unknown(-2001, 6501) is True
-    assert reloaded.has_delivery_unknown(-2001, 6502) is True
-    assert reloaded.has_delivery_unknown(-2001, 6503) is False
-    assert reloaded.stats().completed == 1
-    assert reloaded.has_delivery_unknown(-2001, 6504) is True
-    assert reloaded.get(-2001, 6501) is None
-    assert reloaded.get(-2001, 6502) is None
-    assert reloaded.get(-2001, 6503) is None
-    assert reloaded.get(-2001, 6504) is None
-    # Unknown records stripped all post bodies on disk.
-    on_disk_text = queue_path.read_text(encoding="utf-8")
-    assert "BODY_6500" in on_disk_text
-    for stripped_id in (6501, 6502, 6503, 6504):
-        assert f"BODY_{stripped_id}" not in on_disk_text
-
-    # Verify actual v0.7.0 channel_queue.py reads the new file: keeps pending 6500,
-    # ignores deliveries, and never replays 6501/6502/6504 from queue!
-    repo_root = os.path.dirname(os.path.dirname(__file__))
-    git_show = subprocess.run(
-        ["git", "show", "v0.7.0:src/wuwaterm_telegram/channel_queue.py"],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if git_show.returncode == 0 and "class ChannelTaskQueue" in git_show.stdout:
-        v070_file = tmp_path / "v070_channel_queue.py"
-        v070_file.write_text(git_show.stdout, encoding="utf-8")
-        probe_script = (
-            "import importlib.util, json, sys\n"
-            "spec = importlib.util.spec_from_file_location('v070_cq', sys.argv[1])\n"
-            "mod = importlib.util.module_from_spec(spec)\n"
-            "sys.modules['v070_cq'] = mod\n"
-            "spec.loader.exec_module(mod)\n"
-            "q = mod.ChannelTaskQueue(storage_path=sys.argv[2], post_max_age_seconds=86400.0, clock=lambda: 3002.0)\n"
-            "keys = sorted(list(q._tasks.keys()))\n"
-            "print(json.dumps({'keys': keys, 'pending': q.stats().pending}))\n"
-        )
-        proc = subprocess.run(
-            [sys.executable, "-c", probe_script, str(v070_file), str(queue_path)],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        result = json.loads(proc.stdout.strip())
-        assert result["keys"] == [[-2001, 6500]]
-        assert result["pending"] == 1
-    else:
-        # Shallow CI clone fallback: verify exact v0.7.0 schema contract directly.
-        disk_payload = json.loads(queue_path.read_text(encoding="utf-8"))
-        assert disk_payload["version"] == 1
-        assert [t["message_id"] for t in disk_payload["tasks"]] == [6500]
-        assert {d["message_id"] for d in disk_payload["deliveries"]} == {6501, 6502, 6504}
-
-
 def test_t2_shutdown_cancels_translating_and_grace_waits_delivering(tmp_path):
     from wuwaterm_telegram.channel_queue import DEFAULT_SHUTDOWN_DELIVERY_GRACE_SECONDS
 
@@ -2684,14 +2551,12 @@ def test_t2_active_delivering_never_pruned_and_blocks_supersede_promotion(tmp_pa
     assert promoted.update_id == 21
 
 
-def test_t2_delivering_supersede_isolated_from_v070_top_level_supersede(tmp_path):
+def test_t2_edit_buffered_during_delivery_is_blocked_or_promoted_after_restart(tmp_path):
     import json
-    import subprocess
-    import sys
 
     now = [4000.0]
-    queue_path = tmp_path / "v070_supersede_isolation.json"
-    reply_path = tmp_path / "v070_replies.json"
+    queue_path = tmp_path / "buffered_edits.json"
+    reply_path = tmp_path / "buffered_replies.json"
     queue = ChannelTaskQueue(
         max_size=8,
         ttl_seconds=3600.0,
@@ -2772,51 +2637,15 @@ def test_t2_delivering_supersede_isolated_from_v070_top_level_supersede(tmp_path
         initial_delay_seconds=0.0,
     )
 
-    # Disk contract: 6710 (in deliveries) MUST NOT appear in top-level `supersede`!
     original_payload = queue_path.read_text(encoding="utf-8")
     disk = json.loads(original_payload)
     assert disk["version"] == 1
     assert [item["message_id"] for item in disk["deliveries"]] == [6710]
-    assert [item["message_id"] for item in disk["supersede"]] == [6711]
-    assert [item["message_id"] for item in disk["delivery_supersede"]] == [6710]
+    assert sorted(item["message_id"] for item in disk["supersede"]) == [6710, 6711]
+    assert "delivery_supersede" not in disk
 
-    # Real v0.7.0 loader MUST NOT replay 6710 or its buffered edit, while keeping 6711!
-    repo_root = os.path.dirname(os.path.dirname(__file__))
-    git_show = subprocess.run(
-        ["git", "show", "v0.7.0:src/wuwaterm_telegram/channel_queue.py"],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if git_show.returncode == 0 and "class ChannelTaskQueue" in git_show.stdout:
-        v070_copy = tmp_path / "v070_reload.json"
-        v070_copy.write_text(original_payload, encoding="utf-8")
-        v070_file = tmp_path / "v070_cq_supersede.py"
-        v070_file.write_text(git_show.stdout, encoding="utf-8")
-        probe = (
-            "import importlib.util, json, sys\n"
-            "spec = importlib.util.spec_from_file_location('v070_cq2', sys.argv[1])\n"
-            "mod = importlib.util.module_from_spec(spec)\n"
-            "sys.modules['v070_cq2'] = mod\n"
-            "spec.loader.exec_module(mod)\n"
-            "q = mod.ChannelTaskQueue(storage_path=sys.argv[2], post_max_age_seconds=86400.0, clock=lambda: 4002.0)\n"
-            "keys = sorted(list(q._tasks.keys()))\n"
-            "updates = {k[1]: t.update_id for k, t in q._tasks.items()}\n"
-            "print(json.dumps({'keys': keys, 'updates': updates}))\n"
-        )
-        proc = subprocess.run(
-            [sys.executable, "-c", probe, str(v070_file), str(v070_copy)],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        res = json.loads(proc.stdout.strip())
-        assert res["keys"] == [[-2001, 6711]]
-        assert res["updates"] == {"6711": 201}
-
-    # New version recovery without complete reply -> 6710 becomes DELIVERY_UNKNOWN
-    # and its delivery_supersede edit is blocked & wiped (never auto-sent).
+    # Recovery without a complete reply -> 6710 becomes DELIVERY_UNKNOWN
+    # and its buffered edit is blocked & wiped (never auto-sent).
     copy_unknown = tmp_path / "reload_unknown.json"
     copy_unknown.write_text(original_payload, encoding="utf-8")
     reloaded_unknown = ChannelTaskQueue(
@@ -2830,8 +2659,8 @@ def test_t2_delivering_supersede_isolated_from_v070_top_level_supersede(tmp_path
     assert reloaded_unknown.get(-2001, 6711).update_id == 201
     assert "POST_6710_BUFFERED_EDIT" not in copy_unknown.read_text(encoding="utf-8")
 
-    # New version recovery WITH complete reply in reply_index -> 6710 original
-    # reconciles to COMPLETED, so its delivery_supersede edit safely promotes!
+    # Recovery WITH a complete reply in reply_index -> 6710 original
+    # reconciles to COMPLETED, so its buffered edit safely promotes!
     reply_index = ChannelReplyIndex(
         ttl_seconds=86400.0, storage_path=reply_path, clock=lambda: now[0]
     )
@@ -2852,6 +2681,20 @@ def test_t2_delivering_supersede_isolated_from_v070_top_level_supersede(tmp_path
     assert promoted_edit is not None
     assert promoted_edit.is_edit is True
     assert promoted_edit.update_id == 101
+
+    # 0.19.1 wrote that edit under `delivery_supersede`; an upgrade keeps it.
+    old = json.loads(original_payload)
+    old["delivery_supersede"] = [r for r in old["supersede"] if r["message_id"] == 6710]
+    old["supersede"] = [r for r in old["supersede"] if r["message_id"] != 6710]
+    copy_old = tmp_path / "reload_0_19_1.json"
+    copy_old.write_text(json.dumps(old), encoding="utf-8")
+    reloaded_old = ChannelTaskQueue(
+        post_max_age_seconds=86400.0,
+        storage_path=copy_old,
+        reply_index=reply_index,
+        clock=lambda: now[0] + 1.0,
+    )
+    assert reloaded_old.get(-2001, 6710).update_id == 101
 
 
 @pytest.mark.parametrize(
@@ -3067,25 +2910,6 @@ def _valid_delivery_row(
             "persistence_invalid_tasks",
         ),
         (
-            "legacy_in_flight_missing_chat_id",
-            lambda: {
-                "version": 1,
-                "tasks": [
-                    _valid_task_row(6900, "pending"),
-                    {k: v for k, v in _valid_task_row(6901, "in_flight").items() if k != "chat_id"},
-                ],
-            },
-            "persistence_invalid_tasks",
-        ),
-        (
-            "legacy_in_flight_bad_expires_at",
-            lambda: {
-                "version": 1,
-                "tasks": [{**_valid_task_row(6901, "in_flight"), "expires_at": "bad"}],
-            },
-            "persistence_invalid_tasks",
-        ),
-        (
             "supersede_terminal_completed",
             lambda: {
                 "version": 1,
@@ -3172,16 +2996,6 @@ def _valid_delivery_row(
             "persistence_invalid_tasks",
         ),
         (
-            "legacy_in_flight_missing_is_edit",
-            lambda: {
-                "version": 1,
-                "tasks": [
-                    {k: v for k, v in _valid_task_row(6901, "in_flight").items() if k != "is_edit"}
-                ],
-            },
-            "persistence_invalid_tasks",
-        ),
-        (
             "supersede_missing_is_edit",
             lambda: {
                 "version": 1,
@@ -3253,7 +3067,7 @@ def _valid_delivery_row(
         ),
     ],
 )
-def test_t2_corrupt_task_in_flight_and_supersede_rows_fail_closed(
+def test_t2_corrupt_task_and_supersede_rows_fail_closed(
     tmp_path, case_name, payload_factory, expected_error
 ):
     import json
