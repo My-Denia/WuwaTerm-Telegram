@@ -18,9 +18,10 @@ databases.
   are not enabled; no model is called and the `/tr` review button is not shown.
 - Pairing is local (`review_backend.plan_pairs`): paragraphs are grouped up to
   1,800 characters a side, with statuses `ready`, `needs_manual_split`,
-  `untranslated` and `unpaired_target`. A paragraph over the limit, or long texts
-  whose paragraph counts differ, are left for the user to split; nothing is cut
-  inside a paragraph.
+  `untranslated` and `unpaired_target`. A paragraph over the limit is paired line
+  by line when both sides have the same number of lines and each line fits.
+  Otherwise it is left for the user to split, as are long texts whose paragraph
+  counts differ; nothing is cut inside a line.
 - `POST /v1/reviews` with `review_version="review-v2"` runs the dictionary track.
   `direction` is the language of the translation. The term findings come from
   Core's CJK matcher (`wuwaterm-cjk-matcher-v9` through Core 0.12.0,

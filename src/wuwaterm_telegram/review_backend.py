@@ -24,6 +24,8 @@ PAIR_LIMIT = 1800
 _PARAGRAPH_RE = re.compile(
     r"\S(?:.*\S)?(?:[^\S\n]*\n[^\S\n]*\S(?:.*\S)?)*"
 )
+# One non-empty line, without surrounding space.
+_LINE_RE = re.compile(r"\S(?:.*\S)?")
 # Error codes from Core that end the whole review rather than one segment.
 STOP_CODES = frozenset({"rate_limited", "llm_budget_exhausted"})
 CODE_UNAVAILABLE = "llm_unavailable"
@@ -77,9 +79,10 @@ def infer_direction(target: str) -> str:
 def plan_pairs(source: str, target: str) -> list[PairInfo]:
     """Pair two texts by paragraph, grouped up to ``PAIR_LIMIT`` characters a side.
 
-    Offsets cover the written text without the blank space around it. Long texts
-    whose paragraphs do not match, and a paragraph longer than the limit, are
-    left for the user to split.
+    Offsets cover the written text without the blank space around it. A
+    paragraph over the limit is paired line by line when both sides have the same
+    number of lines and each fits. Otherwise it is left for the user to split, as
+    are long texts whose paragraphs do not match.
     """
     left = [match.span() for match in _PARAGRAPH_RE.finditer(source)]
     right = [match.span() for match in _PARAGRAPH_RE.finditer(target)]
@@ -98,8 +101,19 @@ def plan_pairs(source: str, target: str) -> list[PairInfo]:
         return [PairInfo(0, PAIR_READY, *whole)]
     if len(left) != len(right):
         return [PairInfo(0, PAIR_NEEDS_MANUAL_SPLIT, *whole)]
-    groups: list[tuple[int, int, int, int]] = []
+    units: list[tuple[int, int, int, int]] = []
     for (a, b), (c, d) in zip(left, right):
+        if not fits(a, b, c, d):
+            source_lines = [line.span() for line in _LINE_RE.finditer(source, a, b)]
+            target_lines = [line.span() for line in _LINE_RE.finditer(target, c, d)]
+            if len(source_lines) == len(target_lines):
+                lines = [(*s, *t) for s, t in zip(source_lines, target_lines)]
+                if all(fits(*line) for line in lines):
+                    units.extend(lines)
+                    continue
+        units.append((a, b, c, d))
+    groups: list[tuple[int, int, int, int]] = []
+    for a, b, c, d in units:
         if groups and fits(groups[-1][0], b, groups[-1][2], d):
             groups[-1] = (groups[-1][0], b, groups[-1][2], d)
         else:
