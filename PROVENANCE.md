@@ -17,6 +17,7 @@ The Telegram adapter was extracted and adapted from `My-Denia/WuwaTerm` commit `
 | `deploy/env.example` | `deploy/env.example` (Telegram-only adaptation) | `5224de7c7d6b79b6ed37a47f99796ea84bbc7716` |
 | `LICENSE` | `LICENSE` | `5664cf89870e1a70fbfe1e55095f1585c792e15e` |
 
+When the bot stopped installing Core, the few pieces it used from the `v0.33.0` package were adapted into `src/wuwaterm_telegram/outcome.py` (result types and notices), `limits.py` (rate limiter and operation budget), `prose.py` (normalization, script counting, wrapper markers and the direction rule) and `redaction.py`.
 
 ## Test source mappings
 

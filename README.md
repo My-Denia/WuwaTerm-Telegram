@@ -6,7 +6,7 @@
 
 A standalone Telegram adapter for WuwaTerm's Chinese–English game terminology, centered on **linked-channel auto-translation (P0)** while fully preserving **group/private translation, terminology lookup, and `/review` (P1)**.
 
-- **Core HTTP API**: The bot uses one Core service for translation, review and knowledge lookup. The pinned Python package supplies text processing, segmentation and execution budgets.
+- **Core HTTP API**: The bot uses one Core service for translation, review and knowledge lookup. It installs no Core package.
 
 ## Channel auto-translation (P0)
 
@@ -37,29 +37,28 @@ When the bot is authorized in a linked discussion group (`WUWATERM_CHANNEL_AUTOT
 
 Translation in a private chat is owner-only.
 
-Without `--to`, `/tr`, `/term` and `/sentence` pick the direction themselves: text with no CJK character goes to Chinese, and text with CJK characters goes to Chinese only when its Latin letters outnumber the CJK characters more than four to one (an English paragraph with one Chinese term is translated into Chinese). Screenshot wrapper markers (`[spoiler]`, `(WW 3.4)`, `[Wuthering Waves 3.7]`, quote bars) are removed via Core's native `strip_telegram_wrapper_noise` on plain paths; a formatted message's HTML is translated as written, markers included. Prose that only looks like a marker, such as `>50% Energy Regen` or `#spoilersafe ...`, is kept.
+Without `--to`, `/tr`, `/term` and `/sentence` pick the direction themselves: text with no CJK character goes to Chinese, and text with CJK characters goes to Chinese only when its Latin letters outnumber the CJK characters more than four to one (an English paragraph with one Chinese term is translated into Chinese). Screenshot wrapper markers (`[spoiler]`, `(WW 3.4)`, `[Wuthering Waves 3.7]`, quote bars) are removed on plain paths; a formatted message's HTML is translated as written, markers included. Prose that only looks like a marker, such as `>50% Energy Regen` or `#spoilersafe ...`, is kept.
 
 ## Requirements
 
 - Python 3.11 or later.
 - A reachable Core HTTP API (0.32.2 or later) and a device with translate and meta scopes.
-- The Python dependencies pinned below.
+- The Python dependencies pinned in `requirements.lock`.
 - A Telegram bot token. Configure model credentials and knowledge databases on Core.
 
-## Installation from verified artifacts
+## Installation
 
-Download the pinned Core wheel and the pinned native kernel wheel through the lock and the Telegram wheel from its release, and obtain the Telegram wheel's SHA-256 from that release's `SHA256SUMS`. From a checkout of this repository:
+A release carries the wheel, the source distribution, the container image as `image.oci.tar` and `SHA256SUMS` over the three. Download the wheel and `SHA256SUMS`, then from a checkout of the same tag:
 
 ```sh
+sha256sum --ignore-missing -c SHA256SUMS
 python3 -m venv .venv
-python3 scripts/fetch_core.py --lock core-lock.json --output-dir artifacts
-.venv/bin/python scripts/install_verified.py --lock core-lock.json \
-  --core artifacts/<core-wheel> --native artifacts/<native-kernel-wheel> \
-  --telegram artifacts/<telegram-wheel> --telegram-sha256 <verified-telegram-sha256>
+.venv/bin/python -m pip install --no-deps --require-hashes -r requirements.lock
+.venv/bin/python -m pip install --no-deps <telegram-wheel>
 .venv/bin/python -m pip check
 ```
 
-All wheel hashes and metadata are checked before pip starts. Pip installs Core, the native kernel and Telegram with `--no-deps` and installs the pinned PyPI runtime dependencies from `requirements.lock` with `--require-hashes`. An explicit local build may instead pass `--local-core-wheel`/`--local-core-sha256` and an optional `--local-native-wheel`/`--local-native-sha256`. The lock and the release checksum record are the trust roots; a checksum taken only from the same untrusted download does not establish provenance. See [artifact verification](docs/artifact-verification.md).
+The checksum file comes from the same release, so it detects a damaged download, not a replaced release.
 
 Set the environment variables needed by your deployment using [the example](deploy/env.example), then start the bot:
 
@@ -81,7 +80,7 @@ WUWATERM_CORE_MODE=http WUWATERM_CORE_API_URL=http://127.0.0.1:8788 \
 
 The result has two separate parts: dictionary findings (deterministic; a "surface match" only says that an official form appears) and, when enabled, semantic issues from the model (experimental, can be wrong; shown with the reason and a suggested change inside an expandable quote). Semantic review is off by default in Core (`WUWATERM_SEMANTIC_REVIEW_ENABLED`) and needs a configured model; while it is off `/review` gives the dictionary findings and says semantic issues are not enabled. Buttons under the result step through the issues, accept a suggestion and build a revised translation. `/review last` points back to your own previous result, or to the newest one in the chat if you have none. After a model translation, `/tr` adds a "审校这段译文" button when the model track is on, and a "查词条" button when the dictionary had no entry (both live on the same 30-minute in-memory record; a dictionary miss no longer appends any technical note to the translation itself).
 
-Texts over 2,000 characters are paired by [segmentation-v1](https://github.com/My-Denia/WuwaTerm/blob/main/docs/segmentation-v1.md) and reviewed one segment at a time, at most 12 per command. When the two sides cannot be paired the bot says so and asks for a blank line at matching places; it never guesses. Long `/tr` texts follow the same segmentation in Core, keep the sender's blank lines and carry the previous segment as context. Review state is memory-only (30 minutes, five per chat). Content already under review is not reviewed twice: another member who submits the same pair is queued and receives her own result and buttons when that review finishes. Each result keeps its own 30 minutes for its buttons, while a computed report is reused for at most 30 minutes from when the model answered. If a result cannot be sent, its notice carries a button that sends the stored result again without a new review. Only a send that provably never reached Telegram is retried automatically: a connection that never opened is retried once, while a timeout or a connection that broke after the request went out is not retried, because Telegram may already have posted it. Those notices say the outcome is unknown and that resending may show the result twice. Semantic review sends both texts to the configured model. Channel auto-translation has no interactive `/review` track (it uses zero-cost deterministic structural checks instead). Core assumptions and limits: [docs/review-core-contract.md](docs/review-core-contract.md).
+Texts over 1,800 characters a side are paired by paragraph and reviewed one segment at a time, at most 12 per command. When the two sides cannot be paired, or one paragraph is longer than that, the bot says so and asks for a blank line at matching places; it never cuts inside a paragraph. Long `/tr` texts are segmented by Core, keep the sender's blank lines and carry the previous segment as context. Review state is memory-only (30 minutes, five per chat). Content already under review is not reviewed twice: another member who submits the same pair is queued and receives her own result and buttons when that review finishes. Each result keeps its own 30 minutes for its buttons, while a computed report is reused for at most 30 minutes from when the model answered. If a result cannot be sent, its notice carries a button that sends the stored result again without a new review. Only a send that provably never reached Telegram is retried automatically: a connection that never opened is retried once, while a timeout or a connection that broke after the request went out is not retried, because Telegram may already have posted it. Those notices say the outcome is unknown and that resending may show the result twice. Semantic review sends both texts to the configured model. Channel auto-translation has no interactive `/review` track (it records Core's deterministic structural checks instead). Core assumptions and limits: [docs/review-core-contract.md](docs/review-core-contract.md).
 
 ## State and recovery
 
@@ -93,7 +92,7 @@ The channel retry queue is pure in-memory by default (`WUWATERM_CHANNEL_QUEUE_PE
 
 **Persistence limitation & v0.7.0 rollback notes:** When disk persistence is off (the default), `delivery_unknown` records live only in the current process memory; cross-restart duplicate-send protection applies only to deployments with `WUWATERM_CHANNEL_QUEUE_PERSIST=1`. When persistence is on and an existing `channel_queue.json` is unreadable, corrupt, or has an unsupported schema, the queue fails closed (preserving the corrupt file intact, surfacing the reason in `/status`, and blocking channel deliveries until the owner inspects it or runs `/status unknown reset-corrupt`). On disk, `channel_queue.json` keeps schema version `1` (`tasks` holds only `pending`/`translating`, `deliveries` holds body-free `delivering`/`delivery_unknown` records, edits buffered during `delivering` are isolated under `delivery_supersede` rather than top-level `supersede`, and `channel_replies.json` keeps version `1` with an optional `observed` list that older versions ignore). Rolling back to `v0.7.0` with a new queue file preserves pending tasks because `v0.7.0` ignores both `deliveries` and `delivery_supersede` and does not replay unknown tasks or their buffered edits from the queue; however, the next save by `v0.7.0` drops those fields, so a rolled-back `v0.7.0` process cannot prevent a later post edit from triggering a duplicate send. Back up `channel_queue.json` and resolve pending `/status unknown` records before rolling back.
 
-Before moving or upgrading, stop the bot and back up the bot state files, including any explicitly configured paths. Restore those files to their original locations when rolling back. Keep the old release and its matching Core artifact available. Do not overwrite a current state file with an old backup without first preserving the current file.
+Before moving or upgrading, stop the bot and back up the bot state files, including any explicitly configured paths. Restore those files to their original locations when rolling back. Keep the old release available. Do not overwrite a current state file with an old backup without first preserving the current file.
 
 To validate a state file without starting the bot, pass its actual path and kind:
 
@@ -114,7 +113,7 @@ It uses the bot's environment and path precedence, reports each file by kind and
 
 The check uses the most specific container mount for direct paths. It follows links within that mount using container path semantics, but reports `unsupported mount traversal` when a link or `..` crosses a declared mount boundary, escapes a mount, loops, or cannot be established safely. It checks existing target readability, the actual replacement directory and the settings lock; a legacy file must be readable only when it would be copied, and a dangling destination symlink is refused when a copy is needed. Metadata checks do not guarantee a later write or prevent filesystem and permission changes.
 
-`python -m wuwaterm_telegram.operations identity` reports installed Telegram and Core versions. In the supplied container image it also checks the retained wheels against the supplied lock/checksum and reports their digests. These checks do not establish that the lock or checksum is trustworthy: verify them against the intended release. A build-supplied source revision is reported as a claim, not proof that a wheel came from that source. The command does not test whether a running bot is ready.
+`python -m wuwaterm_telegram.operations identity` reports the installed Telegram version. A build-supplied source revision is reported as a claim, not proof that the installed files came from that commit. The command does not test whether a running bot is ready.
 
 For a container, set `WUWATERM_POLL_HEALTH=1` to enable polling health. Compose supplies a private tmpfs at `/run/wuwaterm-telegram` for the transient record. From the same container and user, run:
 
@@ -127,23 +126,15 @@ The health command checks Core metadata and capabilities. With WUWATERM_POLL_HEA
 
 ## Container
 
-The image contains only the bot runtime and installs the same verified wheels, including the native kernel. Prepare a minimal build context with the reviewed lock and verified artifacts:
+`deploy/Dockerfile` builds the wheel from this repository and installs it over the hash-pinned `requirements.lock`:
 
 ```sh
-python3 scripts/prepare_docker_context.py --lock core-lock.json \
-  --core artifacts/<core-wheel> --native artifacts/<native-kernel-wheel> \
-  --telegram artifacts/<telegram-wheel> --telegram-sha256 <verified-telegram-sha256> \
-  --output-dir artifacts/docker-context
 cp deploy/env.example .env
 # Fill in the required values without committing .env.
 docker compose -f deploy/docker-compose.yml up --build -d
 ```
 
-For an offline or local build, pass one explicit Core wheel instead of the lock: `--local-core-wheel <wheel> --local-core-sha256 <sha256>` replaces `--lock`/`--core`. The wheel must match that hash and satisfy the `wuwaterm` semver range in `pyproject.toml`; the committed lock is not read or changed, and the context carries no lock. Build it with the printed `--build-arg CORE_WHEEL_SHA256=<sha256>`; the image then records no reviewed Core lock.
-
-The final image layer only adds `/usr/local/share/wuwaterm/install-probe.json`, a build-time report of the installed files and their SHA-256 values for `wuwaterm` and `wuwaterm-telegram`.
-
-An optional `WUWATERM_SOURCE_REVISION` build argument may be supplied as a full lowercase commit SHA after verifying the wheel provenance. The image records it as an unverified claim. Compose keeps API Web credentials out of the bot container even when a shared `.env` contains them.
+An optional `WUWATERM_SOURCE_REVISION` build argument may be supplied as a full lowercase commit SHA; releases pass the tagged commit. The image records it as an unverified claim, in `identity` and as the `org.opencontainers.image.revision` label. Compose keeps API Web credentials out of the bot container even when a shared `.env` contains them.
 
 Compose mounts only the writable state directory. Use a shared Docker network address for Core or host networking for same-host loopback. Stop the old poller before replacing it. Migrate any state files kept beside the old database into state/ before removing its mount.
 
@@ -174,10 +165,12 @@ CI audits the dependency set the container installs for critical and high adviso
 `.github/workflows/ci.yml` is the only workflow that builds and checks the product. A push to `main` runs every layer, and a release tag reaches the same file through `release.yml`, which calls it, so a tag never starts a second copy of these jobs. A pull request is routed by the paths it touches:
 
 - documentation (`README.md`, `docs/`, `PROVENANCE.md`, `LICENSE`, `assets/`): no test or build job;
-- the adapter's own logic and its tests (`src/wuwaterm_telegram/` apart from the Core files in the next line, `tests/`): the suite and `ruff` against the source tree, with the locked Core wheels restored from a cache keyed by `core-lock.json`;
-- packaging, dependencies, the Core pin, the Core client, compatibility, identity and review-boundary files, `scripts/`, `deploy/` and `.github/`: the locked wheel and sdist with the install probe, then a sealed bundle handed to the pinned Core.
+- the adapter's own logic and its tests (`src/wuwaterm_telegram/`, `tests/`): the suite and `ruff` against the source tree;
+- packaging and dependencies (`pyproject.toml`, the lock files, `tests/requirements-core.txt`), `scripts/`, `deploy/` and `.github/`: the wheel, the source distribution and the image, each checked to import every module without Core, then the suite against the installed wheel.
 
-A path the route does not recognise widens the run to the full layer. `ci-gate` then requires exactly the layers the route asked for and fails the run when one is missing, so it is the check to make required. Both build jobs print the Core tag and source commit together with the Telegram commit they verified.
+The suite serves Core's API in process from the version pinned in `tests/requirements-core.txt`; the bot itself neither installs nor imports it.
+
+A path the route does not recognise widens the run to the full layer. `ci-gate` then requires exactly the layers the route asked for and fails the run when one is missing, so it is the check to make required.
 
 ## Source and license
 
