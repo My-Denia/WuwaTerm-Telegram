@@ -723,10 +723,12 @@ class HttpCoreBackend:
     async def _note_retry_after(self, response: httpx.Response) -> None:
         value = response.headers.get("Retry-After", "")
         if response.status_code == 429 and value.isdecimal():
-            self._retry_not_before = self._clock() + int(value)
+            # Concurrent responses can arrive out of order. Match the document
+            # stream: only a later deadline can extend the shared queue wait.
+            self._retry_not_before = max(self._retry_not_before, self._clock() + int(value))
 
     def retry_after_seconds(self) -> float:
-        """Seconds left of the wait Core last asked for with a 429."""
+        """Seconds left until the latest outstanding Core retry deadline."""
         return max(0.0, self._retry_not_before - self._clock())
 
     @property

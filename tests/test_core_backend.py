@@ -2129,3 +2129,31 @@ def test_transient_capability_failure_keeps_last_list_until_success():
             await backend.aclose()
 
     asyncio.run(run())
+
+
+def test_shorter_core_throttle_does_not_cancel_an_outstanding_wait():
+    now = [100.0]
+    waits = iter(["90", "2", "120"])
+
+    async def exercise():
+        backend = HttpCoreBackend(
+            "http://127.0.0.1:8000",
+            clock=lambda: now[0],
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(
+                    429, headers={"Retry-After": next(waits)}, json={"error": {"code": "rate_limited"}}
+                )
+            ),
+        )
+        try:
+            for expected in (90, 85, 120):
+                with pytest.raises(CoreBackendError):
+                    await backend.lookup_terms("漂泊者")
+                assert backend.retry_after_seconds() == expected
+                now[0] += 5
+            now[0] += 115
+            assert backend.retry_after_seconds() == 0
+        finally:
+            await backend.aclose()
+
+    asyncio.run(exercise())
