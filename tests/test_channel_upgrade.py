@@ -3114,3 +3114,47 @@ def test_t2_corrupt_task_and_supersede_rows_fail_closed(
     )
     asyncio.run(queue.stop())
     assert path.read_text(encoding="utf-8") == original_raw
+
+
+def test_telegram_deadline_survives_initial_and_queued_delivery(monkeypatch, sample_db):
+    monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
+    monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
+    now = [2000.0]
+    queue = ChannelTaskQueue(base_backoff_seconds=2, ttl_seconds=500, clock=lambda: now[0])
+    bot = _FakeBot()
+    context = _make_context(sample_db, bot=bot, queue=queue)
+    context.application.bot = bot
+    message = _FakeMessage(5100, "今汐技能说明文本")
+    update = SimpleNamespace(
+        update_id=5100, effective_message=message,
+        effective_chat=SimpleNamespace(id=-2001, type="supergroup"), effective_user=None,
+    )
+    attempts = []
+
+    async def translate(self, text, *, before_llm_call=None, **kwargs):
+        if before_llm_call:
+            before_llm_call()
+        return "Recovered translation."
+
+    async def limited(*args, **kwargs):
+        attempts.append(now[0])
+        raise RetryAfter([90, 0, 30][len(attempts) - 1])
+
+    monkeypatch.setattr(SentenceTranslator, "translate_async", translate)
+    monkeypatch.setattr(message, "reply_text", limited)
+    monkeypatch.setattr(bot, "send_message", limited)
+    asyncio.run(channel_post_handler(update, context))
+    assert attempts == [2000]
+    assert queue.get(-2001, 5100).next_attempt_at == 2090
+
+    def drain():
+        asyncio.run(queue.process_once(lambda t: execute_queued_channel_task(context.application, t)))
+
+    now[0] = 2089
+    drain()
+    assert attempts == [2000]
+    now[0] = 2090
+    drain()
+    assert attempts == [2000, 2090, 2090]
+    assert queue.get(-2001, 5100).next_attempt_at == 2120
