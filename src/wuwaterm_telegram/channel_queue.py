@@ -978,18 +978,17 @@ class ChannelTaskQueue:
                 existing.message_date_ts = message_date_ts
                 existing.length_limit = length_limit
                 existing.updated_at = now
-                existing.next_attempt_at = min(existing.next_attempt_at, now + delay)
+                existing.next_attempt_at = max(existing.next_attempt_at, now + delay)
                 existing.expires_at = expires_at
                 existing.last_reason = reason
                 self._counts["superseded"] += 1
                 self._persist(now=now)
                 self._signal_wakeup()
                 LOGGER.info(
-                    "channel_queue action=superseded chat=%s message=%s reason=%s pending=%s",
+                    "channel_queue action=superseded chat=%s message=%s reason=%s",
                     redact_id(chat_id),
                     redact_id(message_id),
                     reason,
-                    self._pending_count(),
                 )
                 return existing
 
@@ -1023,7 +1022,7 @@ class ChannelTaskQueue:
                 attempts=0,
                 created_at=now,
                 updated_at=now,
-                next_attempt_at=now + delay,
+                next_attempt_at=max(now + delay, buffered.next_attempt_at) if buffered else now + delay,
                 expires_at=expires_at,
                 last_reason=reason,
             )
@@ -1087,12 +1086,11 @@ class ChannelTaskQueue:
         self._persist(now=now)
         self._signal_wakeup()
         LOGGER.info(
-            "channel_queue action=enqueued chat=%s message=%s edit=%s reason=%s pending=%s",
+            "channel_queue action=enqueued chat=%s message=%s edit=%s reason=%s",
             redact_id(chat_id),
             redact_id(message_id),
             is_edit,
             reason,
-            self._pending_count(),
         )
         return task
 
@@ -1226,7 +1224,6 @@ class ChannelTaskQueue:
             return False
         buffered.state = ChannelTaskState.PENDING
         buffered.updated_at = now
-        buffered.next_attempt_at = now
         self._tasks[key] = buffered
         self._signal_wakeup()
         LOGGER.info(
@@ -1380,19 +1377,18 @@ class ChannelTaskQueue:
             and (lease_id is None or existing_rec.lease_id in {None, lease_id})
         ):
             self._deliveries.pop(key, None)
-        if task is None:
-            if self._promote_supersede(key, now=now):
-                self._persist(now=now)
-                return ChannelTaskState.PENDING
-            return ChannelTaskState.FAILED
-        # If a newer edit arrived while this attempt was active, drop the
-        # outdated version immediately and promote the newer edit.
-        if key in self._pending_supersede:
-            self._wipe_and_remove(key, ChannelTaskState.COMPLETED, count_key=None)
+        # Retry deadlines apply to the post even if its text changed mid-request.
+        buffered = self._pending_supersede.get(key)
+        if buffered is not None:
+            buffered.next_attempt_at = max(buffered.next_attempt_at, now + min_delay_seconds)
+            if task is not None:
+                self._wipe_and_remove(key, ChannelTaskState.COMPLETED, count_key=None)
             promoted = self._promote_supersede(key, now=now)
             self._persist(now=now)
             return ChannelTaskState.PENDING if promoted else ChannelTaskState.EXPIRED
 
+        if task is None:
+            return ChannelTaskState.FAILED
         task.last_reason = reason
         task.updated_at = now
         if now >= task.expires_at:
@@ -1789,25 +1785,6 @@ class ChannelTaskQueue:
                 deadline = min(deadline, record.expires_at)
         return 0.0 if deadline <= now else max(0.01, deadline - now)
 
-    def _pending_count(self) -> int:
-        return sum(
-            1 for task in self._tasks.values() if task.state == ChannelTaskState.PENDING
-        ) + len(self._pending_supersede)
-
-    def _translating_count(self) -> int:
-        return sum(
-            1
-            for task in self._tasks.values()
-            if task.state == ChannelTaskState.TRANSLATING
-        )
-
-    def _delivering_count(self) -> int:
-        return sum(
-            1
-            for rec in self._deliveries.values()
-            if rec.state == ChannelTaskState.DELIVERING
-        )
-
     def _delivery_unknown_count(self) -> int:
         return sum(
             1
@@ -1815,20 +1792,19 @@ class ChannelTaskQueue:
             if rec.state == ChannelTaskState.DELIVERY_UNKNOWN
         )
 
-    def _unknown_reason_counts(self) -> tuple[tuple[str, int], ...]:
-        counts: Counter[str] = Counter()
-        for rec in self._deliveries.values():
-            if rec.state == ChannelTaskState.DELIVERY_UNKNOWN:
-                counts[rec.reason or "unknown"] += 1
-        return tuple(sorted(counts.items()))
-
     def stats(self) -> ChannelQueueStats:
         self.prune_expired()
-        translating = self._translating_count()
-        delivering = self._delivering_count()
-        delivery_unknown = self._delivery_unknown_count()
+        tasks = Counter(task.state for task in self._tasks.values())
+        translating = tasks[ChannelTaskState.TRANSLATING]
+        delivering = 0
+        reasons: Counter[str] = Counter()
+        for rec in self._deliveries.values():
+            if rec.state == ChannelTaskState.DELIVERING:
+                delivering += 1
+            elif rec.state == ChannelTaskState.DELIVERY_UNKNOWN:
+                reasons[rec.reason or "unknown"] += 1
         return ChannelQueueStats(
-            pending=self._pending_count(),
+            pending=tasks[ChannelTaskState.PENDING] + len(self._pending_supersede),
             in_flight=translating + delivering,
             completed=self._counts["completed"],
             failed=self._counts["failed"],
@@ -1838,10 +1814,10 @@ class ChannelTaskQueue:
             persistence_enabled=self.persistence_enabled(),
             translating=translating,
             delivering=delivering,
-            delivery_unknown=delivery_unknown,
+            delivery_unknown=sum(reasons.values()),
             unknown_cap=self.unknown_max_size,
             unknown_full=len(self._deliveries) >= self.unknown_max_size,
-            unknown_reasons=self._unknown_reason_counts(),
+            unknown_reasons=tuple(sorted(reasons.items())),
             dropped_unknown_cap=self._counts["dropped_unknown_cap"],
             persist_failures=self._persist_failures,
             last_persist_ok=self._last_persist_ok,
