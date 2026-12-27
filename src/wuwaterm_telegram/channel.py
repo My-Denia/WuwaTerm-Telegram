@@ -229,6 +229,9 @@ class ChannelPostOutcome:
 
     kind: ChannelOutcomeKind
     reason: str = ""
+    retry_after_seconds: float = 0.0
+
+
 # One DM per window no matter how large the burst; the message carries the
 # suppressed count instead.
 CAPACITY_NOTIFY_COOLDOWN_SECONDS = 600.0
@@ -635,7 +638,7 @@ def flood_wait_seconds(exc: RetryAfter) -> float:
 
 
 async def send_with_flood_retry(send_callable, *, retry_gate=None):
-    """Run one Telegram send/edit; on RetryAfter, wait once and retry.
+    """Run one Telegram send/edit; retry once for short waits only.
 
     A 429 flood-wait guarantees the request was NOT executed, so a single
     retry cannot duplicate (unlike TimedOut/NetworkError, which may have
@@ -655,16 +658,11 @@ async def send_with_flood_retry(send_callable, *, retry_gate=None):
     try:
         return await send_callable()
     except RetryAfter as exc:
-        requested = flood_wait_seconds(exc)
-        # Bounded-latency trade-off: a wait beyond the cap retries early and
-        # will likely re-flood (the second RetryAfter then propagates). Log
-        # both values so a log review can tell "waited fully" from "gave up".
-        delay = min(requested, FLOOD_RETRY_MAX_SLEEP_SECONDS)
-        LOGGER.warning(
-            "telegram flood wait; retrying send in %.1fs (requested %.1fs)",
-            delay,
-            requested,
-        )
+        delay = flood_wait_seconds(exc)
+        if delay > FLOOD_RETRY_MAX_SLEEP_SECONDS:
+            LOGGER.warning("telegram flood wait; no inline retry for %.1fs", delay)
+            raise
+        LOGGER.warning("telegram flood wait; retrying send in %.1fs", delay)
         await asyncio.sleep(delay)
         if retry_gate is not None:
             allowed = retry_gate()
@@ -1412,7 +1410,7 @@ class _PostState:
     def authorized(self) -> bool:
         return _passes_channel_delivery_gate(self.context, self.chat_id)
 
-    def enqueue_for_recovery(self, reason: str) -> None:
+    def enqueue_for_recovery(self, reason: str, retry_after_seconds: float = 0.0) -> None:
         """Queue this post for bounded background recovery (ineligible: no-op)."""
         if self.chat_id is None or self.from_queue or reason not in RECOVERABLE_CHANNEL_REASONS:
             return
@@ -1430,6 +1428,7 @@ class _PostState:
             reason=reason,
             initial_delay_seconds=max(
                 self.queue.base_backoff_seconds,
+                retry_after_seconds,
                 self.http_backend.retry_after_seconds(),
             ),
         )
@@ -1794,7 +1793,8 @@ async def _settle_delivery(
         and outcome.reason != "delivery_persist_failed"
     ):
         state.enqueue_for_recovery(
-            outcome.reason if outcome.reason == TELEGRAM_UNREACHABLE else "rate_limited"
+            outcome.reason if outcome.reason == TELEGRAM_UNREACHABLE else "rate_limited",
+            outcome.retry_after_seconds,
         )
     return outcome
 
@@ -2368,7 +2368,7 @@ async def _emit(
         emit_event("delivery", err_name)
         # 429 guarantees the request was NOT executed; safe to retry only when no
         # earlier chunk has an unknown delivery outcome.
-        return ChannelPostOutcome("retryable_failure", err_name)
+        return ChannelPostOutcome("retryable_failure", err_name, flood_wait_seconds(exc))
     except (TimedOut, TelegramError) as exc:
         if not session.any_chunk_uncertain and is_presend_network_error(exc):
             emit_event("delivery", TELEGRAM_UNREACHABLE)
@@ -2899,5 +2899,5 @@ async def execute_queued_channel_task(
     return TaskExecutionOutcome(
         _TASK_STATE_BY_OUTCOME[outcome.kind],
         outcome.reason,
-        application.bot_data[CORE_BACKEND_KEY].retry_after_seconds(),
+        max(outcome.retry_after_seconds, application.bot_data[CORE_BACKEND_KEY].retry_after_seconds()),
     )
