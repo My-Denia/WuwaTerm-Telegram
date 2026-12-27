@@ -40,12 +40,10 @@ jobs:
           name: telegram-package
           path: public
       # Core's deploy/setup.sh downloads image.oci.tar and SHA256SUMS by these names.
-      - name: Build the image and publish
+      - name: Publish the tested distributions and image
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          docker build --build-arg WUWATERM_SOURCE_REVISION="$GITHUB_SHA" -t "wuwaterm-telegram:$RELEASE_TAG" -f deploy/Dockerfile .
-          docker save "wuwaterm-telegram:$RELEASE_TAG" -o public/image.oci.tar
           (cd public && sha256sum *.whl *.tar.gz image.oci.tar > SHA256SUMS && sha256sum -c SHA256SUMS)
           gh release create "$RELEASE_TAG" --verify-tag --generate-notes public/*
