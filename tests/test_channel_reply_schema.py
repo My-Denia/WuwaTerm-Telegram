@@ -89,7 +89,7 @@ def test_channel_reply_file_fsync_failure_preserves_old_file(
             raise OSError("file fsync failed")
         real_fsync(fd)
 
-    monkeypatch.setattr("wuwaterm_telegram.channel_reply_index.os.fsync", fail_regular_file)
+    monkeypatch.setattr("wuwaterm_telegram.state_files.os.fsync", fail_regular_file)
     index.remember(2, 2, 202)
 
     assert path.read_bytes() == old_bytes
@@ -131,7 +131,7 @@ def test_channel_reply_flush_failure_preserves_old_file_and_cleans_temp(
     def fail_flush(_file) -> None:
         raise OSError("flush failed")
 
-    monkeypatch.setattr("wuwaterm_telegram.channel_reply_index._flush_file", fail_flush)
+    monkeypatch.setattr("wuwaterm_telegram.state_files._flush_file", fail_flush)
     index.remember(2, 2, 202)
 
     assert path.read_bytes() == old_bytes
@@ -151,7 +151,7 @@ def test_channel_reply_replace_failure_preserves_old_file(
     def fail_replace(_source, _target) -> None:
         raise OSError("replace failed")
 
-    monkeypatch.setattr("wuwaterm_telegram.channel_reply_index.os.replace", fail_replace)
+    monkeypatch.setattr("wuwaterm_telegram.state_files.os.replace", fail_replace)
     index.remember(2, 2, 202)
 
     assert path.read_bytes() == old_bytes
@@ -171,7 +171,7 @@ def test_channel_reply_directory_fsync_reports_uncertain_with_new_file_readable(
             raise OSError("directory fsync failed")
         real_fsync(fd)
 
-    monkeypatch.setattr("wuwaterm_telegram.channel_reply_index.os.fsync", fail_directory)
+    monkeypatch.setattr("wuwaterm_telegram.state_files.os.fsync", fail_directory)
     index.remember(2, 2, 202)
 
     persisted = json.loads(path.read_text(encoding="utf-8"))
@@ -194,7 +194,7 @@ def test_channel_reply_directory_open_failure_reports_uncertain_after_replace(
             raise OSError("directory open failed")
         return real_open(path_arg, flags, *args, **kwargs)
 
-    monkeypatch.setattr("wuwaterm_telegram.channel_reply_index.os.open", fail_directory_open)
+    monkeypatch.setattr("wuwaterm_telegram.state_files.os.open", fail_directory_open)
     index.remember(2, 2, 202)
 
     persisted = json.loads(path.read_text(encoding="utf-8"))

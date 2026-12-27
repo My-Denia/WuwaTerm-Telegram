@@ -6,11 +6,12 @@ from contextlib import contextmanager
 import json
 import logging
 import os
-import tempfile
 from pathlib import Path
 from threading import Lock, RLock
 from typing import Callable, Iterator
 
+
+from .state_files import staged_text, sync_parent as _fsync_parent_directory
 
 LOGGER = logging.getLogger(__name__)
 _PROCESS_LOCKS: dict[str, RLock] = {}
@@ -128,17 +129,6 @@ def _file_lock(path: Path) -> Iterator[None]:
             os.close(fd)
 
 
-def _fsync_parent_directory(path: Path) -> None:
-    if os.name == "nt":
-        return
-    flags = os.O_RDONLY
-    if hasattr(os, "O_DIRECTORY"):
-        flags |= os.O_DIRECTORY
-    fd = os.open(path.parent, flags)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 def _confirm_parent_durability(path: Path) -> None:
     try:
         _fsync_parent_directory(path)
@@ -188,20 +178,8 @@ class ChatSettings:
             "public": {str(key): value for key, value in public.items()},
             "allowed": sorted(allowed),
         }
-        fd, tmp = tempfile.mkstemp(prefix=".chat_settings.", dir=self.path.parent)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as file:
-                json.dump(payload, file, ensure_ascii=False, indent=2)
-                file.flush()
-                os.fsync(file.fileno())
-            os.replace(tmp, self.path)
-        except Exception:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-
+        with staged_text(self.path) as file:
+            json.dump(payload, file, ensure_ascii=False, indent=2)
         _confirm_parent_durability(self.path)
 
     def _mutate(

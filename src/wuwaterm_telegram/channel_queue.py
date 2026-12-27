@@ -40,10 +40,10 @@ import logging
 import math
 import os
 from pathlib import Path
-import tempfile
 import time
 from typing import TYPE_CHECKING, Awaitable, Callable
 
+from .state_files import staged_text, sync_parent
 from .redaction import redact_id, safe_error_type
 
 if TYPE_CHECKING:
@@ -2301,33 +2301,9 @@ class ChannelTaskQueue:
         }
         try:
             self.storage_path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(
-                prefix=f".{self.storage_path.name}.", dir=self.storage_path.parent
-            )
-            try:
-                if os.name != "nt":
-                    os.fchmod(fd, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(tmp, self.storage_path)
-                if os.name != "nt":
-                    os.chmod(self.storage_path, 0o600)
-                    dir_fd = os.open(
-                        self.storage_path.parent,
-                        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
-                    )
-                    try:
-                        os.fsync(dir_fd)
-                    finally:
-                        os.close(dir_fd)
-            except Exception:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-                raise
+            with staged_text(self.storage_path) as handle:
+                json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
+            sync_parent(self.storage_path)
         except OSError as exc:
             self._persist_failures += 1
             self._last_persist_ok = False
