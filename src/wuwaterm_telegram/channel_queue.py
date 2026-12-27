@@ -1252,17 +1252,18 @@ class ChannelTaskQueue:
             return None
         now = self._clock() if now is None else now
         self.prune_expired(now=now)
-        due = [
-            task
-            for task in self._tasks.values()
-            if task.state == ChannelTaskState.PENDING
-            and task.next_attempt_at <= now
-            and task.post_key not in self._deliveries
-        ]
-        if not due:
+        chosen = min(
+            (
+                task for task in self._tasks.values()
+                if task.state == ChannelTaskState.PENDING
+                and task.next_attempt_at <= now
+                and task.post_key not in self._deliveries
+            ),
+            key=lambda task: (task.next_attempt_at, task.created_at),
+            default=None,
+        )
+        if chosen is None:
             return None
-        due.sort(key=lambda item: (item.next_attempt_at, item.created_at))
-        chosen = due[0]
         self._next_lease_id += 1
         chosen.lease_id = self._next_lease_id
         chosen.state = ChannelTaskState.TRANSLATING
@@ -1722,7 +1723,7 @@ class ChannelTaskQueue:
         while not self._stop_requested:
             try:
                 self.prune_expired()
-                wait_seconds = self._next_expiry_wait_seconds(poll_interval_seconds)
+                wait_seconds = self._next_wait_seconds(poll_interval_seconds, expiry_only=True)
                 if wait_seconds <= 0:
                     await asyncio.sleep(0)
                     continue
@@ -1732,7 +1733,7 @@ class ChannelTaskQueue:
                         self._expiry_wakeup.wait(), timeout=wait_seconds
                     )
                 except asyncio.TimeoutError:
-                    self.prune_expired()
+                    pass
             except asyncio.CancelledError:
                 return
             except Exception as exc:  # noqa: BLE001 - keep sweeper alive
@@ -1741,20 +1742,6 @@ class ChannelTaskQueue:
                     safe_error_type(exc),
                 )
                 await asyncio.sleep(min(0.5, max(0.01, poll_interval_seconds)))
-
-    def _next_expiry_wait_seconds(self, default_interval: float) -> float:
-        now = self._clock()
-        deadlines = [task.expires_at for task in self._tasks.values()]
-        deadlines.extend(
-            task.expires_at for task in self._pending_supersede.values()
-        )
-        deadlines.extend(rec.expires_at for rec in self._deliveries.values())
-        if not deadlines:
-            return default_interval
-        soonest = min(deadlines) - now
-        if soonest <= 0:
-            return 0.0
-        return max(0.01, min(default_interval, soonest))
 
     async def _run_worker(
         self, executor: TaskExecutor, *, poll_interval_seconds: float
@@ -1775,34 +1762,32 @@ class ChannelTaskQueue:
             if processed:
                 await asyncio.sleep(0)
                 continue
-            self.prune_expired()
             wait_seconds = self._next_wait_seconds(poll_interval_seconds)
             if wait_seconds <= 0:
-                self.prune_expired()
                 await asyncio.sleep(0)
                 continue
             self._wakeup.clear()
             try:
                 await asyncio.wait_for(self._wakeup.wait(), timeout=wait_seconds)
             except asyncio.TimeoutError:
-                self.prune_expired()
+                pass
 
-    def _next_wait_seconds(self, default_interval: float) -> float:
+    def _next_wait_seconds(self, default_interval: float, *, expiry_only: bool = False) -> float:
         now = self._clock()
-        candidates = [
-            task.next_attempt_at
-            for task in self._tasks.values()
-            if task.state == ChannelTaskState.PENDING
-        ]
-        candidates.extend(task.expires_at for task in self._tasks.values())
-        candidates.extend(task.expires_at for task in self._pending_supersede.values())
-        candidates.extend(rec.expires_at for rec in self._deliveries.values())
-        if not candidates:
-            return default_interval
-        soonest = min(candidates) - now
-        if soonest <= 0:
-            return 0.0
-        return max(0.01, min(default_interval, soonest))
+        deadline = now + default_interval
+        for key, task in self._tasks.items():
+            # An in-flight send can outlive its TTL. Once its body is wiped
+            # only the Bot API result can settle it, not another timer tick.
+            if task.state != ChannelTaskState.DELIVERING or task.plain or task.html is not None:
+                deadline = min(deadline, task.expires_at)
+            if not expiry_only and task.state == ChannelTaskState.PENDING and key not in self._deliveries:
+                deadline = min(deadline, task.next_attempt_at)
+        for task in self._pending_supersede.values():
+            deadline = min(deadline, task.expires_at)
+        for record in self._deliveries.values():
+            if record.state != ChannelTaskState.DELIVERING:
+                deadline = min(deadline, record.expires_at)
+        return 0.0 if deadline <= now else max(0.01, deadline - now)
 
     def _pending_count(self) -> int:
         return sum(
