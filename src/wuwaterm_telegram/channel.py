@@ -627,6 +627,13 @@ class _DeliverySession:
             )
 
 
+def flood_wait_seconds(exc: RetryAfter) -> float:
+    delay = exc.retry_after
+    if hasattr(delay, "total_seconds"):
+        delay = delay.total_seconds()
+    return max(float(delay), 0.0)
+
+
 async def send_with_flood_retry(send_callable, *, retry_gate=None):
     """Run one Telegram send/edit; on RetryAfter, wait once and retry.
 
@@ -648,10 +655,7 @@ async def send_with_flood_retry(send_callable, *, retry_gate=None):
     try:
         return await send_callable()
     except RetryAfter as exc:
-        raw_delay = getattr(exc, "retry_after", None)
-        if hasattr(raw_delay, "total_seconds"):  # PTB >=23 returns timedelta
-            raw_delay = raw_delay.total_seconds()
-        requested = max(float(raw_delay) if raw_delay is not None else 1.0, 0.0)
+        requested = flood_wait_seconds(exc)
         # Bounded-latency trade-off: a wait beyond the cap retries early and
         # will likely re-flood (the second RetryAfter then propagates). Log
         # both values so a log review can tell "waited fully" from "gave up".

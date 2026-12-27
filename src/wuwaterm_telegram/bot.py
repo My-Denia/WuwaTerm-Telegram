@@ -16,9 +16,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
+from typing import Literal
 
 from telegram import BotCommand, ChatMember, Message, MessageEntity, Update
-from telegram.error import BadRequest, InvalidToken, NetworkError, TelegramError
+from telegram.error import BadRequest, InvalidToken, NetworkError, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -33,7 +34,9 @@ from telegram.ext import (
 
 
 from .channel import (
+    FLOOD_RETRY_MAX_SLEEP_SECONDS,
     RULE_SKIP_LABELS,
+    flood_wait_seconds,
     channel_post_handler,
     execute_queued_channel_task,
     resend_unknown_channel_post,
@@ -130,6 +133,14 @@ LOGGER = logging.getLogger(__name__)
 THROTTLE_NOTICE = (
     "本群消息过于频繁，请一分钟后再试。\n"
     "Rate limit reached for this chat. Try again in a minute."
+)
+ADMIN_CHECK_UNAVAILABLE = (
+    "暂时无法核实管理员身份，请稍后重试。\n"
+    "Could not verify admin status. Please try again later."
+)
+FLOOD_NOTICE = (
+    "Telegram 限流，回复未发完，请稍后重新发送命令。\n"
+    "Telegram rate limited the reply. Please retry the command later."
 )
 RESULT_LOST_NOTICE = (
     "网络出错，这条回复可能没送达或不完整；没看到完整回复请重新发送命令或再点一次按钮。\n"
@@ -985,6 +996,15 @@ async def _reply_result(
             reply_markup=reply_markup,
         )
     except TelegramError as exc:
+        if isinstance(exc, RetryAfter) and gate.allowed is not False:
+            # The result already had its retry. Respect Telegram's second
+            # deadline before sending only a notice, never the result again.
+            delay = flood_wait_seconds(exc)
+            if delay <= FLOOD_RETRY_MAX_SLEEP_SECONDS:
+                await asyncio.sleep(delay)
+                if await gate():
+                    await _say_result_lost(update, context, FLOOD_NOTICE)
+            raise
         # A BadRequest is Telegram's answer, not a lost send.
         lost = isinstance(exc, NetworkError) and not isinstance(exc, BadRequest)
         if gate.allowed is None or (gate.allowed and lost):
@@ -992,7 +1012,9 @@ async def _reply_result(
         raise
 
 
-async def _say_result_lost(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def _say_result_lost(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, notice: str = RESULT_LOST_NOTICE
+) -> None:
     """One best-effort notice, in a chat that is still allowed."""
     if is_group_chat(update):
         chat = update.effective_chat
@@ -1000,7 +1022,7 @@ async def _say_result_lost(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         if chat is None or not settings.is_allowed(chat.id):
             return
     try:
-        await reply_to_user(update, RESULT_LOST_NOTICE)
+        await reply_to_user(update, notice)
     except TelegramError as exc:
         LOGGER.info("result notice not delivered error_type=%s", safe_error_type(exc))
 
@@ -2897,7 +2919,7 @@ async def _translation_actor_or_reject(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> TranslationActor | None:
     actor = await _translation_actor(update, context)
-    if actor is not None:
+    if actor:
         return actor
     config: BotConfig = context.application.bot_data[CONFIG_KEY]
     # Rejection replies ride a SEPARATE per-chat budget: non-admin /tr spam can
@@ -2910,7 +2932,7 @@ async def _translation_actor_or_reject(
             if is_group_chat(update)
             else config.private_tr_reject_text
         )
-        await reply_to_user(update, reject_text)
+        await reply_to_user(update, ADMIN_CHECK_UNAVAILABLE if actor is None else reject_text)
     else:
         # Suppressed rejection (silent flag or reject budget exhausted): leave
         # a trace so rejection floods are visible in a log review.
@@ -2926,35 +2948,37 @@ async def _translation_actor_or_reject(
 
 async def _translation_actor(
     update: Update, context: ContextTypes.DEFAULT_TYPE, *, use_cache: bool = True
-) -> TranslationActor | None:
+) -> TranslationActor | Literal[False] | None:
+    """Return the actor, False for denial, or None for an unavailable check."""
     config: BotConfig = context.application.bot_data[CONFIG_KEY]
     if is_group_chat(update):
         chat = update.effective_chat
         if chat is None:
-            return None
+            return False
         settings: ChatSettings = context.application.bot_data[CHAT_SETTINGS_KEY]
         if not settings.is_allowed(chat.id):
-            return None
+            return False
         if _is_owner(update, config):
             return TranslationActor("owner", trusted=True, rate_limited=False)
-        if await _is_group_admin(update, context, use_cache=use_cache):
+        admin = await _is_group_admin(update, context, use_cache=use_cache)
+        if admin:
             return TranslationActor("group_admin", trusted=True, rate_limited=False)
         message = update.effective_message
         if (
             update.effective_user is None
             or getattr(message, "sender_chat", None) is not None
         ):
-            return None
+            return False
         if settings.is_public(chat.id):
             return TranslationActor("public_member", trusted=False, rate_limited=True)
-        return None
+        return admin
     chat = update.effective_chat
     if chat is None or chat.type != "private":
         # Channels and any other chat type are outside the command surface.
-        return None
+        return False
     if _is_owner(update, config):
         return TranslationActor("owner", trusted=True, rate_limited=False)
-    return None
+    return False
 
 
 async def _passes_delivery_gate(
@@ -2968,31 +2992,8 @@ async def _passes_delivery_gate(
     (falsy, so nothing is sent) means the admin check could not reach Telegram:
     nobody was refused.
     """
-    if is_group_chat(update):
-        chat = update.effective_chat
-        if chat is None:
-            return False
-        settings: ChatSettings = context.application.bot_data[CHAT_SETTINGS_KEY]
-        if not settings.is_allowed(chat.id):
-            return False
-        config: BotConfig = context.application.bot_data[CONFIG_KEY]
-        if _is_owner(update, config):
-            return True
-        admin = await _is_group_admin(update, context, use_cache=False)
-        if admin:
-            return True
-        message = update.effective_message
-        if (
-            update.effective_user is None
-            or getattr(message, "sender_chat", None) is not None
-        ):
-            return False
-        return True if settings.is_public(chat.id) else admin
-    chat = update.effective_chat
-    if chat is None or chat.type != "private":
-        return False
-    config: BotConfig = context.application.bot_data[CONFIG_KEY]
-    return _is_owner(update, config)
+    actor = await _translation_actor(update, context, use_cache=False)
+    return None if actor is None else bool(actor)
 
 
 class DeliveryGate:
