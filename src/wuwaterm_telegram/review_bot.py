@@ -865,8 +865,8 @@ async def review_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     # Buttons change another user's review, so admin status is read live: a
     # demoted admin must not keep the 5-minute cached verdict.
     actor = await b._translation_actor(update, context, use_cache=False)
-    if actor is None:
-        await query.answer(DENIED_TOAST, show_alert=True)
+    if not actor:
+        await query.answer(b.ADMIN_CHECK_UNAVAILABLE if actor is None else DENIED_TOAST, show_alert=True)
         return
     chat_id = b.chat_id_for(update)
     if chat_id is None:
