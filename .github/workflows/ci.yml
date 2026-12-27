@@ -117,14 +117,19 @@ jobs:
       # Core's deploy/setup.sh runs `docker load` on image.oci.tar and reads the
       # "Loaded image:" line, so the archive has to come back under its tag.
       - name: Build the image and load it back from its archive
+        env:
+          IMAGE: wuwaterm-telegram:${{ github.ref_type == 'tag' && github.ref_name || 'ci' }}
         run: |
-          docker build --build-arg WUWATERM_SOURCE_REVISION="$GITHUB_SHA" -t wuwaterm-telegram:ci -f deploy/Dockerfile .
-          docker save wuwaterm-telegram:ci -o "$RUNNER_TEMP/image.oci.tar"
-          docker rmi wuwaterm-telegram:ci
-          docker load -i "$RUNNER_TEMP/image.oci.tar" | grep -x 'Loaded image: wuwaterm-telegram:ci'
-          docker run --rm --entrypoint python wuwaterm-telegram:ci -I -c "$IMPORT_CHECK"
-          docker run --rm wuwaterm-telegram:ci --help
-          docker run --rm --entrypoint python wuwaterm-telegram:ci -m wuwaterm_telegram.operations identity
+          docker build --build-arg WUWATERM_SOURCE_REVISION="$GITHUB_SHA" -t "$IMAGE" -f deploy/Dockerfile .
+          docker save "$IMAGE" -o "$RUNNER_TEMP/image.oci.tar"
+          docker rmi "$IMAGE"
+          docker load -i "$RUNNER_TEMP/image.oci.tar" | grep -Fx "Loaded image: $IMAGE"
+          docker run --rm --entrypoint python "$IMAGE" -I -c "$IMPORT_CHECK"
+          docker run --rm "$IMAGE" --help
+          docker run --rm --entrypoint python "$IMAGE" -m wuwaterm_telegram.operations identity
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            mv "$RUNNER_TEMP/image.oci.tar" dist/
+          fi
       - name: Run Telegram tests against the installed wheel
         run: |
           "$RUNNER_TEMP/whl-env/bin/python" -m pip install --no-deps --require-hashes -r tests/requirements-core.txt
@@ -137,6 +142,7 @@ jobs:
           path: |
             dist/*.whl
             dist/*.tar.gz
+            dist/image.oci.tar
           if-no-files-found: error
   # One check to require, whatever the route was: the layers the route asked
   # for succeeded and the layers it skipped really were skipped. A job moved
