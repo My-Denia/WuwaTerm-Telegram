@@ -2479,6 +2479,7 @@ def test_t2_active_delivering_never_pruned_and_blocks_supersede_promotion(tmp_pa
     # active DELIVERING and must NOT promote buffered supersede while DELIVERING.
     now[0] = 1070.0
     queue.prune_expired(now=now[0])
+    assert queue._next_wait_seconds(60) == 10  # only the newer edit is due
     active_rec = queue.get_delivery_record(-2001, 6700, now=now[0])
     assert active_rec is not None
     assert active_rec.state == ChannelTaskState.DELIVERING
@@ -2494,6 +2495,9 @@ def test_t2_active_delivering_never_pruned_and_blocks_supersede_promotion(tmp_pa
     queue.prune_expired(now=now[0])
     assert queue.get_delivery_record(-2001, 6700, now=now[0]) is not None
     assert queue.get_delivery_record(-2001, 6700, now=now[0]).state == ChannelTaskState.DELIVERING
+
+    assert queue._next_wait_seconds(60) == 60
+    assert queue._next_wait_seconds(60, expiry_only=True) == 60
 
     # Part 2: When DELIVERING settles cleanly via complete(), non-expired supersede promotes.
     now2 = [2000.0]
