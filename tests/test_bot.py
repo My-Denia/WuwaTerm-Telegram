@@ -26,6 +26,7 @@ from bot_fakes import html_with_segments, placeholder_for
 from wuwaterm_telegram.redaction import REDACTION_SECRET_ENV, redact_id
 from wuwaterm_telegram.bot import (
     ADMIN_CACHE_KEY,
+    ADMIN_CHECK_UNAVAILABLE,
     CHANNEL_REPLY_INDEX_KEY,
     CHANNEL_RUNTIME_KEY,
     CHAT_SETTINGS_KEY,
@@ -35,6 +36,7 @@ from wuwaterm_telegram.bot import (
     DEFAULT_PRIVATE_TR_REJECT_TEXT,
     DIRECTION_USAGE_NOTICE,
     BOT_COMMANDS,
+    FLOOD_NOTICE,
     HELP_TEXT,
     KB_USAGE_NOTICE,
     KB_LOOKUP_UNAVAILABLE_NOTICE,
@@ -1513,7 +1515,7 @@ def test_group_admin_check_fails_closed_after_retry(monkeypatch, caplog, sample_
         asyncio.run(term_command(update, context))
 
     assert len(calls) == 2
-    assert message.replies == [(DEFAULT_GROUP_TR_REJECT_TEXT, 101)]
+    assert message.replies == [(ADMIN_CHECK_UNAVAILABLE, 101)]
     assert "get_chat_member retry failed error_type=NetworkError" in caplog.text
 
 
@@ -3513,6 +3515,19 @@ def test_kb_keeps_prefix_candidates_when_the_knowledge_base_is_unavailable(
     text = message.replies[0][0]
     assert "声骸" in text
     assert "知识库当前不可用" in text
+
+
+def test_kb_second_flood_wait_reports_failure_without_resending_result(sample_db):
+    update, message = fake_update(
+        reply_raises=lambda _text, _kwargs, attempt: RetryAfter(0) if attempt <= 2 else None
+    )
+    context = fake_context(sample_db, ["Echo"])
+
+    with pytest.raises(RetryAfter):
+        asyncio.run(kb_command(update, context))
+
+    assert message.replies == [(FLOOD_NOTICE, None)]
+    assert len(message.reply_kwargs) == 3
 
 
 def test_kb_flood_wait_retry_rechecks_authorization(sample_db):
