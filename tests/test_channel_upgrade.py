@@ -3162,3 +3162,36 @@ def test_telegram_deadline_survives_initial_and_queued_delivery(monkeypatch, sam
     drain()
     assert attempts == [2000, 2090, 2090]
     assert queue.get(-2001, 5100).next_attempt_at == 2120
+
+
+def test_newer_edits_keep_retry_deadlines_across_promotion_and_restart(tmp_path):
+    now = [1000.0]
+    options = dict(storage_path=tmp_path / "edits.json", clock=lambda: now[0], ttl_seconds=600)
+    queue = ChannelTaskQueue(**options)
+
+    def edit(version, delay):
+        return queue.enqueue(
+            chat_id=-2001, message_id=7100, chat_type="channel", plain=str(version),
+            html=None, is_edit=True, update_id=version, message_date_ts=1000.0,
+            length_limit=4096, reason="rate_limited", initial_delay_seconds=delay,
+        )
+
+    first = edit(1, 0)
+    assert first is not None and queue.lease_due() is first
+    edit(2, 90)
+    edit(3, 2)
+    queue.fail_or_requeue(-2001, 7100, reason="rate_limited", min_delay_seconds=75)
+    assert queue.lease_due() is None
+    edit(4, 1)
+    queue = ChannelTaskQueue(**options)
+    now[0] += 89
+    assert queue.lease_due() is None
+    now[0] += 1
+    last = queue.lease_due()
+    assert last is not None and last.update_id == 4
+    edit(5, 1)
+    queue.fail_or_requeue(-2001, 7100, reason="rate_limited", min_delay_seconds=120)
+    now[0] += 119
+    assert queue.lease_due() is None
+    now[0] += 1
+    assert queue.lease_due().update_id == 5
