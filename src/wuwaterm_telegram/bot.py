@@ -94,6 +94,7 @@ from .runtime_keys import (
     RATE_LIMITER_KEY,
     REJECT_LIMITER_KEY,
 )
+from .state_files import sync_parent
 from .settings import ChatSettings, ChatSettingsDurabilityError, ChatSettingsError
 from .state_paths import state_paths
 from .telegram_html import (
@@ -1463,7 +1464,7 @@ def _migrate_legacy_state_file(legacy: Path, target: Path, *, label: str) -> Non
         except FileExistsError:
             _validate_state_file(target, label=label)
             return
-        _fsync_state_parent(target)
+        sync_parent(target)
     except OSError as exc:
         raise StateMigrationError(f"could not migrate legacy {label}") from exc
     finally:
@@ -1494,19 +1495,6 @@ def _validate_state_file(path: Path, *, label: str) -> None:
         parse_channel_reply_payload(payload)
     except ChannelReplyPayloadError as exc:
         raise StateMigrationError(f"invalid {label} state file") from exc
-
-
-def _fsync_state_parent(path: Path) -> None:
-    if os.name == "nt":
-        return
-    flags = os.O_RDONLY
-    if hasattr(os, "O_DIRECTORY"):
-        flags |= os.O_DIRECTORY
-    fd = os.open(path.parent, flags)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def run_bot(db_path: str | Path, token: str | None = None) -> None:

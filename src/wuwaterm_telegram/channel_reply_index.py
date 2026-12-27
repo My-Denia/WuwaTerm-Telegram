@@ -7,12 +7,11 @@ import concurrent.futures
 from dataclasses import dataclass
 import json
 import logging
-import os
-import tempfile
 import time
 from pathlib import Path
 from typing import Callable, Literal
 
+from .state_files import staged_text, sync_parent
 from .channel_reply_schema import (
     CHANNEL_REPLY_INDEX_VERSION,
     MISSED_POSTS_MAX_ENTRIES,
@@ -35,10 +34,6 @@ OriginalPostClaimRole = Literal[
 
 class ChannelReplyIndexDurabilityError(OSError):
     """The new file is visible but its directory entry may not be durable."""
-
-
-def _flush_file(file) -> None:
-    file.flush()
 
 
 @dataclass(frozen=True)
@@ -670,27 +665,9 @@ class ChannelReplyIndex:
     def _write_payload(self, payload: dict) -> None:
         assert self.storage_path is not None
         self.storage_path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(
-            prefix=f".{self.storage_path.name}.", dir=self.storage_path.parent
-        )
+        with staged_text(self.storage_path) as file:
+            json.dump(payload, file, ensure_ascii=False, separators=(",", ":"))
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
-                _flush_file(f)
-                os.fsync(f.fileno())
-            os.replace(tmp, self.storage_path)
-            directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-            try:
-                directory_fd = os.open(self.storage_path.parent, directory_flags)
-                try:
-                    os.fsync(directory_fd)
-                finally:
-                    os.close(directory_fd)
-            except OSError as exc:
-                raise ChannelReplyIndexDurabilityError() from exc
-        except Exception:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+            sync_parent(self.storage_path)
+        except OSError as exc:
+            raise ChannelReplyIndexDurabilityError() from exc
