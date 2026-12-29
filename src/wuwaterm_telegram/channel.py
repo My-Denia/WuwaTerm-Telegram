@@ -129,6 +129,7 @@ TELEGRAM_UNREACHABLE = "telegram_unreachable"
 RECOVERABLE_CHANNEL_REASONS = frozenset(
     {
         "document_unavailable",
+        "translation_incomplete",
         "edit_yield",
         "queue_full",
         "llm_budget",
@@ -1350,6 +1351,8 @@ class _PostState:
         # already reports every 5xx as ``upstream``.
         if reason in {"llm_unavailable", "internal"}:
             reason = "upstream"
+        elif stage == "llm" and reason == "invalid_response":
+            reason = "translation_incomplete"
         self.event(stage, reason, **overrides)
         self.enqueue_for_recovery(reason)
         kind: ChannelOutcomeKind = (
