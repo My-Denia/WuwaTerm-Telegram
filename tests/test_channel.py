@@ -5578,7 +5578,8 @@ def test_post_rate_limited_by_core_waits_retry_after_and_is_delivered_once(sampl
     asyncio.run(run())
 
 
-def test_document_disconnect_replays_checked_spans_and_charges_full_reservation(sample_db):
+@pytest.mark.parametrize("failure", ["eof", "early-done", "empty", "duplicate", "cut"])
+def test_document_retry_replays_only_the_checked_prefix(sample_db, failure):
     from wuwaterm_telegram.channel import _handle_channel_post, execute_queued_channel_task
     from wuwaterm_telegram.channel_queue import ChannelTaskQueue
 
@@ -5599,18 +5600,30 @@ def test_document_disconnect_replays_checked_spans_and_charges_full_reservation(
         assert body["source"] == source and body["max_model_calls"] == 3
         assert body["structures"] == [{"at": 0, "hint": ""}, {"at": len(source), "hint": ""}]
         assert "example.org" not in request.content.decode()
-        stream = ": keepalive\n\n" + frame("start", direction="en", units=2)
+        stream = ": keepalive\n\n" + frame("start", direction="en", units=2, remaining=2 - len(body["done"]))
+        first = dict(start=0, end=1202, core_start=0, core_end=1200)
+        last = dict(start=1202, end=len(source), core_start=1202, core_end=len(source))
         if len(requests) == 1:
             assert body["done"] == []
-            stream += frame("segment", start=0, end=1202, core_start=0, core_end=1200,
-                            text="Wind.", kind="llm", dictionary_miss=False,
+            stream += frame("unit", **first)
+            stream += frame("segment", **first, text="Wind.", kind="llm", dictionary_miss=False,
                             parts=[dict(index=0, lo=0, hi=0, text=""),
                                    dict(index=1, lo=0, hi=1200, text="Wind.")])
-            stream += frame("draft", start=1202, text="discard me")
+            if failure == "eof":
+                stream += frame("draft", start=1202, text="discard me")
+            else:
+                if failure != "early-done":
+                    span = first if failure == "duplicate" else last
+                    if failure == "cut":
+                        span = dict(span, core_start=1203)
+                    stream += frame("unit", **span)
+                    stream += frame("segment", **span, text="  " if failure == "empty" else "wrong",
+                                    kind="llm", dictionary_miss=False)
+                stream += frame("complete", status="done", usage=dict(model_calls=1))
         else:
             assert body["done"] == [dict(start=0, end=1202, origin="machine", target="Wind.", refs=[])]
-            stream += frame("segment", start=1202, end=len(source), core_start=1202,
-                            core_end=len(source), text="Rain.", kind="llm", dictionary_miss=False,
+            stream += frame("unit", **last)
+            stream += frame("segment", **last, text="Rain.", kind="llm", dictionary_miss=False,
                             parts=[dict(index=1, lo=1202, hi=len(source), text="Rain."),
                                    dict(index=2, lo=0, hi=0, text="")])
             stream += frame("complete", status="done", usage=dict(model_calls=1))
@@ -5624,13 +5637,22 @@ def test_document_disconnect_replays_checked_spans_and_charges_full_reservation(
             date=datetime.now(timezone.utc), update_id=1,
         )
         try:
-            assert (await _handle_channel_post(update, ctx)).kind == "retryable_failure"
+            failed = await _handle_channel_post(update, ctx)
+            assert failed.kind == "retryable_failure"
+            assert failed.reason == ("request" if failure == "eof" else "translation_incomplete")
             assert not message.replies and not ctx.bot.sent_messages
             runtime = ctx.application.bot_data[CHANNEL_RUNTIME_KEY]
-            assert runtime.budget_remaining() == 17
+            # Only a received usage frame releases the unused reservation.
+            from wuwaterm_telegram.bot import _missed_post_lines
+            index = ctx.application.bot_data[CHANNEL_REPLY_INDEX_KEY]
+            if failure != "eof":
+                assert "1 条未收到完整译文" in _missed_post_lines(index)
+            left = 19 if failure == "early-done" else 17
+            assert runtime.budget_remaining() == left
             assert await queue.process_once(lambda task: execute_queued_channel_task(ctx.application, task))
             await _handle_channel_post(update, ctx)
-            assert len(requests) == 2 and runtime.budget_remaining() == 16
+            assert len(requests) == 2 and runtime.budget_remaining() == left - 1
+            assert not index.missed_posts()
             assert ctx.bot.sent_messages == [(-2001, '<a href="https://example.org/">Wind.\n\nRain.</a>')]
             assert not message.replies
         finally:

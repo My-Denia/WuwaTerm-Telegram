@@ -1508,23 +1508,22 @@ class HttpCoreBackend:
         try:
             data = resp.json()
         except ValueError:
-            return TranslationOutcome(
-                kind=KIND_ERROR,
-                text=TRANSLATION_UNAVAILABLE_NOTICE,
-                to_chinese=bool(to_chinese),
-                error_code="invalid_response",
-            )
+            data = None
         if not isinstance(data, Mapping):
+            data = {}
+        output = data.get("text")
+        direction = data.get("direction", "zh" if to_chinese else "en")
+        if (not isinstance(output, str) or (text.strip() and not output.strip())
+                or direction not in ("en", "zh") or body.get("to", direction) != direction):
             return TranslationOutcome(
                 kind=KIND_ERROR,
                 text=TRANSLATION_UNAVAILABLE_NOTICE,
                 to_chinese=bool(to_chinese),
                 error_code="invalid_response",
             )
-        direction = data.get("direction", "zh" if to_chinese else "en")
         return TranslationOutcome(
             kind=data.get("kind", KIND_LLM),
-            text=str(data.get("text", "")),
+            text=output,
             to_chinese=(direction == "zh"),
             dictionary_miss=bool(data.get("dictionary_miss", False)),
             markup_used=False,
@@ -1602,12 +1601,15 @@ class HttpCoreBackend:
             if before_request:
                 before_request()
             doc.used = doc.limit  # No terminal frame means no refund.
+            headers = {"Accept": "text/event-stream"}
+            if previous and not doc.markup:
+                headers["Prefer"] = "resume"
             async with self._client.stream(
                 "POST",
                 "/v1/documents/translations",
                 json=body,
                 timeout=timeout,
-                headers={"Accept": "text/event-stream"},
+                headers=headers,
             ) as response:
                 if response.status_code in (404, 405):
                     raise CoreBackendError("document_unavailable")
@@ -1618,23 +1620,30 @@ class HttpCoreBackend:
                         if response.status_code >= 500
                         else _extract_error_code(response)
                     )
+                started = False
+                unit = None
                 async for event, frame in _document_frames(response):
                     if event == "start":
-                        if frame["direction"] not in (
-                            "en",
-                            "zh",
-                        ) or doc.direction not in (None, frame["direction"]):
-                            raise ValueError("unexpected direction")
+                        if (started or frame["direction"] not in ("en", "zh")
+                                or doc.direction not in (None, frame["direction"])):
+                            raise ValueError("unexpected start")
+                        started = True
                         doc.direction = frame["direction"]
                         if progress:
                             progress.expect(frame["units"])
                     elif event == "unit":
+                        if not started or unit is not None:
+                            raise ValueError("unexpected announcement")
+                        unit = frame
                         if before_request:
                             before_request()
                         if progress:
                             await progress.before_llm_call()
                     elif event == "segment":
-                        doc.segments[frame["start"]] = frame
+                        if unit is None:
+                            raise ValueError("unannounced segment")
+                        doc.append(frame, unit)
+                        unit = None
                     elif event in ("complete", "error"):
                         calls = frame["usage"]["model_calls"]
                         if type(calls) is not int or not 0 <= calls <= doc.limit:
@@ -1647,7 +1656,11 @@ class HttpCoreBackend:
                                 if code in _ALLOWED_UPSTREAM_ERROR_CODES
                                 else "upstream"
                             )
+                        if not started or frame["status"] not in ("done", "partial"):
+                            raise ValueError("unexpected completion")
                         if frame["status"] == "done":
+                            if unit is not None:
+                                raise ValueError("unanswered unit")
                             return doc.finish()
                         if frame["reason"] == "rate_limited":
                             self._retry_not_before = max(
