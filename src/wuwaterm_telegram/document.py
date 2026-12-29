@@ -22,7 +22,7 @@ class Document:
         self.markup = protect_telegram_html(html) if html and telegram_html_has_tags(html) else None
         self.source = "".join(self.markup.visible_segments) if self.markup else plain
         self.direction = None if to_chinese is None else ("zh" if to_chinese else "en")
-        self.segments: dict[int, dict[str, Any]] = {}
+        self.segments: list[dict[str, Any]] = []
         self.limit = max(2, (len(self.source) + 1799) // 1800 + 1)
         self.used = 0
 
@@ -48,7 +48,7 @@ class Document:
             body["fallback_to_plain"] = True
         elif dictionary:
             body["fallback"] = "dictionary"
-        for start, s in sorted(self.segments.items()):
+        for s in self.segments:
             refs = [
                 dict(
                     kind=r["kind"],
@@ -60,7 +60,7 @@ class Document:
             ]
             body["done"].append(
                 dict(
-                    start=start,
+                    start=s["start"],
                     end=s["end"],
                     origin="machine",
                     target=s["text"],
@@ -69,46 +69,52 @@ class Document:
             )
         return body
 
+    def append(self, frame: dict, announced: dict) -> None:
+        """A retry may extend the checked prefix, never replace a previous unit."""
+        bounds = ("start", "core_start", "core_end", "end")
+        if any(type(frame[k]) is not int or frame[k] != announced[k] for k in bounds):
+            raise ValueError("unexpected unit")
+        a, lo, hi, b = (frame[k] for k in bounds)
+        cursor = self.segments[-1]["end"] if self.segments else 0
+        if not (cursor == a <= lo <= hi <= b <= len(self.source) and a < b):
+            raise ValueError("unexpected range")
+        if self.source[a:lo].strip() or self.source[hi:b].strip():
+            raise ValueError("untranslated source outside unit")
+        if not isinstance(frame["text"], str) or (not frame["text"].strip() and self.source[lo:hi].strip()):
+            raise ValueError("empty translation")
+        self.segments.append(frame)
+
     def finish(self) -> TranslationOutcome:
-        ordered = [self.segments[i] for i in sorted(self.segments)]
-        cursor = 0
-        plain = []
-        for s in ordered:
-            if not cursor == s["start"] <= s["core_start"] <= s["core_end"] <= s["end"]:
-                raise ValueError("incomplete document")
-            plain.extend(
-                (
-                    self.source[cursor : s["core_start"]],
-                    s["text"],
-                    self.source[s["core_end"] : s["end"]],
-                )
-            )
-            cursor = s["end"]
-        if cursor != len(self.source):
+        if self.source and (not self.segments or self.segments[-1]["end"] != len(self.source)):
             raise ValueError("missing tail")
-        text = "".join(plain)
+        text = "".join(
+            self.source[s["start"] : s["core_start"]] + s["text"] + self.source[s["core_end"] : s["end"]]
+            for s in self.segments
+        )
         formatted = False
         if self.markup:
             try:
-                text = self._restore(ordered)
+                text = self._restore(text)
                 formatted = True
-            except TelegramHTMLIntegrityError:
+            except (TelegramHTMLIntegrityError, IndexError, TypeError, KeyError):
+                # The checked plain text still belongs to this post.
                 pass
+        only = self.segments[0] if len(self.segments) == 1 else None
         return TranslationOutcome(
-            ordered[0]["kind"] if len(ordered) == 1 else KIND_LLM,
+            only["kind"] if only else KIND_LLM,
             text,
             to_chinese=self.direction == "zh",
             markup_used=formatted,
-            dictionary_miss=len(ordered) == 1 and ordered[0]["dictionary_miss"],
+            dictionary_miss=bool(only and only["dictionary_miss"]),
         )
 
-    def _restore(self, ordered: list[dict]) -> str:
+    def _restore(self, checked: str) -> str:
         # Replace backwards so a length change cannot shift a later source
         # offset. Empty strings and unaddressed structure groups stay local.
         visible = list(self.markup.visible_segments)
         structures = list(self.markup.structures)
         offsets = list(accumulate(map(len, visible), initial=0))
-        for segment in reversed(ordered):
+        for segment in reversed(self.segments):
             parts = segment.get("parts")
             if parts:
                 for p in reversed(parts):
@@ -140,7 +146,7 @@ class Document:
                 + visible[right][end - offsets[right] :]
             ]
             del structures[left:right]
-        if not structures:
+        if not structures or "".join(visible).strip() != checked.strip():
             raise TelegramHTMLIntegrityError("plain fallback")
         return restore_telegram_html(
             visible, ProtectedText(tuple(visible), tuple(structures))
