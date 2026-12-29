@@ -40,6 +40,35 @@ def _meta_payload() -> dict:
     }
 
 
+def test_only_checked_text_survives_an_invalid_translation_or_broken_markup():
+    def handler(request):
+        path = request.url.path
+        if path == "/v1/meta":
+            return httpx.Response(200, json=_meta_payload())
+        if path == "/v1/capabilities":
+            return httpx.Response(200, json={"capabilities": [CAP_DOCUMENT]})
+        if path == "/v1/translations":
+            return httpx.Response(200, json={"kind": "llm", "text": None, "direction": "en"})
+        from core_fakes import document_stream
+        assert path == "/v1/documents/translations"
+        body = json.loads(request.content)
+        stream = document_stream(body, lambda part: "Wind" if part else "")
+        return httpx.Response(200, text=stream.replace('"text": "Wind"', '"text": "Rain"', 1))
+
+    async def run():
+        backend = HttpCoreBackend("http://127.0.0.1:8000", transport=httpx.MockTransport(handler))
+        try:
+            empty = await backend.translate_text("风", to_chinese=False)
+            assert empty.failed and empty.error_code == "invalid_response"
+            from wuwaterm_telegram.document import Document
+            answer = await backend.translate_document(Document("风", "<b>风</b>", False))
+            assert answer.text == "Rain" and not answer.markup_used
+        finally:
+            await backend.aclose()
+
+    asyncio.run(run())
+
+
 def test_capability_tokens_follow_kebab_case_contract():
     for token in (
         CAP_DOCUMENT,

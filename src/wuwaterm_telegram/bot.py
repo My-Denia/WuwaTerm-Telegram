@@ -2761,6 +2761,7 @@ def _missed_post_lines(reply_index: ChannelReplyIndex) -> str:
         if row["outcome"] == "rule"
     )
     detail = "、".join(f"{label} {count}" for label, count in rules.most_common())
+    incomplete = sum(row["reason"] == "translation_incomplete" for row in rows)
     missing = sum(row["reason"] == "document_unavailable" for row in rows)
     yielded = sum(row["reason"] == "edit_yield" for row in rows)
     return (
@@ -2770,6 +2771,7 @@ def _missed_post_lines(reply_index: ChannelReplyIndex) -> str:
         f"排队或调用次数超限 {counts['capacity']}，翻译失败 {counts['failed']}，"
         f"发送失败或结果不明 {counts['delivery']}"
         + (f"\n其中因优先翻译新帖而还没更新的编辑：{yielded}" if yielded else "")
+        + (f"\n其中有 {incomplete} 条未收到完整译文，请检查翻译服务和重试队列。" if incomplete else "")
         + (f"\nCore 不支持文档翻译，受影响的长文或带格式帖子：{missing}" if missing else "")
     )
 
