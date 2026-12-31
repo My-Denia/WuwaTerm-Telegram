@@ -203,6 +203,9 @@ def _wal_checksum(data: bytes, s0: int, s1: int, big_endian: bool) -> tuple[int,
     return s0, s1
 
 
+# One-way pre-0.20.10 migration only (0.20.10–0.21.x supports 0.20.9 rollback).
+# Retire in 0.22.0 once the rollback floor is 0.20.10 and all managed queues use
+# DELETE. Block non-empty legacy WALs and require migration via the last 0.21.x.
 def _verify_wal_integrity(wal_path: Path) -> tuple[bool, str]:
     """Fail-closed WAL header and active-frame checksum check before SQLite opens."""
     try:
@@ -973,39 +976,6 @@ class ChannelTaskQueue:
         if not replies or index.is_partial_delivery(*rec.post_key, now=now):
             return False
         return rec.expected_chunks is None or len(replies) >= rec.expected_chunks
-
-    def reconcile_with_reply_index(
-        self, reply_index: ChannelReplyIndex, *, now: float | None = None
-    ) -> bool:
-        self._reply_index = reply_index
-        if self._load_error is not None or self._conn is None:
-            return False
-        now = self._clock() if now is None else now
-        reconciled: list[tuple[int, int]] = []
-        wiped: list[tuple[int, ChannelTaskState]] = []
-
-        def _tx(conn: sqlite3.Connection) -> bool:
-            expired = conn.execute("DELETE FROM delivery_records WHERE expires_at<=?", (now,)).rowcount
-            for row in conn.execute(_DELIVERY_SELECT).fetchall():
-                rec = _row_to_delivery(row)
-                if not self._reply_index_proves_complete(rec, now):
-                    continue
-                conn.execute("DELETE FROM delivery_records WHERE chat_id=? AND message_id=?", rec.post_key)
-                reconciled.append(rec.post_key)
-                if _fetch_task_row(conn, *rec.post_key) is None:
-                    self._promote_supersede_in_tx(conn, rec.post_key, now=now, wiped=wiped)
-            return bool(expired or reconciled)
-
-        ok, changed = self._write_tx(_tx, now=now)
-        if not ok:
-            return False
-        self._wipe_handles(wiped)
-        self._counts["completed"] += len(reconciled)
-        for cid, mid in reconciled:
-            LOGGER.info("channel_queue action=reconciled_completed chat=%s message=%s", redact_id(cid), redact_id(mid))
-        if changed:
-            self._signal_wakeup()
-        return bool(changed)
 
     # ------------------------------------------------------------------
     # Delivery records & write-ahead gate
