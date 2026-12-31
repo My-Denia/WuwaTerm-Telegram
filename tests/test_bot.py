@@ -4896,24 +4896,24 @@ def test_shutdown_continues_all_cleanup_steps_when_earlier_step_fails(
 def test_channel_queue_stop_is_idempotent_on_repeated_calls(tmp_path):
     from wuwaterm_telegram.channel_queue import ChannelTaskQueue
 
-    persist_calls = [0]
-    queue = ChannelTaskQueue(storage_path=tmp_path / "channel_queue.json")
-    orig_persist = queue._persist
+    checkpoint_calls = [0]
+    queue = ChannelTaskQueue(storage_path=tmp_path / "channel_queue.db")
+    orig_checkpoint = queue.checkpoint
 
-    def tracked_persist(*args, **kwargs):
-        persist_calls[0] += 1
-        return orig_persist(*args, **kwargs)
+    def tracked_checkpoint(*args, **kwargs):
+        checkpoint_calls[0] += 1
+        return orig_checkpoint(*args, **kwargs)
 
-    queue._persist = tracked_persist  # type: ignore[method-assign]
+    queue.checkpoint = tracked_checkpoint  # type: ignore[method-assign]
 
     async def run():
         await queue.stop()
-        first_count = persist_calls[0]
+        first_count = checkpoint_calls[0]
         await queue.stop()
-        assert persist_calls[0] == first_count
+        assert checkpoint_calls[0] == first_count
 
     asyncio.run(run())
-    assert persist_calls[0] == 1
+    assert checkpoint_calls[0] == 1
 
 
 def test_from_env_parses_channel_operation_max_seconds(monkeypatch):
@@ -4967,7 +4967,7 @@ def test_t2_status_unknown_admin_controls_and_permission_gates(
     from wuwaterm_telegram.channel_queue import ChannelTaskQueue
     from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
 
-    storage = tmp_path / "admin_unknown_queue.json"
+    storage = tmp_path / "admin_unknown_queue.db"
     now = [time.time()]
     queue = ChannelTaskQueue(
         post_max_age_seconds=86400.0,
@@ -5064,15 +5064,15 @@ def test_t2_status_unknown_admin_controls_and_permission_gates(
     assert "8002" in msg_own.replies[0][0]
 
     # Discard persistence failure rolls back cleanly without losing record.
-    orig_persist = queue._persist
-    monkeypatch.setattr(queue, "_persist", lambda *, now=None: False)
+    assert queue._conn is not None
+    queue._conn.execute("PRAGMA query_only = ON")
     upd_df, msg_df = fake_update(chat_id=1, chat_type="private", user_id=11)
     ctx_df = fake_context(sample_db, ["unknown", "discard", "-2002", "8002"])
     ctx_df.application.bot_data[CHANNEL_QUEUE_KEY] = queue
     asyncio.run(status_command(upd_df, ctx_df))
     assert queue.has_delivery_unknown(-2002, 8002) is True
     assert "持久化" in msg_df.replies[0][0]
-    monkeypatch.setattr(queue, "_persist", orig_persist)
+    queue._conn.execute("PRAGMA query_only = OFF")
 
     upd_d, msg_d = fake_update(chat_id=1, chat_type="private", user_id=11)
     ctx_d = fake_context(sample_db, ["unknown", "discard", "-2002", "8002"])
@@ -5127,7 +5127,7 @@ def test_t2_post_stop_cancels_direct_translating_and_marks_hung_direct_deliverin
     from wuwaterm_telegram.channel_queue import ChannelTaskQueue
     from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
 
-    storage = tmp_path / "direct_shutdown_queue.json"
+    storage = tmp_path / "direct_shutdown_queue.db"
     app = create_application(
         "123:ABC",
         sample_db,
