@@ -8,7 +8,7 @@ from html.parser import HTMLParser
 import re
 from typing import Callable
 
-from .telegram_text import TELEGRAM_TEXT_MESSAGE_LIMIT, telegram_text_units
+from .telegram_text import TELEGRAM_TEXT_MESSAGE_LIMIT, split_telegram_text, telegram_text_units
 
 
 # Telegram's HTML subset (including Bot API 10.0 / PTB 22.8 tg-time):
@@ -690,3 +690,23 @@ def split_telegram_html(
     if "".join(rebuilt_visible_parts) != original_visible:
         return None
     return chunks
+
+
+def prepare_telegram_chunks(
+    text: str, parse_mode: str | None, *, allow_html_split: bool = False,
+    limit: int = TELEGRAM_TEXT_MESSAGE_LIMIT,
+) -> tuple[list[str], str | None]:
+    if parse_mode != "HTML":
+        return split_telegram_text(text, limit=limit), parse_mode
+    text = normalize_telegram_html(text)
+    visible = strip_telegram_html(text)
+    if validate_telegram_html(text):
+        if telegram_text_units(visible) <= limit:
+            return [text], parse_mode
+        if allow_html_split and telegram_html_has_tags(text):
+            chunks = split_telegram_html(
+                text, limit=limit, unit_counter=telegram_text_units, max_raw_units=limit
+            )
+            if chunks:
+                return chunks, parse_mode
+    return split_telegram_text(visible, limit=limit), None

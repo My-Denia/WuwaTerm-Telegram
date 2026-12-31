@@ -690,7 +690,7 @@ async def _point_to_shared_result(
         try:
             sent = await send_with_presend_retry(send_pointer, retry_gate=gate)
         except TelegramError as exc:
-            if not _missing_reply_target(exc):
+            if not isinstance(exc, BadRequest) or not b._bad_request_is_missing_reply_target(exc):
                 await _notice_failed_delivery(update, job, exc, gate)
                 return
             sent = None  # the old pointer is gone; a plain answer still works
@@ -717,11 +717,6 @@ def _message_ids(messages: list) -> list[int]:
     return [
         int(m.message_id) for m in messages if getattr(m, "message_id", None) is not None
     ]
-
-
-def _missing_reply_target(exc: TelegramError) -> bool:
-    """Whether the only problem is that the message being replied to is gone."""
-    return isinstance(exc, BadRequest) and "message to be replied not found" in str(exc).lower()
 
 
 def _delivery_failure_notice(exc: TelegramError, *, partial: bool) -> str:

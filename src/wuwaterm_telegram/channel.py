@@ -78,14 +78,13 @@ from .runtime_keys import (
 from .settings import ChatSettings
 from .telegram_html import (
     normalize_telegram_html,
-    split_telegram_html,
+    prepare_telegram_chunks,
     strip_telegram_html,
     telegram_html_has_tags,
     validate_telegram_html,
 )
 from .telegram_text import (
     TELEGRAM_TEXT_MESSAGE_LIMIT,
-    split_telegram_text,
     telegram_text_units,
 )
 if TYPE_CHECKING:
@@ -898,26 +897,6 @@ def _unavailable_error(reason: str) -> LLMTranslationError:
     return LLMTranslationError(TRANSLATION_UNAVAILABLE_NOTICE, reason=reason)
 
 
-def _budget_refusal(budget: OperationExecutionBudget) -> LLMTranslationError | None:
-    """The error to raise when this budget is already spent or expired."""
-    if budget.is_cancelled:
-        return _unavailable_error("cancelled")
-    if budget.deadline_expired():
-        return _unavailable_error("timeout")
-    remaining = budget.remaining_seconds()
-    if remaining is not None and remaining <= 0.0:
-        return _unavailable_error("timeout")
-    return None
-
-
-async def _run_coro_with_budget_cancel(
-    coro,
-    budget: OperationExecutionBudget,
-):
-    """Await ``coro`` with immediate budget-cancel and total-deadline interrupts."""
-    return await budget.run(coro)
-
-
 def _release_unentered_admission(admission) -> None:
     """Release pending slot & reserved budget tokens if ``__aenter__`` never ran."""
     if getattr(admission, "_entered", False):
@@ -938,15 +917,6 @@ async def _enter_admission_with_budget(
     entering, cancellation before/during ``__aenter__``, or cancellation racing
     with acquisition), the reservation is released exactly once.
     """
-    refusal = _budget_refusal(budget)
-    if refusal is not None:
-        _release_unentered_admission(admission)
-        raise refusal
-    semaphore = getattr(getattr(admission, "_runtime", None), "_semaphore", None)
-    if semaphore is not None and not semaphore.locked():
-        await admission.__aenter__()
-        return
-
     aenter_started = False
     entered = False
 
@@ -957,7 +927,12 @@ async def _enter_admission_with_budget(
         entered = True
 
     try:
-        await _run_coro_with_budget_cancel(_acquire(), budget)
+        semaphore = getattr(getattr(admission, "_runtime", None), "_semaphore", None)
+        if semaphore is not None and not semaphore.locked():
+            budget.check_not_stopped()
+            await _acquire()
+        else:
+            await budget.run(_acquire())
     except BaseException:
         if entered or getattr(admission, "_entered", False):
             await admission.__aexit__(None, None, None)
@@ -2455,25 +2430,11 @@ async def _send_and_record_chunk(
 def _channel_delivery_chunks(
     text: str, parse_mode: str | None, mode: str
 ) -> tuple[list[str], str | None, str]:
-    if parse_mode == "HTML":
-        text = normalize_telegram_html(text)
-        visible_text = strip_telegram_html(text)
-        if telegram_text_units(visible_text) > TELEGRAM_TEXT_MESSAGE_LIMIT:
-            if telegram_html_has_tags(text):
-                html_chunks = split_telegram_html(
-                    text,
-                    limit=TELEGRAM_TEXT_MESSAGE_LIMIT,
-                    unit_counter=telegram_text_units,
-                    max_raw_units=TELEGRAM_TEXT_MESSAGE_LIMIT,
-                )
-                if html_chunks:
-                    return html_chunks, "HTML", f"{mode}-{LONG_HTML_OUTPUT_MODE_SUFFIX}"
-            return split_telegram_text(visible_text), None, f"{mode}-{LONG_OUTPUT_MODE_SUFFIX}"
-        return [text], parse_mode, mode
-    chunks = split_telegram_text(text)
+    chunks, chunk_mode = prepare_telegram_chunks(text, parse_mode, allow_html_split=True)
     if len(chunks) > 1:
-        return chunks, parse_mode, f"{mode}-{LONG_OUTPUT_MODE_SUFFIX}"
-    return chunks, parse_mode, mode
+        suffix = LONG_HTML_OUTPUT_MODE_SUFFIX if chunk_mode == "HTML" else LONG_OUTPUT_MODE_SUFFIX
+        mode = f"{mode}-{suffix}"
+    return chunks, chunk_mode, mode
 
 
 async def _edit_reply_chunks(
