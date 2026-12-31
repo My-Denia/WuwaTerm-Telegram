@@ -4896,24 +4896,24 @@ def test_shutdown_continues_all_cleanup_steps_when_earlier_step_fails(
 def test_channel_queue_stop_is_idempotent_on_repeated_calls(tmp_path):
     from wuwaterm_telegram.channel_queue import ChannelTaskQueue
 
-    checkpoint_calls = [0]
+    prune_expired_calls = [0]
     queue = ChannelTaskQueue(storage_path=tmp_path / "channel_queue.db")
-    orig_checkpoint = queue.checkpoint
+    orig_prune_expired = queue.prune_expired
 
-    def tracked_checkpoint(*args, **kwargs):
-        checkpoint_calls[0] += 1
-        return orig_checkpoint(*args, **kwargs)
+    def tracked_prune_expired(*args, **kwargs):
+        prune_expired_calls[0] += 1
+        return orig_prune_expired(*args, **kwargs)
 
-    queue.checkpoint = tracked_checkpoint  # type: ignore[method-assign]
+    queue.prune_expired = tracked_prune_expired  # type: ignore[method-assign]
 
     async def run():
         await queue.stop()
-        first_count = checkpoint_calls[0]
+        first_count = prune_expired_calls[0]
         await queue.stop()
-        assert checkpoint_calls[0] == first_count
+        assert prune_expired_calls[0] == first_count
 
     asyncio.run(run())
-    assert checkpoint_calls[0] == 1
+    assert prune_expired_calls[0] == 1
 
 
 def test_from_env_parses_channel_operation_max_seconds(monkeypatch):
