@@ -4138,12 +4138,98 @@ def test_sqlite_queue_flushed_unknown_scrubs_task_body_and_busy_checkpoint_retri
             reader.execute("ROLLBACK")
             reader.close()
 
-        # Next sweeper prune retries checkpoint -> busy=0 clears flag and erases sentinel_b.
+        # Before retry deadline, prune_expired does not spam checkpoint retries.
+        queue.prune_expired(now=now[0])
+        assert queue._wal_scrub_pending is True
+
+        # After retry deadline elapses, sweeper prune retries -> busy=0 clears flag & erases sentinel_b.
+        now[0] += 0.1
         queue.prune_expired(now=now[0])
         assert queue._wal_scrub_pending is False
         assert sentinel_b.encode("utf-8") not in _queue_disk_bytes(db_path)
     finally:
         queue.close()
+
+
+def test_sqlite_queue_busy_checkpoint_backs_off_without_worker_sweeper_ping_pong(tmp_path):
+    import sqlite3
+
+    db_path = tmp_path / "busy_backoff.db"
+    sentinel = "BUSY_BACKOFF_NO_SPIN_SENTINEL_8150"
+
+    async def exercise() -> None:
+        queue = ChannelTaskQueue(
+            ttl_seconds=300.0,
+            post_max_age_seconds=86400.0,
+            base_backoff_seconds=0.25,
+            storage_path=db_path,
+        )
+        checkpoint_calls = 0
+        orig_checkpoint = queue.checkpoint
+
+        def counted_checkpoint(*, now=None):
+            nonlocal checkpoint_calls
+            checkpoint_calls += 1
+            return orig_checkpoint(now=now)
+
+        queue.checkpoint = counted_checkpoint  # type: ignore[method-assign]
+
+        async def noop_executor(task):
+            return TaskExecutionOutcome("completed", "ok")
+
+        assert (
+            queue.enqueue(
+                chat_id=-2001,
+                message_id=8150,
+                chat_type="supergroup",
+                plain=sentinel,
+                html=None,
+                is_edit=False,
+                update_id=1,
+                message_date_ts=time.time(),
+                length_limit=4096,
+                reason="timeout",
+                initial_delay_seconds=60.0,
+            )
+            is not None
+        )
+
+        reader = sqlite3.connect(str(db_path), isolation_level=None)
+        queue.start(noop_executor, poll_interval_seconds=60.0)
+        try:
+            await asyncio.sleep(0.03)
+            # Hold an active read snapshot so PRAGMA wal_checkpoint(TRUNCATE) returns busy=1.
+            reader.execute("BEGIN")
+            reader.execute("SELECT COUNT(*) FROM queue_tasks").fetchone()
+
+            calls_before = checkpoint_calls
+            queue.complete(-2001, 8150)
+            assert queue._wal_scrub_pending is True
+            assert queue._next_wait_seconds(None) is None  # worker is NOT woken for scrub retry
+            assert queue._next_wait_seconds(None, expiry_only=True) is not None
+
+            # Wait 0.12s (inside the 0.25s backoff window): must NOT hot-loop or ping-pong!
+            await asyncio.sleep(0.12)
+            assert checkpoint_calls - calls_before == 1
+
+            # Release read snapshot and wait past backoff window -> sweeper scrubs WAL cleanly.
+            reader.execute("ROLLBACK")
+            reader.close()
+            deadline = time.monotonic() + 1.5
+            while queue._wal_scrub_pending and time.monotonic() < deadline:
+                await asyncio.sleep(0.03)
+            assert queue._wal_scrub_pending is False
+            assert checkpoint_calls - calls_before <= 3
+            assert sentinel.encode("utf-8") not in _queue_disk_bytes(db_path)
+        finally:
+            try:
+                reader.close()
+            except sqlite3.Error:
+                pass
+            await queue.stop()
+            queue.close()
+
+    asyncio.run(exercise())
 
 
 def test_sqlite_queue_reopen_db_and_legacy_archive_fail_closed_on_0600_chmod_error(

@@ -525,6 +525,7 @@ class ChannelTaskQueue:
         # Body-free in-memory fallback when mark_delivery_unknown cannot write to DB.
         self._unpersisted_unknowns: dict[tuple[int, int], DeliveryRecord] = {}
         self._wal_scrub_pending = False
+        self._wal_scrub_retry_at: float | None = None
         self._counts: Counter[str] = Counter()
         self._persist_failures = 0
         self._last_persist_ok: bool | None = None
@@ -558,26 +559,45 @@ class ChannelTaskQueue:
     def persistence_error(self) -> str | None:
         return self._load_error
 
-    def checkpoint(self) -> bool:
+    def checkpoint(self, *, now: float | None = None) -> bool:
         """Flush WAL frames into the main DB and truncate ``-wal``."""
         if self.storage_path is None or self._conn is None or self._load_error is not None:
             return self._load_error is None
+        conn = self._conn
         try:
-            row = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            # Never stall the asyncio loop for busy_timeout on a concurrent reader;
+            # return immediately with busy!=0 and retry after _wal_scrub_retry_at.
+            conn.execute("PRAGMA busy_timeout=0")
+            try:
+                row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            finally:
+                try:
+                    conn.execute("PRAGMA busy_timeout=5000")
+                except sqlite3.Error:
+                    pass
             _chmod_db_files(self.storage_path)
             if row is not None and row[0] != 0:
+                was_pending = self._wal_scrub_pending
                 self._wal_scrub_pending = True
-                self._signal_wakeup()
+                retry_base = self._clock() if now is None else now
+                self._wal_scrub_retry_at = retry_base + self._retry_wakeup_interval()
+                if not was_pending:
+                    self._signal_expiry_wakeup()
                 LOGGER.warning(
                     "channel_queue checkpoint incomplete busy=%s log=%s checkpointed=%s",
                     row[0], row[1], row[2],
                 )
                 return False
             self._wal_scrub_pending = False
+            self._wal_scrub_retry_at = None
             return True
         except sqlite3.Error as exc:
+            was_pending = self._wal_scrub_pending
             self._wal_scrub_pending = True
-            self._signal_wakeup()
+            retry_base = self._clock() if now is None else now
+            self._wal_scrub_retry_at = retry_base + self._retry_wakeup_interval()
+            if not was_pending:
+                self._signal_expiry_wakeup()
             LOGGER.warning("channel_queue checkpoint failed error_type=%s", safe_error_type(exc))
             return False
 
@@ -595,6 +615,7 @@ class ChannelTaskQueue:
         self._live_tasks.clear()
         self._unpersisted_unknowns.clear()
         self._wal_scrub_pending = False
+        self._wal_scrub_retry_at = None
 
     def _close_conn_only(self) -> None:
         if self._conn is not None:
@@ -611,6 +632,7 @@ class ChannelTaskQueue:
         self._live_tasks.clear()
         self._unpersisted_unknowns.clear()
         self._wal_scrub_pending = False
+        self._wal_scrub_retry_at = None
         self._counts.clear()
         self._load_error = error_code
         self._corrupt_source = source
@@ -1136,14 +1158,18 @@ class ChannelTaskQueue:
             if handle is not None:
                 _wipe_task(handle, terminal_state)
 
-    def _checkpoint_after_body_wipe(self, wiped_body: bool) -> None:
+    def _checkpoint_after_body_wipe(self, wiped_body: bool, *, now: float | None = None) -> None:
         """Immediately scrub WAL frames after any task body is deleted or overwritten."""
         if self.storage_path is None or self._conn is None or self._load_error is not None:
             return
+        now_ts = self._clock() if now is None else now
         if wiped_body:
-            self._wal_scrub_pending = True
-        if self._wal_scrub_pending:
-            self.checkpoint()
+            self.checkpoint(now=now_ts)
+            return
+        if self._wal_scrub_pending and (
+            self._wal_scrub_retry_at is None or now_ts >= self._wal_scrub_retry_at
+        ):
+            self.checkpoint(now=now_ts)
 
     def _retry_wakeup_interval(self) -> float:
         return min(0.5, max(0.05, self.base_backoff_seconds)) if self.base_backoff_seconds > 0 else 0.25
@@ -1914,7 +1940,12 @@ class ChannelTaskQueue:
         return expired_count
 
     def _apply_prune_side_effects(
-        self, expired_count: int, wiped: list[tuple[int, ChannelTaskState]], ram_wiped_ids: list[int]
+        self,
+        expired_count: int,
+        wiped: list[tuple[int, ChannelTaskState]],
+        ram_wiped_ids: list[int],
+        *,
+        now: float | None = None,
     ) -> None:
         self._counts["expired"] += sum(1 for _, st in wiped if st == ChannelTaskState.EXPIRED)
         self._wipe_handles(wiped)
@@ -1926,7 +1957,7 @@ class ChannelTaskQueue:
                 ram_wiped = True
         if expired_count:
             LOGGER.info("channel_queue action=expired count=%s", expired_count)
-        self._checkpoint_after_body_wipe(bool(expired_count or ram_wiped or wiped))
+        self._checkpoint_after_body_wipe(bool(expired_count or ram_wiped or wiped), now=now)
 
     def prune_expired(self, *, now: float | None = None) -> int:
         if self._load_error is not None or self._conn is None:
@@ -1944,12 +1975,11 @@ class ChannelTaskQueue:
 
         ok, expired_n = self._write_tx(_tx)
         if not ok or expired_n is None:
-            if self._wal_scrub_pending:
-                self.checkpoint()
+            self._checkpoint_after_body_wipe(False, now=now)
             return 0
         for k in flushed_keys:
             self._unpersisted_unknowns.pop(k, None)
-        self._apply_prune_side_effects(expired_n, wiped, ram_wiped)
+        self._apply_prune_side_effects(expired_n, wiped, ram_wiped, now=now)
         if expired_n > 0 or settled_del:
             self._signal_wakeup()
         return expired_n
@@ -2449,13 +2479,19 @@ class ChannelTaskQueue:
             for live in self._live_tasks.values()
             if live.state == ChannelTaskState.DELIVERING and (live.plain or live.html is not None)
         ]
-        # Retry flushing unpersisted unknowns or busy WAL scrubs instead of sleeping forever.
-        if self._unpersisted_unknowns or self._wal_scrub_pending:
-            retry_at = now + self._retry_wakeup_interval()
-            candidates.append(retry_at)
+        # Retry flushing unpersisted unknowns; only the expiry sweeper owns busy WAL scrub retries.
+        if self._unpersisted_unknowns:
+            candidates.append(now + self._retry_wakeup_interval())
             for rec in self._unpersisted_unknowns.values():
                 if rec.expires_at > now:
                     candidates.append(rec.expires_at)
+        if expiry_only and self._wal_scrub_pending:
+            retry_at = (
+                self._wal_scrub_retry_at
+                if self._wal_scrub_retry_at is not None
+                else now + self._retry_wakeup_interval()
+            )
+            candidates.append(retry_at)
         queries = [
             "SELECT MIN(expires_at) FROM queue_tasks WHERE state != 'delivering'",
             "SELECT MIN(expires_at) FROM delivery_records WHERE state != 'delivering'",
@@ -2541,6 +2577,13 @@ class ChannelTaskQueue:
             persistence_corrupt=False, persistence_error="",
             dropped_persistence_locked=self._counts["dropped_persistence_locked"],
         )
+
+    def _signal_expiry_wakeup(self) -> None:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._expiry_wakeup.set()
 
     def _signal_wakeup(self) -> None:
         try:
