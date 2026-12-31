@@ -633,6 +633,14 @@ def _resolve_execution_budget(
     return current_execution_budget()
 
 
+def _check_probe_budget(budget: OperationExecutionBudget | None) -> None:
+    if budget is not None:
+        try:
+            budget.check_not_stopped()
+        except LLMTranslationError as exc:
+            raise CoreBackendError(exc.reason) from exc
+
+
 def _check_budget_before_call(
     budget: OperationExecutionBudget | None,
     *,
@@ -797,90 +805,17 @@ class HttpCoreBackend:
         self._inflight_probe_waiters.setdefault(shared_task, set()).add(
             waiter_token
         )
-        remove_cb: Callable[[], None] | None = None
-        timer: asyncio.TimerHandle | None = None
-        on_shared_done: Callable[[asyncio.Task[CoreMeta]], None] | None = None
+
+        async def wait_for_probe() -> CoreMeta:
+            return await asyncio.shield(shared_task)
 
         try:
-            remaining: float | None = None
-            if budget is not None:
-                if budget.is_cancelled:
-                    raise CoreBackendError("cancelled")
-                if budget.deadline_expired():
-                    raise CoreBackendError("timeout")
-                remaining = budget.remaining_seconds()
-                if remaining is not None and remaining <= 0.0:
-                    raise CoreBackendError("timeout")
-            if shared_task.done():
-                return await asyncio.shield(shared_task)
-
-            loop = asyncio.get_running_loop()
-            waiter: asyncio.Future[CoreMeta] = loop.create_future()
-
-            def _on_shared_done(done_task: asyncio.Task[CoreMeta]) -> None:
-                if waiter.done():
-                    return
-                if done_task.cancelled():
-                    waiter.cancel()
-                    return
-                exc = done_task.exception()
-                if exc is not None:
-                    waiter.set_exception(exc)
-                else:
-                    waiter.set_result(done_task.result())
-
-            on_shared_done = _on_shared_done
-            shared_task.add_done_callback(_on_shared_done)
-            cancelled_by_budget = False
-            timed_out_by_budget = False
-
-            if budget is not None:
-                def _on_budget_cancel() -> None:
-                    nonlocal cancelled_by_budget
-                    cancelled_by_budget = True
-                    if not waiter.done():
-                        waiter.cancel()
-
-                remove_cb = budget.add_cancel_callback(_on_budget_cancel)
-
-            if remaining is not None:
-                def _on_deadline() -> None:
-                    nonlocal timed_out_by_budget
-                    timed_out_by_budget = True
-                    if not waiter.done():
-                        waiter.cancel()
-
-                timer = loop.call_later(remaining, _on_deadline)
-
-            outer_task = asyncio.current_task()
-            initial_cancelling = (
-                outer_task.cancelling() if outer_task is not None else 0
-            )
-            try:
-                return await waiter
-            except asyncio.CancelledError:
-                outer_cancelled = (
-                    outer_task is not None
-                    and outer_task.cancelling() > initial_cancelling
-                )
-                if outer_cancelled:
-                    raise
-                if budget is not None and (
-                    cancelled_by_budget or budget.is_cancelled
-                ):
-                    raise CoreBackendError("cancelled") from None
-                if budget is not None and (
-                    timed_out_by_budget or budget.deadline_expired()
-                ):
-                    raise CoreBackendError("timeout") from None
-                raise
+            if budget is None:
+                return await wait_for_probe()
+            return await budget.run(wait_for_probe())
+        except LLMTranslationError as exc:
+            raise CoreBackendError(exc.reason) from exc
         finally:
-            if timer is not None:
-                timer.cancel()
-            if remove_cb is not None:
-                remove_cb()
-            if on_shared_done is not None:
-                shared_task.remove_done_callback(on_shared_done)
             waiters = self._inflight_probe_waiters.get(shared_task)
             if waiters is not None:
                 waiters.discard(waiter_token)
@@ -1020,15 +955,7 @@ class HttpCoreBackend:
         execution_budget: OperationExecutionBudget | None = None,
     ) -> CoreMeta:
         budget = _resolve_execution_budget(execution_budget)
-        if budget is not None:
-            if budget.is_cancelled:
-                raise CoreBackendError("cancelled")
-            if budget.deadline_expired():
-                raise CoreBackendError("timeout")
-            remaining = budget.remaining_seconds()
-            if remaining is not None and remaining <= 0.0:
-                raise CoreBackendError("timeout")
-
+        _check_probe_budget(budget)
         now = self._clock()
         if (
             not force
@@ -1066,38 +993,19 @@ class HttpCoreBackend:
     ) -> CoreMeta | None:
         """Refresh cached metadata/capabilities with cooldown & single-flight dedup."""
         budget = _resolve_execution_budget(execution_budget)
-        if budget is not None:
-            if budget.is_cancelled:
-                raise CoreBackendError("cancelled")
-            if budget.deadline_expired():
-                raise CoreBackendError("timeout")
-            remaining = budget.remaining_seconds()
-            if remaining is not None and remaining <= 0.0:
-                raise CoreBackendError("timeout")
-
+        _check_probe_budget(budget)
         now = self._clock()
-        if self._cached_meta is not None and self._cached_at is not None:
-            if (now - self._cached_at) < self._effective_cache_ttl():
-                return self._cached_meta
         inflight = self._inflight_probe
-        if inflight is not None and not inflight.done():
-            try:
-                return await self._await_shared_probe_with_budget(
-                    inflight, budget=budget
-                )
-            except CoreBackendError as exc:
-                if budget is not None and exc.code in {"cancelled", "timeout"}:
-                    raise
-                return self._cached_meta
         if (
-            self._last_probe_attempt_at is not None
+            (inflight is None or inflight.done())
+            and self._last_probe_attempt_at is not None
             and (now - self._last_probe_attempt_at)
             < self._capability_retry_cooldown_seconds
         ):
             return self._cached_meta
         try:
             return await self.probe_capabilities(
-                force=True, execution_budget=budget
+                execution_budget=budget
             )
         except CoreBackendError as exc:
             if budget is not None and exc.code in {"cancelled", "timeout"}:
