@@ -5796,8 +5796,12 @@ def test_plain_document_fallback_keeps_visible_url_and_ampersand(sample_db):
     target = "See https://example.org, join us for A&B"
 
     def handler(request):
-        if request.method == "GET":
-            return httpx.Response(200, json={"llm_configured": True, "capabilities": ["document-translation-v1"]})
+        if request.url.path == "/v1/meta":
+            return httpx.Response(200, json={"llm_configured": True})
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={"capabilities": ["document-translation-v1"]})
+        if request.url.path == "/v1/terms":
+            return httpx.Response(200, json={"matches": []})
         assert request.url.path == "/v1/documents/translations"
         body = json.loads(request.content)
         assert body["source"] == source and body["fallback_to_plain"]
