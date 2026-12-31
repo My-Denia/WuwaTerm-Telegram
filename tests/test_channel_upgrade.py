@@ -7,6 +7,7 @@ import asyncio
 from datetime import datetime, timezone
 import logging
 import os
+from pathlib import Path
 import stat
 import time
 from types import SimpleNamespace
@@ -441,11 +442,20 @@ def test_delete_reply_chunks_uses_flood_retry(monkeypatch, sample_db):
 # ---------------------------------------------------------------------------
 
 
+def _queue_disk_bytes(db_path: Path) -> bytes:
+    """Read raw bytes from SQLite DB + WAL sidecar for physical privacy checks."""
+    chunks = [db_path.read_bytes()] if db_path.exists() else []
+    wal = Path(f"{db_path}-wal")
+    if wal.exists():
+        chunks.append(wal.read_bytes())
+    return b"".join(chunks)
+
+
 def test_channel_queue_state_machine_backoff_supersede_and_disk_privacy(
     tmp_path, caplog
 ):
     now = [1000.0]
-    storage = tmp_path / "channel_queue.json"
+    storage = tmp_path / "channel_queue.db"
     queue = ChannelTaskQueue(
         max_size=2,
         ttl_seconds=300.0,
@@ -559,15 +569,16 @@ def test_channel_queue_state_machine_backoff_supersede_and_disk_privacy(
         assert asyncio.run(reloaded.process_once(fail_then_succeed)) is True
         assert reloaded.get(-2001, 7001) is None
         assert reloaded.stats().completed == 1
-        persisted_text = storage.read_text(encoding="utf-8")
-        assert secret_v1 not in persisted_text
-        assert secret_v2 not in persisted_text
+        reloaded.checkpoint()
+        persisted_bytes = _queue_disk_bytes(storage)
+        assert secret_v1.encode("utf-8") not in persisted_bytes
+        assert secret_v2.encode("utf-8") not in persisted_bytes
 
         # Advance past TTL -> remaining task expires and wipes text from disk.
         now[0] += 400.0
         assert reloaded.prune_expired() == 1
         assert reloaded.stats().expired == 1
-        assert "second" not in storage.read_text(encoding="utf-8")
+        assert b"second" not in _queue_disk_bytes(storage)
 
     # Never log post body text.
     assert secret_v1 not in caplog.text
@@ -724,7 +735,7 @@ def test_channel_queue_rejects_stale_update_id_and_retains_inflight_supersede(
     tmp_path,
 ):
     now = [1000.0]
-    storage = tmp_path / "queue_supersede.json"
+    storage = tmp_path / "queue_supersede.db"
     queue = ChannelTaskQueue(
         max_size=4,
         ttl_seconds=600.0,
@@ -823,7 +834,7 @@ def test_channel_queue_separates_post_max_age_from_queue_ttl_and_enforces_inflig
     monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
 
     now = [time.time()]
-    storage = tmp_path / "ttl_queue.json"
+    storage = tmp_path / "ttl_queue.db"
     queue = ChannelTaskQueue(
         max_size=4,
         ttl_seconds=3600.0,
@@ -860,7 +871,7 @@ def test_channel_queue_separates_post_max_age_from_queue_ttl_and_enforces_inflig
     assert pruned == 1
     assert leased.plain == ""
     assert leased.html is None
-    assert "两小时前发布的今汐帖子" not in storage.read_text(encoding="utf-8")
+    assert "两小时前发布的今汐帖子".encode("utf-8") not in _queue_disk_bytes(storage)
 
     # End-to-end delivery gate aborts if queue deadline crosses during in-flight LLM call.
     now[0] = time.time()
@@ -1093,7 +1104,7 @@ def test_partial_multichunk_delivery_never_marks_completed_and_recovers_remainin
 
 
 def test_channel_queue_worker_proactively_wakes_on_ttl_and_wipes_expired_text(tmp_path):
-    storage = tmp_path / "proactive_ttl.json"
+    storage = tmp_path / "proactive_ttl.db"
     secret = "PROACTIVE_TTL_SECRET_BODY"
 
     async def exercise() -> None:
@@ -1115,7 +1126,7 @@ def test_channel_queue_worker_proactively_wakes_on_ttl_and_wipes_expired_text(tm
             length_limit=4096,
             reason="timeout",
         )
-        assert secret in storage.read_text(encoding="utf-8")
+        assert secret.encode("utf-8") in _queue_disk_bytes(storage)
 
         async def never_runs(task):
             raise AssertionError("task past TTL before backoff should never run")
@@ -1125,7 +1136,7 @@ def test_channel_queue_worker_proactively_wakes_on_ttl_and_wipes_expired_text(tm
         try:
             await asyncio.sleep(0.25)
             assert queue.get(-2001, 5800) is None
-            assert secret not in storage.read_text(encoding="utf-8")
+            assert secret.encode("utf-8") not in _queue_disk_bytes(storage)
         finally:
             await queue.stop()
 
@@ -1136,7 +1147,7 @@ def test_channel_queue_lease_id_prevents_old_cancelled_task_from_expiring_promot
     tmp_path,
 ):
     now = [1000.0]
-    storage = tmp_path / "lease_isolation.json"
+    storage = tmp_path / "lease_isolation.db"
     queue = ChannelTaskQueue(
         max_size=4,
         ttl_seconds=10.0,
@@ -1203,7 +1214,7 @@ def test_channel_queue_lease_id_prevents_old_cancelled_task_from_expiring_promot
         assert still_there.state == ChannelTaskState.PENDING
         assert still_there.update_id == 11
         assert still_there.plain == "v2-newer-edit"
-        assert "v2-newer-edit" in storage.read_text(encoding="utf-8")
+        assert b"v2-newer-edit" in _queue_disk_bytes(storage)
 
     asyncio.run(exercise())
 
@@ -1217,7 +1228,7 @@ def test_partial_delivery_persists_across_restart_and_completes_only_after_remai
 
     now = [time.time()]
     reply_path = tmp_path / "channel_replies.json"
-    queue_path = tmp_path / "channel_queue.json"
+    queue_path = tmp_path / "channel_queue.db"
 
     # Legacy file without expected_chunks loads as complete (backward compatibility).
     reply_path.write_text(
@@ -1343,7 +1354,7 @@ def test_partial_delivery_persists_across_restart_and_completes_only_after_remai
 def test_channel_queue_sweeper_wipes_inflight_and_pending_text_while_executor_blocks(
     tmp_path,
 ):
-    storage = tmp_path / "sweeper_busy.json"
+    storage = tmp_path / "sweeper_busy.db"
     inflight_secret = "INFLIGHT_BLOCKED_SECRET_BODY"
     pending_secret = "PENDING_QUEUED_SECRET_BODY"
 
@@ -1399,9 +1410,9 @@ def test_channel_queue_sweeper_wipes_inflight_and_pending_text_while_executor_bl
             assert queue.get(-2001, 5961) is None
             assert t_inflight.plain == "" and t_inflight.html is None
             assert t_pending.plain == "" and t_pending.html is None
-            persisted = storage.read_text(encoding="utf-8")
-            assert inflight_secret not in persisted
-            assert pending_secret not in persisted
+            persisted = _queue_disk_bytes(storage)
+            assert inflight_secret.encode("utf-8") not in persisted
+            assert pending_secret.encode("utf-8") not in persisted
         finally:
             release.set()
             await queue.stop()
@@ -1415,7 +1426,7 @@ def test_channel_queue_sweeper_wipes_inflight_and_pending_text_while_executor_bl
 
 
 def test_t2_five_stage_state_enum_and_write_ahead_delivering_schema(tmp_path):
-    import json
+    import sqlite3
 
     assert {s.value for s in ChannelTaskState} == {
         "pending",
@@ -1428,7 +1439,7 @@ def test_t2_five_stage_state_enum_and_write_ahead_delivering_schema(tmp_path):
     }
 
     now = [1000.0]
-    storage = tmp_path / "queue_t2.json"
+    storage = tmp_path / "queue_t2.db"
     queue = ChannelTaskQueue(
         max_size=4,
         ttl_seconds=300.0,
@@ -1472,12 +1483,14 @@ def test_t2_five_stage_state_enum_and_write_ahead_delivering_schema(tmp_path):
     assert started.ok is True
     assert leased.state == ChannelTaskState.DELIVERING
 
-    raw = json.loads(storage.read_text(encoding="utf-8"))
-    assert raw["version"] == 1
-    assert raw["tasks"] == []
-    assert len(raw["deliveries"]) == 1
-    assert raw["deliveries"][0]["state"] == "delivering"
-    assert secret not in storage.read_text(encoding="utf-8")
+    queue.checkpoint()
+    with sqlite3.connect(storage) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        task_rows = conn.execute("SELECT state, plain, html FROM queue_tasks").fetchall()
+        assert task_rows == [("delivering", "", None)]
+        del_rows = conn.execute("SELECT state FROM delivery_records").fetchall()
+        assert del_rows == [("delivering",)]
+    assert secret.encode("utf-8") not in _queue_disk_bytes(storage)
 
 
 def test_t2_direct_path_unknown_blocks_edit_as_new_post(monkeypatch, sample_db):
@@ -1559,7 +1572,7 @@ def test_t2_persist_failure_blocks_all_delivery_paths_without_calling_bot_api(
 
     monkeypatch.setattr(SentenceTranslator, "translate_async", fake_translate_async)
 
-    storage = tmp_path / "persist_fail_queue.json"
+    storage = tmp_path / "persist_fail_queue.db"
     now = [time.time()]
     queue = ChannelTaskQueue(
         max_size=4,
@@ -1569,9 +1582,9 @@ def test_t2_persist_failure_blocks_all_delivery_paths_without_calling_bot_api(
         storage_path=storage,
         clock=lambda: now[0],
     )
-    assert queue._persist(now=now[0]) is True
+    assert queue.checkpoint() is True
 
-    # 1. Queue path: persist returns False during DELIVERING -> 0 Bot API calls & rollback.
+    # 1. Queue path: SQLite write fails during DELIVERING -> 0 Bot API calls & rollback.
     task = queue.enqueue(
         chat_id=-2001,
         message_id=6210,
@@ -1591,22 +1604,16 @@ def test_t2_persist_failure_blocks_all_delivery_paths_without_calling_bot_api(
     context = _make_context(sample_db, bot=bot, queue=queue)
     context.application.bot = bot
 
-    orig_persist = queue._persist
-    fail_persist = [False]
-
-    def guarded_persist(*, now=None):
-        if fail_persist[0]:
-            return False
-        return orig_persist(now=now)
-
-    monkeypatch.setattr(queue, "_persist", guarded_persist)
+    def set_write_failure(enabled: bool) -> None:
+        assert queue._conn is not None
+        queue._conn.execute(f"PRAGMA query_only = {'ON' if enabled else 'OFF'}")
 
     async def run_with_fail_on_delivering(t):
-        fail_persist[0] = True
+        set_write_failure(True)
         try:
             return await execute_queued_channel_task(context.application, t)
         finally:
-            fail_persist[0] = False
+            set_write_failure(False)
 
     processed = asyncio.run(queue.process_once(run_with_fail_on_delivering, now=now[0]))
     assert processed is True
@@ -1619,7 +1626,7 @@ def test_t2_persist_failure_blocks_all_delivery_paths_without_calling_bot_api(
     assert pending_task.state == ChannelTaskState.PENDING
 
     # 2. Direct path + dictionary exact hit: persist fails -> 0 Bot API calls.
-    fail_persist[0] = True
+    set_write_failure(True)
     dict_msg = _FakeMessage(6211, "今汐")
     dict_msg.text_html = None
     dict_update = SimpleNamespace(
@@ -1648,7 +1655,7 @@ def test_t2_persist_failure_blocks_all_delivery_paths_without_calling_bot_api(
     assert bot.edits == []
 
     # 4. HTML fallback changing expected_chunks: persist fails on chunk update -> 0 plain fallback calls.
-    fail_persist[0] = False
+    set_write_failure(False)
 
     async def fake_protected(
         self, protected, *, to_chinese=False, before_llm_call=None, execution_budget=None, context=None
@@ -1668,7 +1675,7 @@ def test_t2_persist_failure_blocks_all_delivery_paths_without_calling_bot_api(
             if kwargs.get("parse_mode") == "HTML":
                 html_attempted[0] += 1
                 # Now fail persistence before plain fallback updates chunk metadata.
-                fail_persist[0] = True
+                set_write_failure(True)
                 raise BadRequest("Can't parse entities")
             return await super().reply_text(text, **kwargs)
 
@@ -1756,14 +1763,12 @@ def test_t2_rate_limit_after_uncertain_chunk_stays_delivery_unknown(
 def test_t2_unknown_cap_retention_no_eviction_and_status_reporting(
     monkeypatch, sample_db, tmp_path
 ):
-    import json
-
     monkeypatch.setenv("WUWATERM_OPENAI_BASE_URL", "http://127.0.0.1:4000/v1")
     monkeypatch.setenv("WUWATERM_OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("WUWATERM_OPENAI_MODEL", "test-model")
 
     now = [5000.0]
-    storage = tmp_path / "cap_queue.json"
+    storage = tmp_path / "cap_queue.db"
     queue = ChannelTaskQueue(
         max_size=10,
         ttl_seconds=600.0,
@@ -1793,11 +1798,14 @@ def test_t2_unknown_cap_retention_no_eviction_and_status_reporting(
     assert rec1.expires_at == pytest.approx(now[0] - 1000.0 + 86400.0)
     assert rec2.expires_at == pytest.approx(now[0] + 86400.0)
 
-    # Disk JSON contains no body fields.
-    persisted = json.loads(storage.read_text(encoding="utf-8"))
-    for entry in persisted["deliveries"]:
-        assert "plain" not in entry
-        assert "html" not in entry
+    # delivery_records schema has no body columns at all.
+    import sqlite3
+
+    assert queue.storage_path is not None
+    with sqlite3.connect(queue.storage_path) as conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(delivery_records)").fetchall()}
+    assert "plain" not in cols
+    assert "html" not in cols
 
     # Cap reached (2/2): new enqueue is rejected, valid unknown records are NEVER evicted.
     rejected = queue.enqueue(
@@ -1990,7 +1998,9 @@ def test_t2_waiting_edit_and_supersede_respect_unknown_tombstone(
     assert reloaded.has_delivery_unknown(-2001, 6401) is True
     assert reloaded.get(-2001, 6401) is None
     assert reloaded.stats().pending == 0
-    assert "待恢复的编辑正文SECRET" not in storage.read_text(encoding="utf-8")
+    assert reloaded.storage_path is not None
+    reloaded.checkpoint()
+    assert "待恢复的编辑正文SECRET".encode("utf-8") not in _queue_disk_bytes(reloaded.storage_path)
 
 
 def test_t2_shutdown_cancels_translating_and_grace_waits_delivering(tmp_path):
@@ -2000,7 +2010,7 @@ def test_t2_shutdown_cancels_translating_and_grace_waits_delivering(tmp_path):
 
     # Part 1: TRANSLATING is cancelled immediately and returns to PENDING with attempts refunded.
     async def test_translating_cancel():
-        storage = tmp_path / "shutdown_tr.json"
+        storage = tmp_path / "shutdown_tr.db"
         now = [1000.0]
         queue = ChannelTaskQueue(
             base_backoff_seconds=0.0,
@@ -2046,7 +2056,7 @@ def test_t2_shutdown_cancels_translating_and_grace_waits_delivering(tmp_path):
 
     # Part 2: DELIVERING completes within grace -> COMPLETED.
     async def test_delivering_completes_in_grace():
-        storage = tmp_path / "shutdown_del_ok.json"
+        storage = tmp_path / "shutdown_del_ok.db"
         now = [1000.0]
         queue = ChannelTaskQueue(
             base_backoff_seconds=0.0,
@@ -2098,7 +2108,7 @@ def test_t2_shutdown_cancels_translating_and_grace_waits_delivering(tmp_path):
 
     # Part 3: DELIVERING exceeds grace -> persisted as DELIVERY_UNKNOWN (shutdown_timeout).
     async def test_delivering_times_out_to_unknown():
-        storage = tmp_path / "shutdown_del_timeout.json"
+        storage = tmp_path / "shutdown_del_timeout.db"
         now = [1000.0]
         queue = ChannelTaskQueue(
             base_backoff_seconds=0.0,
@@ -2146,7 +2156,7 @@ def test_t2_shutdown_cancels_translating_and_grace_waits_delivering(tmp_path):
         rec = queue.get_delivery_unknown(-2001, 6603, now=now[0])
         assert rec is not None
         assert rec.reason == "shutdown_timeout"
-        assert "发送中宽限超时SECRET" not in storage.read_text(encoding="utf-8")
+        assert "发送中宽限超时SECRET".encode("utf-8") not in _queue_disk_bytes(storage)
 
     asyncio.run(test_delivering_times_out_to_unknown())
 
@@ -2224,7 +2234,7 @@ crash_point = sys.argv[2]
 state_dir = sys.argv[3]
 bot_url = sys.argv[4]
 
-queue_path = os.path.join(state_dir, "channel_queue.json")
+queue_path = os.path.join(state_dir, "channel_queue.db")
 reply_path = os.path.join(state_dir, "channel_replies.json")
 settings_path = os.path.join(state_dir, "chat_settings.json")
 
@@ -2420,7 +2430,7 @@ else:
 
 def test_t2_active_delivering_never_pruned_and_blocks_supersede_promotion(tmp_path):
     now = [1000.0]
-    storage = tmp_path / "active_delivering_supersede.json"
+    storage = tmp_path / "active_delivering_supersede.db"
     queue = ChannelTaskQueue(
         max_size=4,
         ttl_seconds=60.0,
@@ -2557,9 +2567,11 @@ def test_t2_active_delivering_never_pruned_and_blocks_supersede_promotion(tmp_pa
 
 def test_t2_edit_buffered_during_delivery_is_blocked_or_promoted_after_restart(tmp_path):
     import json
+    import sqlite3
+    from wuwaterm_telegram.channel_queue import export_queue_to_legacy_json
 
     now = [4000.0]
-    queue_path = tmp_path / "buffered_edits.json"
+    queue_path = tmp_path / "buffered_edits.db"
     reply_path = tmp_path / "buffered_replies.json"
     queue = ChannelTaskQueue(
         max_size=8,
@@ -2641,17 +2653,24 @@ def test_t2_edit_buffered_during_delivery_is_blocked_or_promoted_after_restart(t
         initial_delay_seconds=0.0,
     )
 
-    original_payload = queue_path.read_text(encoding="utf-8")
-    disk = json.loads(original_payload)
-    assert disk["version"] == 1
-    assert [item["message_id"] for item in disk["deliveries"]] == [6710]
-    assert sorted(item["message_id"] for item in disk["supersede"]) == [6710, 6711]
-    assert "delivery_supersede" not in disk
+    queue.checkpoint()
+    with sqlite3.connect(queue_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert [r[0] for r in conn.execute("SELECT message_id FROM delivery_records").fetchall()] == [6710]
+        assert sorted(
+            r[0]
+            for r in conn.execute("SELECT message_id FROM queue_tasks WHERE slot='supersede'").fetchall()
+        ) == [6710, 6711]
+
+    original_db_bytes = queue_path.read_bytes()
+    exported_json_path = tmp_path / "exported_snapshot.json"
+    export_queue_to_legacy_json(queue_path, exported_json_path)
+    original_payload = exported_json_path.read_text(encoding="utf-8")
 
     # Recovery without a complete reply -> 6710 becomes DELIVERY_UNKNOWN
     # and its buffered edit is blocked & wiped (never auto-sent).
-    copy_unknown = tmp_path / "reload_unknown.json"
-    copy_unknown.write_text(original_payload, encoding="utf-8")
+    copy_unknown = tmp_path / "reload_unknown.db"
+    copy_unknown.write_bytes(original_db_bytes)
     reloaded_unknown = ChannelTaskQueue(
         post_max_age_seconds=86400.0,
         storage_path=copy_unknown,
@@ -2661,7 +2680,7 @@ def test_t2_edit_buffered_during_delivery_is_blocked_or_promoted_after_restart(t
     assert reloaded_unknown.get(-2001, 6710) is None
     assert reloaded_unknown.get(-2001, 6711) is not None
     assert reloaded_unknown.get(-2001, 6711).update_id == 201
-    assert "POST_6710_BUFFERED_EDIT" not in copy_unknown.read_text(encoding="utf-8")
+    assert b"POST_6710_BUFFERED_EDIT" not in _queue_disk_bytes(copy_unknown)
 
     # Recovery WITH a complete reply in reply_index -> 6710 original
     # reconciles to COMPLETED, so its buffered edit safely promotes!
@@ -2671,8 +2690,8 @@ def test_t2_edit_buffered_during_delivery_is_blocked_or_promoted_after_restart(t
     reply_index.remember_many(
         -2001, 6710, (9710,), complete=True, expected_chunks=1, now=now[0]
     )
-    copy_complete = tmp_path / "reload_complete.json"
-    copy_complete.write_text(original_payload, encoding="utf-8")
+    copy_complete = tmp_path / "reload_complete.db"
+    copy_complete.write_bytes(original_db_bytes)
     reloaded_complete = ChannelTaskQueue(
         post_max_age_seconds=86400.0,
         storage_path=copy_complete,
@@ -2686,7 +2705,7 @@ def test_t2_edit_buffered_during_delivery_is_blocked_or_promoted_after_restart(t
     assert promoted_edit.is_edit is True
     assert promoted_edit.update_id == 101
 
-    # 0.19.1 wrote that edit under `delivery_supersede`; an upgrade keeps it.
+    # 0.19.1 wrote that edit under `delivery_supersede`; legacy JSON migration keeps it.
     old = json.loads(original_payload)
     old["delivery_supersede"] = [r for r in old["supersede"] if r["message_id"] == 6710]
     old["supersede"] = [r for r in old["supersede"] if r["message_id"] != 6710]
@@ -2762,7 +2781,7 @@ def test_t2_corrupt_queue_file_fails_closed_preserves_file_and_blocks_delivery(
     )
     assert start_res.ok is False
     assert start_res.reason == "persistence_corrupt"
-    assert queue._persist() is False
+    assert queue.discard_delivery_unknown(-2001, 6801) == (False, "persistence_corrupt")
     asyncio.run(queue.stop())
     assert corrupt_path.read_text(encoding="utf-8") == raw_content
 
@@ -3166,7 +3185,7 @@ def test_telegram_deadline_survives_initial_and_queued_delivery(monkeypatch, sam
 
 def test_newer_edits_keep_retry_deadlines_across_promotion_and_restart(tmp_path):
     now = [1000.0]
-    options = dict(storage_path=tmp_path / "edits.json", clock=lambda: now[0], ttl_seconds=600)
+    options = dict(storage_path=tmp_path / "edits.db", clock=lambda: now[0], ttl_seconds=600)
     queue = ChannelTaskQueue(**options)
 
     def edit(version, delay):
@@ -3195,3 +3214,1078 @@ def test_newer_edits_keep_retry_deadlines_across_promotion_and_restart(tmp_path)
     assert queue.lease_due() is None
     now[0] += 1
     assert queue.lease_due().update_id == 5
+
+
+# ---------------------------------------------------------------------------
+# 7. SQLite WAL queue: migration, secure_delete, corrupt WAL & zero idle polling
+# ---------------------------------------------------------------------------
+
+
+def test_sqlite_queue_migrates_legacy_json_once_and_fails_closed_on_corrupt_legacy_json(
+    tmp_path,
+):
+    import json
+
+    now = [6000.0]
+    legacy_json = tmp_path / "channel_queue.json"
+    db_path = tmp_path / "channel_queue.db"
+    payload = {
+        "version": 1,
+        "tasks": [
+            _valid_task_row(7201, "pending", now=now[0]),
+            _valid_task_row(7202, "translating", now=now[0]),
+        ],
+        "supersede": [
+            {**_valid_task_row(7202, "pending", now=now[0]), "update_id": 9000, "plain": "EDIT_7202"},
+            {**_valid_task_row(7203, "pending", now=now[0]), "plain": "BLOCKED_BY_DELIVERING"},
+        ],
+        "deliveries": [
+            _valid_delivery_row(7203, "delivering", now=now[0]),
+            _valid_delivery_row(7204, "delivery_unknown", now=now[0]),
+        ],
+    }
+    legacy_json.write_text(json.dumps(payload), encoding="utf-8")
+
+    # Opening channel_queue.db migrates channel_queue.json once and renames it.
+    queue = ChannelTaskQueue(
+        post_max_age_seconds=86400.0,
+        storage_path=db_path,
+        clock=lambda: now[0] + 1.0,
+    )
+    try:
+        assert queue.is_persistence_corrupt() is False
+        assert db_path.exists()
+        assert not legacy_json.exists()
+        backups = list(tmp_path.glob("channel_queue.json.migrated.*.bak"))
+        assert len(backups) == 1
+        if os.name == "posix":
+            assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+            assert stat.S_IMODE(backups[0].stat().st_mode) == 0o600
+
+        # Active tasks migrated as PENDING; newer supersede replaced older task.
+        t1 = queue.get(-2001, 7201)
+        t2 = queue.get(-2001, 7202)
+        assert t1 is not None and t1.state == ChannelTaskState.PENDING
+        assert t2 is not None and t2.state == ChannelTaskState.PENDING and t2.plain == "EDIT_7202"
+        # DELIVERING converted to DELIVERY_UNKNOWN and blocked its buffered supersede.
+        assert queue.has_delivery_unknown(-2001, 7203) is True
+        assert queue.has_delivery_unknown(-2001, 7204) is True
+        assert queue.get(-2001, 7203) is None
+        assert b"BLOCKED_BY_DELIVERING" not in _queue_disk_bytes(db_path)
+    finally:
+        queue.close()
+
+    # Corrupt legacy JSON when DB does not exist fails closed without creating DB or modifying JSON.
+    bad_dir = tmp_path / "bad_legacy"
+    bad_dir.mkdir()
+    bad_json = bad_dir / "channel_queue.json"
+    bad_db = bad_dir / "channel_queue.db"
+    bad_raw = '{"version":1,"tasks":[{"bad":true}]}'
+    bad_json.write_text(bad_raw, encoding="utf-8")
+
+    locked = ChannelTaskQueue(post_max_age_seconds=86400.0, storage_path=bad_db)
+    try:
+        assert locked.is_persistence_corrupt() is True
+        assert locked.persistence_error() == "persistence_invalid_tasks"
+        assert not bad_db.exists()
+        assert bad_json.read_text(encoding="utf-8") == bad_raw
+    finally:
+        locked.close()
+
+
+def test_sqlite_queue_secure_delete_erases_body_bytes_on_complete_unknown_and_expiry(
+    tmp_path,
+):
+    now = [7000.0]
+    db_path = tmp_path / "secure_delete.db"
+    queue = ChannelTaskQueue(
+        max_size=8,
+        ttl_seconds=60.0,
+        post_max_age_seconds=86400.0,
+        base_backoff_seconds=0.0,
+        storage_path=db_path,
+        clock=lambda: now[0],
+    )
+    sentinels = {
+        7301: "SENTINEL_COMPLETE_BODY_ALPHA_98765",
+        7302: "SENTINEL_UNKNOWN_BODY_BETA_54321",
+        7303: "SENTINEL_EXPIRED_BODY_GAMMA_11223",
+    }
+    try:
+        for mid, body in sentinels.items():
+            t = queue.enqueue(
+                chat_id=-2001,
+                message_id=mid,
+                chat_type="supergroup",
+                plain=body,
+                html=f"<b>{body}</b>",
+                is_edit=False,
+                update_id=mid,
+                message_date_ts=now[0],
+                length_limit=4096,
+                reason="timeout",
+                initial_delay_seconds=0.0,
+            )
+            assert t is not None
+
+        # Confirm bodies were actually written to disk before transitions.
+        before_bytes = _queue_disk_bytes(db_path)
+        for body in sentinels.values():
+            assert body.encode("utf-8") in before_bytes
+
+        # 1) Complete post 7301
+        l1 = queue.lease_due(now=now[0])
+        assert l1 is not None and l1.message_id == 7301
+        assert queue.begin_delivery(
+            chat_id=-2001,
+            message_id=7301,
+            is_edit=False,
+            update_id=7301,
+            message_date_ts=now[0],
+            expected_chunks=1,
+            lease_id=l1.lease_id,
+            source="queue",
+            now=now[0],
+        ).ok
+        queue.complete(-2001, 7301, now=now[0], lease_id=l1.lease_id)
+
+        # 2) Mark post 7302 delivery_unknown
+        l2 = queue.lease_due(now=now[0])
+        assert l2 is not None and l2.message_id == 7302
+        assert queue.begin_delivery(
+            chat_id=-2001,
+            message_id=7302,
+            is_edit=False,
+            update_id=7302,
+            message_date_ts=now[0],
+            expected_chunks=1,
+            lease_id=l2.lease_id,
+            source="queue",
+            now=now[0],
+        ).ok
+        assert queue.mark_delivery_unknown(
+            -2001, 7302, reason="TimedOut", lease_id=l2.lease_id, now=now[0]
+        )
+
+        # 3) Expire post 7303
+        now[0] += 120.0
+        assert queue.prune_expired(now=now[0]) >= 1
+
+        # Checkpoint and inspect raw bytes of both .db and .db-wal.
+        assert queue.checkpoint() is True
+        after_bytes = _queue_disk_bytes(db_path)
+        for body in sentinels.values():
+            assert body.encode("utf-8") not in after_bytes
+        assert queue.has_delivery_unknown(-2001, 7302, now=now[0]) is True
+    finally:
+        queue.close()
+
+
+def test_sqlite_queue_corrupt_db_and_wal_fail_closed_and_reset_backs_up_all_sidecars(
+    tmp_path,
+):
+    now = [8000.0]
+
+    # Case A: Valid .db + corrupted active frame in .db-wal fails closed.
+    wal_dir = tmp_path / "corrupt_wal_case"
+    wal_dir.mkdir()
+    db_path = wal_dir / "channel_queue.db"
+    wal_path = Path(f"{db_path}-wal")
+    shm_path = Path(f"{db_path}-shm")
+
+    q1 = ChannelTaskQueue(
+        post_max_age_seconds=86400.0, storage_path=db_path, clock=lambda: now[0]
+    )
+    q1.enqueue(
+        chat_id=-2001,
+        message_id=7401,
+        chat_type="supergroup",
+        plain="ACTIVE_WAL_ROW",
+        html=None,
+        is_edit=False,
+        update_id=1,
+        message_date_ts=now[0],
+        length_limit=4096,
+        reason="timeout",
+    )
+    assert wal_path.exists() and wal_path.stat().st_size > 32
+    wal_raw = bytearray(wal_path.read_bytes())
+    # Snapshot WAL before clean close truncates it.
+    q1.close()
+
+    # Corrupt one byte inside WAL frame 0 and place sidecars beside DB.
+    wal_raw[32 + 28] ^= 0xFF
+    corrupt_wal_bytes = bytes(wal_raw)
+    wal_path.write_bytes(corrupt_wal_bytes)
+    shm_path.write_bytes(b"shm-sidecar-bytes")
+
+    locked_wal = ChannelTaskQueue(
+        post_max_age_seconds=86400.0, storage_path=db_path, clock=lambda: now[0]
+    )
+    try:
+        assert locked_wal.is_persistence_corrupt() is True
+        assert locked_wal.persistence_error() == "persistence_corrupt_wal"
+        assert locked_wal.begin_delivery(
+            chat_id=-2001,
+            message_id=7402,
+            is_edit=False,
+            update_id=2,
+            message_date_ts=now[0],
+            expected_chunks=1,
+            source="direct",
+            now=now[0],
+        ).reason == "persistence_corrupt"
+        # Corrupt sidecar preserved untouched.
+        assert wal_path.read_bytes() == corrupt_wal_bytes
+
+        # Owner reset backs up .db, .db-wal, and .db-shm together and creates a clean DB.
+        ok, status = locked_wal.reset_corrupt_persistence(backup=True)
+        assert ok is True and status == "reset"
+        assert locked_wal.is_persistence_corrupt() is False
+        assert len(list(wal_dir.glob("channel_queue.db.corrupt.*.bak"))) == 1
+        assert len(list(wal_dir.glob("channel_queue.db-wal.corrupt.*.bak"))) == 1
+        assert len(list(wal_dir.glob("channel_queue.db-shm.corrupt.*.bak"))) == 1
+        assert (
+            locked_wal.enqueue(
+                chat_id=-2001,
+                message_id=7403,
+                chat_type="supergroup",
+                plain="AFTER_RESET_OK",
+                html=None,
+                is_edit=False,
+                update_id=3,
+                message_date_ts=now[0],
+                length_limit=4096,
+                reason="timeout",
+            )
+            is not None
+        )
+    finally:
+        locked_wal.close()
+
+    # Case B: Corrupt .db header + sidecars fails closed and resets cleanly.
+    db_dir = tmp_path / "corrupt_db_case"
+    db_dir.mkdir()
+    bad_db = db_dir / "channel_queue.db"
+    bad_wal = Path(f"{bad_db}-wal")
+    bad_shm = Path(f"{bad_db}-shm")
+    bad_db.write_bytes(b"not a valid sqlite database file at all")
+    bad_wal.write_bytes(b"")
+    bad_shm.write_bytes(b"junk-shm")
+
+    locked_db = ChannelTaskQueue(
+        post_max_age_seconds=86400.0, storage_path=bad_db, clock=lambda: now[0]
+    )
+    try:
+        assert locked_db.is_persistence_corrupt() is True
+        assert locked_db.persistence_error() == "persistence_corrupt_db"
+        ok, status = locked_db.reset_corrupt_persistence(backup=True)
+        assert ok is True and status == "reset"
+        assert len(list(db_dir.glob("channel_queue.db.corrupt.*.bak"))) == 1
+        assert len(list(db_dir.glob("channel_queue.db-wal.corrupt.*.bak"))) == 1
+        assert len(list(db_dir.glob("channel_queue.db-shm.corrupt.*.bak"))) == 1
+    finally:
+        locked_db.close()
+
+
+def test_sqlite_queue_idle_scheduler_zero_polling_wakeups():
+    async def exercise() -> None:
+        queue = ChannelTaskQueue(
+            max_size=4,
+            ttl_seconds=60.0,
+            base_backoff_seconds=0.0,
+        )
+        lease_calls = 0
+        prune_calls = 0
+        orig_lease = queue.lease_due
+        orig_prune = queue.prune_expired
+
+        def counted_lease(*, now=None):
+            nonlocal lease_calls
+            lease_calls += 1
+            return orig_lease(now=now)
+
+        def counted_prune(*, now=None):
+            nonlocal prune_calls
+            prune_calls += 1
+            return orig_prune(now=now)
+
+        queue.lease_due = counted_lease  # type: ignore[method-assign]
+        queue.prune_expired = counted_prune  # type: ignore[method-assign]
+
+        executed: list[int] = []
+        done_event = asyncio.Event()
+
+        async def executor(task):
+            executed.append(task.message_id)
+            done_event.set()
+            return TaskExecutionOutcome("completed", "ok")
+
+        # Even with a tiny poll_interval_seconds=0.05, idle queue must NOT poll.
+        queue.start(executor, poll_interval_seconds=0.05)
+        try:
+            await asyncio.sleep(0.05)
+            idle_lease_baseline = lease_calls
+            idle_prune_baseline = prune_calls
+            assert queue._next_wait_seconds(None) is None
+            assert queue._next_wait_seconds(None, expiry_only=True) is None
+
+            # Wait 6x the old poll interval while completely idle -> zero extra wakeups!
+            await asyncio.sleep(0.30)
+            assert lease_calls == idle_lease_baseline
+            assert prune_calls == idle_prune_baseline
+
+            # Enqueue with a short delay -> event-driven wakeup runs on exact deadline.
+            queue.enqueue(
+                chat_id=-2001,
+                message_id=7501,
+                chat_type="supergroup",
+                plain="EVENT_DRIVEN_WAKEUP",
+                html=None,
+                is_edit=False,
+                update_id=1,
+                message_date_ts=time.time(),
+                length_limit=4096,
+                reason="timeout",
+                initial_delay_seconds=0.05,
+            )
+            await asyncio.wait_for(done_event.wait(), timeout=2.0)
+            assert executed == [7501]
+
+            # After draining, returns to zero idle polling wakeups.
+            await asyncio.sleep(0.05)
+            post_lease = lease_calls
+            post_prune = prune_calls
+            await asyncio.sleep(0.25)
+            assert lease_calls == post_lease
+            assert prune_calls == post_prune
+        finally:
+            await queue.stop()
+            queue.close()
+
+    asyncio.run(exercise())
+
+
+def test_sqlite_queue_uses_synchronous_full_on_create_and_reopen(tmp_path):
+    db_path = tmp_path / "sync_full.db"
+    q1 = ChannelTaskQueue(storage_path=db_path)
+    try:
+        assert q1._conn is not None
+        # SQLite PRAGMA synchronous: 2 == FULL
+        assert q1._conn.execute("PRAGMA synchronous").fetchone()[0] == 2
+    finally:
+        q1.close()
+
+    q2 = ChannelTaskQueue(storage_path=db_path)
+    try:
+        assert q2._conn is not None
+        assert q2._conn.execute("PRAGMA synchronous").fetchone()[0] == 2
+    finally:
+        q2.close()
+
+
+def test_sqlite_queue_mark_unknown_write_failure_still_blocks_resend_and_flushes(tmp_path):
+    now = [9000.0]
+    db_path = tmp_path / "unknown_fail_block.db"
+    queue = ChannelTaskQueue(
+        post_max_age_seconds=86400.0, storage_path=db_path, clock=lambda: now[0]
+    )
+    try:
+        assert queue.begin_delivery(
+            chat_id=-2001,
+            message_id=7601,
+            is_edit=False,
+            update_id=1,
+            message_date_ts=now[0],
+            expected_chunks=1,
+            source="direct",
+            now=now[0],
+        ).ok
+
+        # Simulate DB becoming read-only right when recording delivery_unknown.
+        assert queue._conn is not None
+        queue._conn.execute("PRAGMA query_only = ON")
+        persisted = queue.mark_delivery_unknown(
+            -2001, 7601, reason="TimedOut", now=now[0]
+        )
+        assert persisted is False
+
+        # In-memory guard MUST keep blocking resends and stay visible to /status.
+        assert queue.has_delivery_unknown(-2001, 7601, now=now[0]) is True
+        rec = queue.get_delivery_unknown(-2001, 7601, now=now[0])
+        assert rec is not None and rec.reason == "TimedOut"
+        assert [r.message_id for r in queue.list_delivery_unknown(now=now[0])] == [7601]
+        st = queue.stats()
+        assert st.delivery_unknown == 1
+        assert st.delivering == 0
+        assert ("TimedOut", 1) in st.unknown_reasons
+        assert (
+            queue.begin_delivery(
+                chat_id=-2001,
+                message_id=7601,
+                is_edit=False,
+                update_id=2,
+                message_date_ts=now[0],
+                expected_chunks=1,
+                source="direct",
+                now=now[0],
+            ).reason
+            == "delivery_unknown_blocked"
+        )
+
+        # Once DB becomes writable again, same post MUST STILL be blocked and
+        # the unknown tombstone is opportunistically flushed to SQLite.
+        queue._conn.execute("PRAGMA query_only = OFF")
+        assert (
+            queue.begin_delivery(
+                chat_id=-2001,
+                message_id=7601,
+                is_edit=False,
+                update_id=3,
+                message_date_ts=now[0],
+                expected_chunks=1,
+                source="direct",
+                now=now[0],
+            ).reason
+            == "delivery_unknown_blocked"
+        )
+        queue.prune_expired(now=now[0])
+    finally:
+        queue.close()
+
+    # Reopening from disk still blocks the post after flush.
+    reopened = ChannelTaskQueue(
+        post_max_age_seconds=86400.0, storage_path=db_path, clock=lambda: now[0] + 1.0
+    )
+    try:
+        assert reopened.has_delivery_unknown(-2001, 7601, now=now[0] + 1.0) is True
+    finally:
+        reopened.close()
+
+
+def test_sqlite_queue_complete_scrubs_wal_immediately_while_other_pending_remains(tmp_path):
+    now = [9100.0]
+    db_path = tmp_path / "scrub_with_pending.db"
+    queue = ChannelTaskQueue(
+        max_size=8,
+        ttl_seconds=300.0,
+        post_max_age_seconds=86400.0,
+        base_backoff_seconds=0.0,
+        storage_path=db_path,
+        clock=lambda: now[0],
+    )
+    sentinel_done = "COMPLETED_SENTINEL_MUST_BE_SCRUBBED_7701"
+    sentinel_pending = "PENDING_SENTINEL_STAYS_QUEUED_7702"
+    try:
+        assert (
+            queue.enqueue(
+                chat_id=-2001,
+                message_id=7701,
+                chat_type="supergroup",
+                plain=sentinel_done,
+                html=f"<b>{sentinel_done}</b>",
+                is_edit=False,
+                update_id=1,
+                message_date_ts=now[0],
+                length_limit=4096,
+                reason="timeout",
+                initial_delay_seconds=0.0,
+            )
+            is not None
+        )
+        assert (
+            queue.enqueue(
+                chat_id=-2001,
+                message_id=7702,
+                chat_type="supergroup",
+                plain=sentinel_pending,
+                html=None,
+                is_edit=False,
+                update_id=2,
+                message_date_ts=now[0],
+                length_limit=4096,
+                reason="timeout",
+                initial_delay_seconds=60.0,
+            )
+            is not None
+        )
+        leased = queue.lease_due(now=now[0])
+        assert leased is not None and leased.message_id == 7701
+        assert queue.begin_delivery(
+            chat_id=-2001,
+            message_id=7701,
+            is_edit=False,
+            update_id=1,
+            message_date_ts=now[0],
+            expected_chunks=1,
+            lease_id=leased.lease_id,
+            source="queue",
+            now=now[0],
+        ).ok
+        queue.complete(-2001, 7701, now=now[0], lease_id=leased.lease_id)
+
+        # Without calling queue.checkpoint() manually, and while 7702 is still pending,
+        # raw .db + .db-wal bytes MUST NOT contain 7701's sentinel!
+        assert queue.get(-2001, 7702) is not None
+        raw = _queue_disk_bytes(db_path)
+        assert sentinel_done.encode("utf-8") not in raw
+        assert sentinel_pending.encode("utf-8") in raw
+    finally:
+        queue.close()
+
+
+@pytest.mark.parametrize("magic", [0x377F0682, 0x377F0683])
+def test_sqlite_wal_verifier_detects_middle_frame_salt_corruption(tmp_path, magic):
+    import struct
+    from wuwaterm_telegram.channel_queue import _verify_wal_integrity, _wal_checksum
+
+    page_size = 512
+    big_endian = magic == 0x377F0683
+    salt1, salt2 = 0x11223344, 0x55667788
+    hdr_prefix = struct.pack(">IIIIII", magic, 3007000, page_size, 1, salt1, salt2)
+    s0, s1 = _wal_checksum(hdr_prefix, 0, 0, big_endian)
+    header = hdr_prefix + struct.pack(">II", s0, s1)
+
+    def make_frame(pgno: int, dbsize: int, fs1: int, fs2: int, cur_s0: int, cur_s1: int):
+        page = bytes([pgno & 0xFF]) * page_size
+        f_prefix = struct.pack(">II", pgno, dbsize)
+        ns0, ns1 = _wal_checksum(f_prefix, cur_s0, cur_s1, big_endian)
+        ns0, ns1 = _wal_checksum(page, ns0, ns1, big_endian)
+        frame = struct.pack(">IIIIII", pgno, dbsize, fs1, fs2, ns0, ns1) + page
+        return frame, ns0, ns1
+
+    f0, s0, s1 = make_frame(1, 0, salt1, salt2, s0, s1)
+    f1, s0, s1 = make_frame(2, 0, salt1, salt2, s0, s1)
+    f2, s0, s1 = make_frame(3, 3, salt1, salt2, s0, s1)
+    old_tail, _, _ = make_frame(4, 4, salt1 ^ 1, salt2, 0, 0)
+
+    wal_ok = tmp_path / f"ok_{magic:x}.db-wal"
+    wal_ok.write_bytes(header + f0 + f1 + f2)
+    assert _verify_wal_integrity(wal_ok) == (True, "ok")
+
+    wal_tail = tmp_path / f"tail_{magic:x}.db-wal"
+    wal_tail.write_bytes(header + f0 + f1 + old_tail)
+    assert _verify_wal_integrity(wal_tail) == (True, "ok")
+
+    wal_empty = tmp_path / f"empty_{magic:x}.db-wal"
+    wal_empty.write_bytes(b"")
+    assert _verify_wal_integrity(wal_empty) == (True, "empty")
+
+    # Flip 1 bit in frame 1's salt (middle frame between valid frame 0 and frame 2).
+    bad_f1 = bytearray(f1)
+    bad_f1[8] ^= 0x01
+    wal_bad = tmp_path / f"bad_salt_{magic:x}.db-wal"
+    wal_bad.write_bytes(header + f0 + bytes(bad_f1) + f2)
+    ok, detail = _verify_wal_integrity(wal_bad)
+    assert ok is False
+    assert detail == "invalid_wal_frame_salt"
+
+    # Non-contiguous old-generation frame followed by current-generation frame.
+    wal_gap = tmp_path / f"bad_gap_{magic:x}.db-wal"
+    wal_gap.write_bytes(header + f0 + old_tail + f2)
+    ok, detail = _verify_wal_integrity(wal_gap)
+    assert ok is False
+    assert detail == "invalid_wal_salt_sequence"
+
+    # Flip 1 bit in the FINAL commit frame's salt (checksum still continues current generation).
+    bad_f2 = bytearray(f2)
+    bad_f2[8] ^= 0x01
+    wal_bad_tail = tmp_path / f"bad_final_salt_{magic:x}.db-wal"
+    wal_bad_tail.write_bytes(header + f0 + f1 + bytes(bad_f2))
+    ok, detail = _verify_wal_integrity(wal_bad_tail)
+    assert ok is False
+    assert detail == "invalid_wal_frame_salt"
+
+
+def test_sqlite_queue_legacy_migration_marker_prevents_replay_after_rename_failure(
+    monkeypatch, tmp_path
+):
+    import json
+
+    now = [9200.0]
+    legacy_json = tmp_path / "channel_queue.json"
+    db_path = tmp_path / "channel_queue.db"
+    legacy_json.write_text(
+        json.dumps({"version": 1, "tasks": [_valid_task_row(7801, "pending", now=now[0])]}),
+        encoding="utf-8",
+    )
+
+    orig_replace = os.replace
+
+    def fail_legacy_rename(src, dst):
+        if Path(src) == legacy_json:
+            raise OSError("simulated rename failure")
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_legacy_rename)
+    q1 = ChannelTaskQueue(
+        post_max_age_seconds=86400.0, storage_path=db_path, clock=lambda: now[0] + 1.0
+    )
+    try:
+        # Data was imported and committed, even though legacy JSON could not be renamed.
+        assert q1.get(-2001, 7801) is not None
+        assert legacy_json.exists()
+        # Complete the task so queue_tasks and delivery_records are now empty.
+        q1.complete(-2001, 7801, now=now[0] + 2.0)
+        assert q1.stats().pending == 0
+    finally:
+        q1.close()
+
+    # Restore os.replace and restart: MUST NOT re-import legacy JSON; only archive it.
+    monkeypatch.setattr(os, "replace", orig_replace)
+    q2 = ChannelTaskQueue(
+        post_max_age_seconds=86400.0, storage_path=db_path, clock=lambda: now[0] + 3.0
+    )
+    try:
+        assert q2.get(-2001, 7801) is None
+        assert q2.stats().pending == 0
+        assert not legacy_json.exists()
+        assert len(list(tmp_path.glob("channel_queue.json.migrated.*.bak"))) == 1
+    finally:
+        q2.close()
+
+
+def test_sqlite_queue_int64_overflow_fails_closed_and_rolls_back_cleanly(tmp_path):
+    import json
+
+    now = [9300.0]
+    # 1) Legacy JSON int outside SQLite int64 fails closed.
+    bad_json = tmp_path / "overflow_legacy.json"
+    bad_row = {**_valid_task_row(7901, "pending", now=now[0]), "chat_id": 1 << 63}
+    bad_json.write_text(json.dumps({"version": 1, "tasks": [bad_row]}), encoding="utf-8")
+    locked = ChannelTaskQueue(storage_path=bad_json, clock=lambda: now[0])
+    try:
+        assert locked.is_persistence_corrupt() is True
+        assert locked.persistence_error() == "persistence_invalid_tasks"
+    finally:
+        locked.close()
+
+    # 2) Runtime OverflowError inside a write tx rolls back cleanly (in_transaction=False)
+    #    so the next valid write succeeds.
+    queue = ChannelTaskQueue(
+        storage_path=tmp_path / "overflow_runtime.db", clock=lambda: now[0]
+    )
+    try:
+        assert (
+            queue.enqueue(
+                chat_id=1 << 63,
+                message_id=7902,
+                chat_type="supergroup",
+                plain="overflow",
+                html=None,
+                is_edit=False,
+                update_id=1,
+                message_date_ts=now[0],
+                length_limit=4096,
+                reason="timeout",
+            )
+            is None
+        )
+        assert queue._conn is not None
+        assert queue._conn.in_transaction is False
+        ok_task = queue.enqueue(
+            chat_id=-2001,
+            message_id=7903,
+            chat_type="supergroup",
+            plain="valid-after-overflow",
+            html=None,
+            is_edit=False,
+            update_id=2,
+            message_date_ts=now[0],
+            length_limit=4096,
+            reason="timeout",
+        )
+        assert ok_task is not None
+        assert queue.get(-2001, 7903) is not None
+
+        # 3) Unexpected BaseException inside _write_tx also rolls back cleanly.
+        def boom(_conn):
+            raise RuntimeError("unexpected")
+
+        with pytest.raises(RuntimeError, match="unexpected"):
+            queue._write_tx(boom)
+        assert queue._conn.in_transaction is False
+    finally:
+        queue.close()
+
+
+def test_sqlite_queue_deleting_delivering_wakes_blocked_pending_task():
+    async def exercise() -> None:
+        now = time.time()
+        queue = ChannelTaskQueue(
+            max_size=4, ttl_seconds=60.0, base_backoff_seconds=0.0
+        )
+        # Active direct delivering marker for (-2001, 7950) + due pending task for same post.
+        assert queue.begin_delivery(
+            chat_id=-2001,
+            message_id=7950,
+            is_edit=False,
+            update_id=1,
+            message_date_ts=now,
+            expected_chunks=1,
+            source="direct",
+            now=now,
+        ).ok
+        assert (
+            queue.enqueue(
+                chat_id=-2001,
+                message_id=7950,
+                chat_type="supergroup",
+                plain="WAITING_ON_DIRECT_DELIVERING",
+                html=None,
+                is_edit=True,
+                update_id=2,
+                message_date_ts=now,
+                length_limit=4096,
+                reason="timeout",
+                initial_delay_seconds=0.0,
+            )
+            is not None
+        )
+
+        ran = asyncio.Event()
+
+        async def executor(task):
+            ran.set()
+            return TaskExecutionOutcome("completed", "ok")
+
+        queue.start(executor, poll_interval_seconds=60.0)
+        try:
+            await asyncio.sleep(0.08)
+            assert not ran.is_set()
+            # Deleting the direct delivering marker must wake the sleeping worker immediately.
+            queue.finish_direct_delivery(-2001, 7950)
+            await asyncio.wait_for(ran.wait(), timeout=1.0)
+        finally:
+            await queue.stop()
+            queue.close()
+
+    asyncio.run(exercise())
+
+
+def test_sqlite_queue_reset_corrupt_enforces_0600_and_stays_locked_on_chmod_failure(
+    monkeypatch, tmp_path
+):
+    if os.name != "posix":
+        pytest.skip("POSIX file mode check only")
+
+    bad_db = tmp_path / "corrupt_perm.db"
+    bad_wal = Path(f"{bad_db}-wal")
+    bad_db.write_bytes(b"corrupt sqlite bytes")
+    bad_wal.write_bytes(b"corrupt wal bytes")
+    os.chmod(bad_db, 0o644)
+    os.chmod(bad_wal, 0o644)
+
+    queue = ChannelTaskQueue(storage_path=bad_db)
+    try:
+        assert queue.is_persistence_corrupt() is True
+
+        # If chmod fails during backup, reset MUST fail closed and restore original files.
+        orig_chmod = os.chmod
+
+        def deny_chmod(path, mode, *args, **kwargs):
+            raise PermissionError("chmod denied")
+
+        monkeypatch.setattr(os, "chmod", deny_chmod)
+        ok, status = queue.reset_corrupt_persistence(backup=True)
+        assert ok is False and status == "backup_failed"
+        assert queue.is_persistence_corrupt() is True
+        assert bad_db.exists() and bad_wal.exists()
+        assert list(tmp_path.glob("*.corrupt.*.bak")) == []
+
+        # Restore chmod -> backup succeeds and every archived file is strictly 0600.
+        monkeypatch.setattr(os, "chmod", orig_chmod)
+        ok, status = queue.reset_corrupt_persistence(backup=True)
+        assert ok is True and status == "reset"
+        assert queue.is_persistence_corrupt() is False
+        backups = list(tmp_path.glob("*.corrupt.*.bak"))
+        assert len(backups) == 2
+        for bak in backups:
+            assert stat.S_IMODE(bak.stat().st_mode) == 0o600
+    finally:
+        queue.close()
+
+
+def test_sqlite_queue_unpersisted_unknown_cap1_schedules_wakeup_and_clears_stale_delivering_after_ttl(
+    tmp_path,
+):
+    now = [10000.0]
+    db_path = tmp_path / "cap1_unpersisted.db"
+    queue = ChannelTaskQueue(
+        ttl_seconds=60.0,
+        post_max_age_seconds=60.0,
+        unknown_max_size=1,
+        base_backoff_seconds=0.1,
+        storage_path=db_path,
+        clock=lambda: now[0],
+    )
+    try:
+        assert queue.begin_delivery(
+            chat_id=-2001,
+            message_id=8001,
+            is_edit=False,
+            update_id=1,
+            message_date_ts=now[0],
+            expected_chunks=1,
+            source="direct",
+            now=now[0],
+        ).ok
+
+        # DB becomes read-only when recording delivery_unknown; cap=1 is occupied.
+        assert queue._conn is not None
+        queue._conn.execute("PRAGMA query_only = ON")
+        assert queue.mark_delivery_unknown(-2001, 8001, reason="TimedOut", now=now[0]) is False
+
+        # Scheduler must schedule retry/expiry wakeup (never return None while unpersisted).
+        wait_worker = queue._next_wait_seconds(None)
+        wait_sweeper = queue._next_wait_seconds(None, expiry_only=True)
+        assert wait_worker is not None and wait_worker > 0
+        assert wait_sweeper is not None and wait_sweeper > 0
+
+        # Advance past TTL, then restore DB writeability: stale DB `delivering` row MUST
+        # be settled/deleted so capacity=1 is freed and new deliveries succeed!
+        now[0] += 120.0
+        queue._conn.execute("PRAGMA query_only = OFF")
+        res = queue.begin_delivery(
+            chat_id=-2001,
+            message_id=8002,
+            is_edit=False,
+            update_id=2,
+            message_date_ts=now[0],
+            expected_chunks=1,
+            source="direct",
+            now=now[0],
+        )
+        assert res.ok is True
+        assert queue.get_delivery_record(-2001, 8001, now=now[0]) is None
+        assert queue.stats().delivering == 1
+        assert queue.stats().delivery_unknown == 0
+    finally:
+        queue.close()
+
+
+def test_sqlite_queue_flushed_unknown_scrubs_task_body_and_busy_checkpoint_retries(tmp_path):
+    import sqlite3
+
+    now = [11000.0]
+    db_path = tmp_path / "scrub_flush_busy.db"
+    queue = ChannelTaskQueue(
+        ttl_seconds=300.0,
+        post_max_age_seconds=86400.0,
+        base_backoff_seconds=0.05,
+        storage_path=db_path,
+        clock=lambda: now[0],
+    )
+    sentinel_a = "FLUSH_UNKNOWN_SCRUB_SENTINEL_8101"
+    sentinel_b = "BUSY_CHECKPOINT_RETRY_SENTINEL_8102"
+    try:
+        # Part 1: Queued task for 8101 exists on disk; mark_delivery_unknown fails (query_only=ON),
+        # then DB recovers -> next prune_expired flushes unknown, deletes task 8101 AND scrubs WAL.
+        assert (
+            queue.enqueue(
+                chat_id=-2001,
+                message_id=8101,
+                chat_type="supergroup",
+                plain=sentinel_a,
+                html=f"<b>{sentinel_a}</b>",
+                is_edit=False,
+                update_id=1,
+                message_date_ts=now[0],
+                length_limit=4096,
+                reason="timeout",
+                initial_delay_seconds=60.0,
+            )
+            is not None
+        )
+        assert sentinel_a.encode("utf-8") in _queue_disk_bytes(db_path)
+        assert queue._conn is not None
+        queue._conn.execute("PRAGMA query_only = ON")
+        assert queue.mark_delivery_unknown(-2001, 8101, reason="TimedOut", now=now[0]) is False
+        queue._conn.execute("PRAGMA query_only = OFF")
+        queue.prune_expired(now=now[0])
+        assert queue.get(-2001, 8101) is None
+        assert queue.has_delivery_unknown(-2001, 8101, now=now[0]) is True
+        assert sentinel_a.encode("utf-8") not in _queue_disk_bytes(db_path)
+
+        # Part 2: Hold a read transaction on a second connection so wal_checkpoint(TRUNCATE)
+        # returns busy=1; verify _wal_scrub_pending stays True, schedules wakeup, and scrubs
+        # cleanly once the reader releases its snapshot.
+        assert (
+            queue.enqueue(
+                chat_id=-2001,
+                message_id=8102,
+                chat_type="supergroup",
+                plain=sentinel_b,
+                html=None,
+                is_edit=False,
+                update_id=2,
+                message_date_ts=now[0],
+                length_limit=4096,
+                reason="timeout",
+                initial_delay_seconds=0.0,
+            )
+            is not None
+        )
+        reader = sqlite3.connect(str(db_path), isolation_level=None)
+        try:
+            reader.execute("BEGIN")
+            reader.execute("SELECT COUNT(*) FROM queue_tasks").fetchone()
+            queue.complete(-2001, 8102, now=now[0])
+            # Checkpoint returned busy=1 -> dirty flag set and wakeup scheduled.
+            assert queue._wal_scrub_pending is True
+            assert queue._next_wait_seconds(None, expiry_only=True) is not None
+        finally:
+            reader.execute("ROLLBACK")
+            reader.close()
+
+        # Before retry deadline, prune_expired does not spam checkpoint retries.
+        queue.prune_expired(now=now[0])
+        assert queue._wal_scrub_pending is True
+
+        # After retry deadline elapses, sweeper prune retries -> busy=0 clears flag & erases sentinel_b.
+        now[0] += 0.1
+        queue.prune_expired(now=now[0])
+        assert queue._wal_scrub_pending is False
+        assert sentinel_b.encode("utf-8") not in _queue_disk_bytes(db_path)
+    finally:
+        queue.close()
+
+
+def test_sqlite_queue_busy_checkpoint_backs_off_without_worker_sweeper_ping_pong(tmp_path):
+    import sqlite3
+
+    db_path = tmp_path / "busy_backoff.db"
+    sentinel = "BUSY_BACKOFF_NO_SPIN_SENTINEL_8150"
+
+    async def exercise() -> None:
+        queue = ChannelTaskQueue(
+            ttl_seconds=300.0,
+            post_max_age_seconds=86400.0,
+            base_backoff_seconds=0.25,
+            storage_path=db_path,
+        )
+        checkpoint_calls = 0
+        orig_checkpoint = queue.checkpoint
+
+        def counted_checkpoint(*, now=None):
+            nonlocal checkpoint_calls
+            checkpoint_calls += 1
+            return orig_checkpoint(now=now)
+
+        queue.checkpoint = counted_checkpoint  # type: ignore[method-assign]
+
+        async def noop_executor(task):
+            return TaskExecutionOutcome("completed", "ok")
+
+        assert (
+            queue.enqueue(
+                chat_id=-2001,
+                message_id=8150,
+                chat_type="supergroup",
+                plain=sentinel,
+                html=None,
+                is_edit=False,
+                update_id=1,
+                message_date_ts=time.time(),
+                length_limit=4096,
+                reason="timeout",
+                initial_delay_seconds=60.0,
+            )
+            is not None
+        )
+
+        reader = sqlite3.connect(str(db_path), isolation_level=None)
+        queue.start(noop_executor, poll_interval_seconds=60.0)
+        try:
+            await asyncio.sleep(0.03)
+            # Hold an active read snapshot so PRAGMA wal_checkpoint(TRUNCATE) returns busy=1.
+            reader.execute("BEGIN")
+            reader.execute("SELECT COUNT(*) FROM queue_tasks").fetchone()
+
+            calls_before = checkpoint_calls
+            queue.complete(-2001, 8150)
+            assert queue._wal_scrub_pending is True
+            assert queue._next_wait_seconds(None) is None  # worker is NOT woken for scrub retry
+            assert queue._next_wait_seconds(None, expiry_only=True) is not None
+
+            # Wait 0.12s (inside the 0.25s backoff window): must NOT hot-loop or ping-pong!
+            await asyncio.sleep(0.12)
+            assert checkpoint_calls - calls_before == 1
+
+            # Release read snapshot and wait past backoff window -> sweeper scrubs WAL cleanly.
+            reader.execute("ROLLBACK")
+            reader.close()
+            deadline = time.monotonic() + 1.5
+            while queue._wal_scrub_pending and time.monotonic() < deadline:
+                await asyncio.sleep(0.03)
+            assert queue._wal_scrub_pending is False
+            assert checkpoint_calls - calls_before <= 3
+            assert sentinel.encode("utf-8") not in _queue_disk_bytes(db_path)
+        finally:
+            try:
+                reader.close()
+            except sqlite3.Error:
+                pass
+            await queue.stop()
+            queue.close()
+
+    asyncio.run(exercise())
+
+
+def test_sqlite_queue_reopen_db_and_legacy_archive_fail_closed_on_0600_chmod_error(
+    monkeypatch, tmp_path
+):
+    if os.name != "posix":
+        pytest.skip("POSIX file mode check only")
+    import json
+
+    now = [12000.0]
+    orig_chmod = os.chmod
+
+    # Case A: Reopening an existing DB when chmod 0600 fails must fail closed.
+    reopen_dir = tmp_path / "reopen_perm"
+    reopen_dir.mkdir()
+    db_path = reopen_dir / "channel_queue.db"
+    q_init = ChannelTaskQueue(storage_path=db_path, clock=lambda: now[0])
+    q_init.close()
+    os.chmod(db_path, 0o644)
+
+    def deny_chmod(path, mode, *args, **kwargs):
+        raise PermissionError("chmod denied")
+
+    monkeypatch.setattr(os, "chmod", deny_chmod)
+    q_locked = ChannelTaskQueue(storage_path=db_path, clock=lambda: now[0])
+    try:
+        assert q_locked.is_persistence_corrupt() is True
+        assert q_locked.persistence_error() == "persistence_insecure_permissions"
+    finally:
+        q_locked.close()
+        monkeypatch.setattr(os, "chmod", orig_chmod)
+
+    # Case B: Legacy JSON migration archiving when chmod 0600 fails on legacy JSON
+    # must leave NO readable .migrated.*.bak backup and lock fail-closed.
+    mig_dir = tmp_path / "mig_perm"
+    mig_dir.mkdir()
+    legacy_json = mig_dir / "channel_queue.json"
+    mig_db = mig_dir / "channel_queue.db"
+    legacy_json.write_text(
+        json.dumps({"version": 1, "tasks": [_valid_task_row(8201, "pending", now=now[0])]}),
+        encoding="utf-8",
+    )
+    os.chmod(legacy_json, 0o644)
+
+    def deny_legacy_chmod(path, mode, *args, **kwargs):
+        if Path(path).name.startswith("channel_queue.json"):
+            raise PermissionError("chmod denied on legacy json")
+        return orig_chmod(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", deny_legacy_chmod)
+    q_mig = ChannelTaskQueue(storage_path=mig_db, clock=lambda: now[0] + 1.0)
+    try:
+        assert q_mig.is_persistence_corrupt() is True
+        assert q_mig.persistence_error() == "persistence_insecure_permissions"
+        assert list(mig_dir.glob("channel_queue.json.migrated.*.bak")) == []
+        assert legacy_json.exists()
+    finally:
+        q_mig.close()
+        monkeypatch.setattr(os, "chmod", orig_chmod)

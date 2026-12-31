@@ -753,93 +753,20 @@ class HttpCoreBackend:
         *,
         budget: OperationExecutionBudget | None,
     ) -> _T:
-        remaining: float | None = None
-        if budget is not None:
-            _check_budget_before_call(budget, consume_slot=False)
-            remaining = budget.remaining_seconds()
-            if remaining is not None and remaining <= 0.0:
-                raise LLMTranslationError(
-                    TRANSLATION_UNAVAILABLE_NOTICE, reason="timeout"
-                )
+        if budget is None:
+            return await coro_factory(self._timeout_seconds)
+        _check_budget_before_call(budget, consume_slot=False)
+        remaining = budget.remaining_seconds()
+        if remaining is not None and remaining <= 0.0:
+            raise LLMTranslationError(
+                TRANSLATION_UNAVAILABLE_NOTICE, reason="timeout"
+            )
         req_timeout = (
             min(self._timeout_seconds, remaining)
             if remaining is not None
             else self._timeout_seconds
         )
-        task: asyncio.Task[_T] = asyncio.create_task(coro_factory(req_timeout))
-        cancelled_by_budget = False
-        timed_out_by_budget = False
-        remove_cb: Callable[[], None] | None = None
-        timer: asyncio.TimerHandle | None = None
-        outer_task = asyncio.current_task()
-        initial_cancelling = (
-            outer_task.cancelling() if outer_task is not None else 0
-        )
-
-        if budget is not None:
-            def _on_budget_cancel() -> None:
-                nonlocal cancelled_by_budget
-                cancelled_by_budget = True
-                if not task.done():
-                    task.cancel()
-
-            remove_cb = budget.add_cancel_callback(_on_budget_cancel)
-
-        if remaining is not None:
-            loop = asyncio.get_running_loop()
-
-            def _on_deadline() -> None:
-                nonlocal timed_out_by_budget
-                timed_out_by_budget = True
-                if not task.done():
-                    task.cancel()
-
-            timer = loop.call_later(remaining, _on_deadline)
-
-        try:
-            try:
-                return await task
-            except asyncio.CancelledError:
-                outer_cancelled = (
-                    outer_task is not None
-                    and outer_task.cancelling() > initial_cancelling
-                )
-                if not task.done():
-                    task.cancel()
-                while not task.done():
-                    try:
-                        await asyncio.shield(task)
-                    except asyncio.CancelledError:
-                        outer_cancelled = True
-                        if not task.done():
-                            task.cancel()
-                    except BaseException:
-                        break
-                else:
-                    if not task.cancelled():
-                        task.exception()
-                if outer_cancelled:
-                    raise
-                if cancelled_by_budget or (
-                    budget is not None and budget.is_cancelled
-                ):
-                    raise LLMTranslationError(
-                        TRANSLATION_UNAVAILABLE_NOTICE,
-                        reason="cancelled",
-                    ) from None
-                if timed_out_by_budget or (
-                    budget is not None and budget.deadline_expired()
-                ):
-                    raise LLMTranslationError(
-                        TRANSLATION_UNAVAILABLE_NOTICE,
-                        reason="timeout",
-                    ) from None
-                raise
-        finally:
-            if timer is not None:
-                timer.cancel()
-            if remove_cb is not None:
-                remove_cb()
+        return await budget.run(coro_factory(req_timeout))
 
     async def _cancel_and_drain_probe(
         self, task: asyncio.Task[CoreMeta]

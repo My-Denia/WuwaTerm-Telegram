@@ -106,6 +106,7 @@ from .state_paths import state_paths
 from .telegram_html import (
     normalize_telegram_html,
     strip_telegram_html,
+    telegram_html_has_tags,
     validate_telegram_html,
 )
 from .telegram_text import (
@@ -809,7 +810,7 @@ def _inline_translation_html(message, inline_text: str, start: int) -> str | Non
     if not isinstance(rendered, str):
         return None
     rendered = rendered.strip()
-    if not rendered or not _telegram_html_has_tags(rendered):
+    if not rendered or not telegram_html_has_tags(rendered):
         return None
     return rendered
 
@@ -849,14 +850,10 @@ def _replied_translation_request(
     html = html.strip() if isinstance(html, str) else None
     return TranslationRequest(
         text=text,
-        html=html if html and entities and _telegram_html_has_tags(html) else None,
+        html=html if html and entities and telegram_html_has_tags(html) else None,
         forced_to_chinese=forced_to_chinese,
         is_caption=not has_text,
     )
-
-
-def _telegram_html_has_tags(html: str) -> bool:
-    return re.search(r"</?[A-Za-z][^>]*>", html) is not None
 
 
 async def reply_to_user(
@@ -909,7 +906,7 @@ async def reply_to_user(
                 )
                 return await reply_to_user(
                     update,
-                    _strip_telegram_html(text),
+                    strip_telegram_html(text),
                     retry_gate=retry_gate,
                     reply_markup=reply_markup,
                     quote=quote,
@@ -1053,7 +1050,7 @@ async def _send_reply_chunk_with_html_fallback(
     except BadRequest as exc:
         if parse_mode is None or not _bad_request_is_html_parse_error(exc):
             raise
-        plain = _strip_telegram_html(text)
+        plain = strip_telegram_html(text)
         sent_message = await _send_reply_chunk(
             message,
             plain,
@@ -1129,26 +1126,13 @@ def _reply_chunks(
 ) -> tuple[list[str], str | None]:
     if parse_mode == "HTML":
         text = normalize_telegram_html(text)
-        if not _validate_telegram_html(text):
-            return _telegram_text_chunks(_strip_telegram_html(text), limit), None
-        visible = _strip_telegram_html(text)
+        if not validate_telegram_html(text):
+            return split_telegram_text(strip_telegram_html(text), limit=limit), None
+        visible = strip_telegram_html(text)
         if telegram_text_units(visible) > limit:
-            return _telegram_text_chunks(visible, limit), None
+            return split_telegram_text(visible, limit=limit), None
         return [text], parse_mode
-    return _telegram_text_chunks(text, limit), parse_mode
-
-
-def _telegram_text_chunks(text: str, limit: int = TELEGRAM_TEXT_MESSAGE_LIMIT) -> list[str]:
-    """Split plain Telegram replies before Bot API rejects messages >4096 chars."""
-    return split_telegram_text(text, limit=limit)
-
-
-def _validate_telegram_html(text: str) -> bool:
-    return validate_telegram_html(text)
-
-
-def _strip_telegram_html(text: str) -> str:
-    return strip_telegram_html(text)
+    return split_telegram_text(text, limit=limit), parse_mode
 
 
 BOT_COMMANDS = (
@@ -1407,6 +1391,12 @@ async def _close_backend_on_shutdown(application: Application) -> None:
                 await reply_index.aflush()
             except Exception as exc:  # noqa: BLE001 - report original error below
                 _record_error(exc)
+        queue = bot_data.get(CHANNEL_QUEUE_KEY)
+        if isinstance(queue, ChannelTaskQueue):
+            try:
+                queue.close()
+            except Exception as exc:  # noqa: BLE001 - report original error below
+                _record_error(exc)
 
     if first_error is not None:
         raise first_error
@@ -1415,7 +1405,7 @@ async def _close_backend_on_shutdown(application: Application) -> None:
 def _channel_queue_path(config: BotConfig, db_path: str | Path) -> Path:
     return _state_file_path(
         db_path,
-        filename="channel_queue.json",
+        filename="channel_queue.db",
         explicit_path=config.channel_queue_path,
         label="channel retry queue",
     )
@@ -2903,11 +2893,11 @@ def _telegram_reply(outcome: TranslationOutcome) -> TranslationReply:
     review_direction: str | None = None
     if outcome.kind == KIND_LLM and outcome.text.strip():
         review_target = (
-            _strip_telegram_html(outcome.text) if outcome.markup_used else outcome.text
+            strip_telegram_html(outcome.text) if outcome.markup_used else outcome.text
         ).strip()
         review_direction = outcome.direction
     if outcome.markup_used:
-        if _validate_telegram_html(text):
+        if validate_telegram_html(text):
             return TranslationReply(
                 text,
                 "HTML",
@@ -2916,7 +2906,7 @@ def _telegram_reply(outcome: TranslationOutcome) -> TranslationReply:
                 dictionary_miss=outcome.dictionary_miss,
             )
         return TranslationReply(
-            _strip_telegram_html(text),
+            strip_telegram_html(text),
             review_target=review_target,
             review_direction=review_direction,
             dictionary_miss=outcome.dictionary_miss,
