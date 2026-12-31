@@ -1,5 +1,13 @@
 # WuwaTerm Telegram changelog
 
+## 0.20.9
+
+- 频道队列改用 Python 标准库 SQLite WAL，替代手工全量重写 JSON 文件与三字典内存镜像：内存模式（`WUWATERM_CHANNEL_QUEUE_PERSIST=0`）使用 `:memory:`，落盘模式（`=1`）使用 `channel_queue.db`（权限 `0600`，`user_version = 1`，需支持 `-wal`/`-shm` 的本地 POSIX 文件系统）。
+- 启用 `PRAGMA synchronous=FULL` 保障断电持久性与 `PRAGMA secure_delete=ON` 物理擦除已删除正文，校验 WAL 头与活跃帧 salt，清理忙碌时改由后台清扫任务单边退避重试（避免跨唤醒空转），并用事件驱动唤醒替代空闲轮询。
+- 升级时若尚无有效 `channel_queue.db` 且存在旧版 `channel_queue.json`（或 `WUWATERM_CHANNEL_QUEUE_PATH` 仍指向 `.json`），启动会在单个事务内无损迁移待处理任务与投递记录，并将旧文件重命名为 `channel_queue.json.migrated.<ts>.bak`（权限 `0600`）；旧 JSON 损坏或现有 `.db`/`-wal` 损坏、版本不支持时均 fail-closed 并保留原文件。
+- 抽取公共 `OperationExecutionBudget.run()`，合并 `channel.py` 与 `core_backend.py` 中重复的预算取消与总超时包装逻辑。
+- 开启 `WUWATERM_CHANNEL_QUEUE_PERSIST=1` 时回退到 0.20.8：停机后运行 `python -m wuwaterm_telegram.channel_queue export-json state/channel_queue.db state/channel_queue.json` 导出 schema-v1 JSON，移走 `channel_queue.db` 及 `-wal`/`-shm` 后再启动 0.20.8；不要直接恢复旧的 `.migrated.<ts>.bak` 备份，以免重发升级后已投递的帖子。
+
 ## 0.20.8
 
 - `/kb` 与「查词条」走 `knowledge-inspect-v1` 未命中官方词条或知识证据时，补做一次有界词典查询，在「可能是 Candidates」下展示最多 3 条非官方候选，不视为官方确认。
