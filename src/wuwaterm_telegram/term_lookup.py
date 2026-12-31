@@ -54,6 +54,7 @@ _MAX_INSPECT_DOSSIER_RELATIONS = 2
 _MAX_INSPECT_SENSES = 3
 _MAX_INSPECT_PHRASES = 3
 _MAX_INSPECT_RELATIONS = 4
+MAX_INSPECT_CANDIDATES = 3
 _SUMMARY_UNITS = 150
 _EXAMPLE_UNITS = 140
 # Room kept free below the hard Telegram limit for separator accounting.
@@ -425,16 +426,59 @@ def _inspect_sense_line(sense: CoreInspectSense) -> str:
     )
 
 
+def _inspect_candidate_lines(
+    candidates: Sequence[CoreLocalizedTerm | CoreTermMatch],
+) -> list[str]:
+    """Render up to ``MAX_INSPECT_CANDIDATES`` fallback matches as non-official."""
+    lines: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for item in candidates:
+        if not (item.zh or item.en):
+            continue
+        key = (item.zh, item.en)
+        if key in seen:
+            continue
+        seen.add(key)
+        raw_kind = (
+            item.match_kind if isinstance(item, CoreLocalizedTerm) else item.reason
+        )
+        kind = _clip(
+            _REASON_LABELS.get(raw_kind, raw_kind or "相近"), _REASON_UNITS
+        )
+        localized_parts: list[str] = []
+        if isinstance(item, CoreLocalizedTerm):
+            if item.ja:
+                localized_parts.append(f"日 {_clip(item.ja, _SURFACE_UNITS)}")
+            if item.ko:
+                localized_parts.append(f"韩 {_clip(item.ko, _SURFACE_UNITS)}")
+        extra = " · " + " · ".join(localized_parts) if localized_parts else ""
+        category = (
+            f" · <code>{_clip(item.category, 40)}</code>" if item.category else ""
+        )
+        lines.append(
+            f"• {_clip(item.zh or item.en, _SURFACE_UNITS)}"
+            f" / {_clip(item.en or item.zh, _SURFACE_UNITS)}{extra} · {kind}{category}"
+        )
+        if len(lines) >= MAX_INSPECT_CANDIDATES:
+            break
+    return lines
+
+
 def format_inspect_reply(
-    query: str, inspect: CoreKnowledgeInspect
+    query: str,
+    inspect: CoreKnowledgeInspect,
+    *,
+    candidates: Sequence[CoreLocalizedTerm | CoreTermMatch] = (),
 ) -> tuple[str, str]:
     """Build one bounded ``/kb`` answer from a ``knowledge-inspect-v1`` result.
 
     The four-state heading is always shown. ``knowledge_status``
     ``unavailable`` is stated as such and never as "not recorded", and a
     ``corpus_free`` base says it has no bilingual examples instead of
-    implying the term is absent. The assembled reply reuses the same
-    UTF-16 budget and escaping as the dictionary reply.
+    implying the term is absent. Optional fallback ``candidates`` are always
+    shown under a "可能是 Candidates" heading and never as official
+    confirmation. The assembled reply reuses the same UTF-16 budget and
+    escaping as the dictionary reply.
     """
     header = (
         f"wuwaterm /kb\n查询 Query: <b>{_query_snippet(query)}</b>"
@@ -502,6 +546,10 @@ def format_inspect_reply(
                 ],
             )
         )
+    if candidates:
+        candidate_lines = _inspect_candidate_lines(candidates)
+        if candidate_lines:
+            sections.append(("<b>可能是 Candidates</b>", candidate_lines))
 
     tail_lines: list[str] = []
     if inspect.knowledge_status == "unavailable":

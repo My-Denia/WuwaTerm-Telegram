@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from telegram import BotCommand, ChatMember, Message, MessageEntity, Update
 from telegram.error import BadRequest, InvalidToken, NetworkError, RetryAfter, TelegramError
@@ -61,9 +61,12 @@ from .channel_reply_schema import ChannelReplyPayloadError, parse_channel_reply_
 from .channel_runtime import ChannelRuntime
 from .core_backend import (
     CoreBackendError,
+    CoreKnowledgeInspect,
     CoreKnowledgeResult,
+    CoreLocalizedTerm,
     CoreMeta,
     CoreModeSetting,
+    CoreTermMatch,
     DEFAULT_CORE_HTTP_TIMEOUT_SECONDS,
     DEFAULT_CORE_MODE,
     HttpCoreBackend,
@@ -114,6 +117,7 @@ from .term_lookup import (
     KB_LOOKUP_UNAVAILABLE_NOTICE,
     KB_TOO_LONG_NOTICE,
     KB_USAGE_NOTICE,
+    MAX_INSPECT_CANDIDATES,
     detect_source_lang,
     format_inspect_reply,
     format_kb_reply,
@@ -1551,6 +1555,49 @@ async def sentence_command(
     await _translation_command(update, context, usage_notice=SENTENCE_USAGE_NOTICE)
 
 
+_KB_CONTEXT_EXCERPT_MAX_CHARS = 400
+
+
+def _extract_kb_context_excerpt(
+    text: str, query: str, *, max_chars: int = _KB_CONTEXT_EXCERPT_MAX_CHARS
+) -> str | None:
+    """Slice a short window around ``query`` (or the start) for zero-LLM inspect."""
+    cleaned = " ".join(text.replace("\x00", " ").split())
+    if not cleaned:
+        return None
+    if len(cleaned) <= max_chars:
+        return cleaned
+    needle = " ".join(query.split())
+    idx = cleaned.find(needle) if needle else -1
+    if idx < 0 and needle:
+        idx = cleaned.lower().find(needle.lower())
+    if idx < 0:
+        return cleaned[:max_chars]
+    end = idx + len(needle)
+    pad = max(0, (max_chars - (end - idx)) // 2)
+    start = max(0, idx - pad)
+    window_end = start + max_chars
+    if window_end > len(cleaned):
+        window_end = len(cleaned)
+        start = max(0, window_end - max_chars)
+    return cleaned[start:window_end]
+
+
+def _inspect_has_evidence(inspect: CoreKnowledgeInspect) -> bool:
+    """Whether inspect already returned an official term or knowledge evidence."""
+    return (
+        inspect.official is not None
+        or inspect.provenance in {"official_confirmed", "retrieval_candidate"}
+        or bool(
+            inspect.dossiers
+            or inspect.senses
+            or inspect.phrases
+            or inspect.relations
+            or inspect.examples
+        )
+    )
+
+
 async def kb_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Look one term up in the official dictionary and the knowledge base.
 
@@ -1563,22 +1610,31 @@ async def kb_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     actor = await _translation_actor_or_reject(update, context)
     if actor is None:
         return
+    replied = getattr(message, "reply_to_message", None)
+    replied_text = (
+        getattr(replied, "text", None)
+        or getattr(replied, "caption", None)
+        or ""
+    ).strip()
     query = " ".join(context.args).strip() if context.args else ""
-    if not query:
-        replied = getattr(message, "reply_to_message", None)
-        query = (
-            getattr(replied, "text", None)
-            or getattr(replied, "caption", None)
-            or ""
-        ).strip()
+    context_excerpt: str | None = None
+    if query:
+        if replied_text:
+            context_excerpt = _extract_kb_context_excerpt(replied_text, query)
+    else:
+        query = replied_text
     if not query:
         await reply_to_user(update, KB_USAGE_NOTICE)
         return
-    await _send_kb_lookup(update, context, query)
+    await _send_kb_lookup(update, context, query, context_excerpt=context_excerpt)
 
 
 async def _send_kb_lookup(
-    update: Update, context: ContextTypes.DEFAULT_TYPE, query: str
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    query: str,
+    *,
+    context_excerpt: str | None = None,
 ) -> None:
     """Query the backend bounded and answer with one escaped HTML reply."""
     query = " ".join(query.split())
@@ -1600,8 +1656,13 @@ async def _send_kb_lookup(
     knowledge_unavailable = False
     if terms_checked:
         inspect = None
+        inspect_kwargs: dict[str, Any] = {"limit": 2}
+        if context_excerpt:
+            inspect_kwargs["context_excerpt"] = context_excerpt[
+                :_KB_CONTEXT_EXCERPT_MAX_CHARS
+            ]
         try:
-            inspect = await backend.inspect_knowledge(query, limit=2)
+            inspect = await backend.inspect_knowledge(query, **inspect_kwargs)
         except CoreBackendError as exc:
             # An inspect failure is not a lookup failure: the dictionary
             # endpoints below still answer exactly as they did before.
@@ -1623,7 +1684,37 @@ async def _send_kb_lookup(
                 # hiding the dictionary's prefix and fuzzy candidates.
                 knowledge_unavailable = True
             else:
-                text, parse_mode = format_inspect_reply(query, inspect)
+                candidates: tuple[CoreLocalizedTerm | CoreTermMatch, ...] = ()
+                if not _inspect_has_evidence(inspect):
+                    # One bounded candidate lookup when inspect returned no
+                    # official term or knowledge evidence; never promoted to
+                    # official confirmation.
+                    source_lang = detect_source_lang(query)
+                    try:
+                        if source_lang in {"ja", "ko"}:
+                            candidates = tuple(
+                                (
+                                    await backend.lookup_localized_terms(
+                                        query,
+                                        source_lang=source_lang,
+                                        match="candidates",
+                                        limit=MAX_INSPECT_CANDIDATES,
+                                    )
+                                )[:MAX_INSPECT_CANDIDATES]
+                            )
+                        else:
+                            candidates = tuple(
+                                (await backend.lookup_terms(query))[
+                                    :MAX_INSPECT_CANDIDATES
+                                ]
+                            )
+                    except CoreBackendError as exc:
+                        LOGGER.info(
+                            "kb inspect candidate lookup failed code=%s", exc.code
+                        )
+                text, parse_mode = format_inspect_reply(
+                    query, inspect, candidates=candidates
+                )
     if text is None:
         localized = ()
         terms = ()

@@ -29,7 +29,7 @@ When the bot is authorized in a linked discussion group (`WUWATERM_CHANNEL_AUTOT
 | `/term` | Same as `/tr`. |
 | `/sentence [--to en\|zh] <sentence>` | Whole-sentence input; same pipeline as `/tr`. Replying with `/sentence` translates that message. |
 | `/sent` | Same as `/sentence`. |
-| `/kb <term or name>` | Term and knowledge lookup with no model call: official Chinese/English/Japanese/Korean surfaces and category, ranked candidates, and related knowledge-base entries with their source and relations. When Core offers `knowledge-inspect-v1` it answers with a four-state result (official, retrieval candidate, not recorded, knowledge base unavailable), dossier summaries, senses, phrases, relations and bilingual examples; dictionary candidates remain available when the knowledge base is offline. Replying to a message with `/kb` looks up that message's text. |
+| `/kb <term or name>` | Term and knowledge lookup with no model call: official Chinese/English/Japanese/Korean surfaces and category, ranked candidates, and related knowledge-base entries with their source and relations. When Core offers `knowledge-inspect-v1` it answers with a four-state result (official, retrieval candidate, not recorded, knowledge base unavailable), dossier summaries, senses, phrases, relations and bilingual examples; on an unrecorded miss it adds up to 3 non-official candidates (`可能是`), and dictionary candidates remain available when the knowledge base is offline. Replying to a message with `/kb` looks up that message's text; replying with `/kb <term>` sends a short excerpt (up to 400 chars) to zero-LLM `inspect` only. |
 | `/review` (alias `/check`) | Reviews a translation against its source; see [Reviewing a translation](#reviewing-a-translation). `/review last` returns to the previous result. |
 | `/about` | Dictionary source, pinned commit, term count, rate limit and whether a model is configured. |
 | `/status` | Owner-only runtime status (including when the last channel update arrived, why recent posts got no translation, sanitized channel queue, unknown delivery counts/reasons, and Core backend stats). Other callers get no reply. `/status unknown [list\|resend\|discard]` lets the owner (or an authorized group admin for their own group) inspect and explicitly dispose of `delivery_unknown` records. |
@@ -43,7 +43,7 @@ Without `--to`, `/tr`, `/term` and `/sentence` pick the direction themselves: te
 ## Requirements
 
 - Python 3.11 or later.
-- A reachable Core HTTP API (0.32.2 or later) and a device with translate and meta scopes.
+- A reachable Core HTTP API (0.32.2+ for short plain requests, 0.39.0+ with `document-translation-v1` for long and formatted channel posts; current aligned release line is Core 1.0.18+ with Telegram 0.20.7+) and a device with translate and meta scopes.
 - The Python dependencies pinned in `requirements.lock`.
 - A Telegram bot token. Configure model credentials and knowledge databases on Core.
 

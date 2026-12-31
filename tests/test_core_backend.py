@@ -2186,3 +2186,29 @@ def test_shorter_core_throttle_does_not_cancel_an_outstanding_wait():
             await backend.aclose()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "response_kwargs",
+    [
+        {"content": b"{not-json", "headers": {"content-type": "application/json"}},
+        {"json": ["not", "an", "object"]},
+        {"json": {"matches": "not-a-list"}},
+    ],
+)
+def test_lookup_terms_rejects_malformed_200_payload(response_kwargs):
+    async def exercise():
+        backend = HttpCoreBackend(
+            "http://127.0.0.1:8000",
+            transport=httpx.MockTransport(
+                lambda _request: httpx.Response(200, **response_kwargs)
+            ),
+        )
+        try:
+            with pytest.raises(CoreBackendError) as exc:
+                await backend.lookup_terms("ech")
+            assert exc.value.code == "invalid_response"
+        finally:
+            await backend.aclose()
+
+    asyncio.run(exercise())

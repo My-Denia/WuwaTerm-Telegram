@@ -26,15 +26,16 @@ databases.
   `direction` is the language of the translation. The term findings come from
   Core's CJK matcher (`wuwaterm-cjk-matcher-v9` through Core 0.12.0,
   `wuwaterm-cjk-matcher-v10` on 0.13.0, `wuwaterm-cjk-matcher-v11` on 0.14.0
-  through 0.21.0, `wuwaterm-cjk-matcher-v15` from 0.22.0; v12-v15 took no
-  matcher input over from v11, so every matcher function, the lexicon slice
-  and the single-character name sets are still v11's, while `review-v2`
-  admission changed: pairing paragraphs across blank-line-only layout
-  differences (v12), generic speaker labels no longer asserted and their
-  system/interface subset no longer offered as translation references (v13),
-  middle-dot spellings and a lowercase leading "the" on the target (v14),
-  combined as v15), so single-character CJK names are admitted only at
-  plausible right boundaries and translation reference admission and
+  through 0.21.0, `wuwaterm-cjk-matcher-v15` from 0.22.0, and
+  `wuwaterm-cjk-matcher-v20` on Core `1.0.18+`; v12-v15 combined layout
+  pairing, speaker-label filtering, middle-dot spellings and lowercase leading
+  "the"; v16 withdraws a two- or three-character name that only cuts a longer
+  unrecorded name via `name_boundary`; v17 keeps complete playable-character
+  names in player shorthand; v18 stops singular/plural inflection on proper-name
+  categories; v19 judges single-character names by Simplified-folded context;
+  v20 treats Chinese words written in lowercase in official English sentences
+  as ordinary words in `review-v2`), so single-character CJK names are admitted
+  only at plausible right boundaries and translation reference admission and
   `review-v2` share the same matcher helper. v11 adds the opt-in
   `ambiguous-mention-v1` `review-v2` feature on top: a one-character resonator
   name the matcher could not settle but whose surrounding source gives enough
@@ -45,7 +46,8 @@ databases.
   multiple senses credits neither sense; `review-v1` and English-target
   matching are unchanged). A dictionary carrying native `zh-Hant` rows reports
   a matcher revision composed from the base matcher and its Hant attribution;
-  a Hant-free dictionary keeps `wuwaterm-cjk-matcher-v15`. The adapter requests `reason-v1` to explain unevaluated terms. It leaves
+  a Hant-free dictionary on Core `1.0.18+` keeps `wuwaterm-cjk-matcher-v20`.
+  The adapter requests `reason-v1` to explain unevaluated terms. It leaves
   `ambiguous-mention-v1` off.
 - Short plain requests use `POST /v1/translations`. Long or formatted input uses
   `POST /v1/documents/translations` (Core 0.39.0, `document-translation-v1`).
@@ -58,12 +60,13 @@ databases.
   request's own term evidence; the `WUWATERM_TRANSLATION_EN_ZH_SOFT_ALL=off`
   and `WUWATERM_TRANSLATION_POST_VERIFY_REPAIR=off` rollback switches and the
   retired `en_zh_soft_all` / `post_verify_repair` constructor arguments are
-  removed. Core `0.33.0` (`My-Denia/WuwaTerm#680`) narrows the automatic
-  corrective retry to required-term omissions, a missing paragraph/segment,
-  empty output and markup/placeholder defects: number and line-count
-  differences, a pure soft `preferred` reference and a paragraph count that is
-  not a missing paragraph no longer start an automatic rewrite, so an
-  `en->zh` answer is not re-run for a preferred reference alone.
+  removed. Under Core's ADR 0029 revision (`2026-12-25`, aligned on Core
+  `1.0.18+`), term-driven automatic corrective retries and the evidence ledger
+  whose obligations they read are retired (gender switches and added
+  placeholders no longer trigger a retry either). Automatic correction keeps
+  one corrective call for missing paragraphs, a lost ordinary placeholder,
+  broken tags or markup without words, the lock placeholder retry, and
+  rejection of an answer whose paired tags remain broken.
 - Long interactive translations (`bot.py`, `_LongTextProgress`): when a `/tr`
   input segments into two or more pieces, one placeholder is sent on the
   first segment and edited at most once every 1.5 s, then deleted when the
@@ -92,10 +95,19 @@ databases.
   budget in prose-translation knowledge retrieval for additional validated,
   unambiguous standalone official names while retaining as much original gloss
   context as fits (`My-Denia/WuwaTerm#660`).
-- `/kb` uses `/v1/knowledge/inspect` when advertised. If the knowledge
-  database is unavailable and there is no exact hit, `/v1/terms` and
-  `/v1/terms/localized` still supply prefix and fuzzy candidates. Queries
-  exceeding the term endpoint limit can use `/v1/knowledge/query`.
+- `/kb` uses `/v1/knowledge/inspect` when advertised. When `/kb <term>` replies
+  to a message, a bounded excerpt (up to 400 characters around the term or
+  from the start) is passed as `context_excerpt` to zero-LLM `inspect` only;
+  it is never persisted or sent to translation models. When `inspect` returns
+  normally with no exact official match and no knowledge evidence
+  (`unrecorded_model`), the adapter issues one bounded candidate lookup
+  (`/v1/terms/localized?match=candidates` for `ja`/`ko`, `/v1/terms` for
+  `zh`/`en`) and shows up to 3 items clearly labeled `可能是 Candidates`
+  without marking them as official confirmation; exact or evidence-bearing
+  `inspect` hits make zero extra requests. If the knowledge database is
+  unavailable and there is no exact hit, `/v1/terms` and `/v1/terms/localized`
+  still supply prefix and fuzzy candidates. Queries exceeding the term endpoint
+  limit can use `/v1/knowledge/query`.
   A failed lookup is never reported as a missing term. The inspect parser
   rejects a wrong field type as `invalid_response` instead of coercing it,
   and the DTO keeps only the fields the reply renders (official surfaces,
@@ -168,16 +180,21 @@ ranked candidates and related domain knowledge; `/status` groups its
 diagnostics under runtime, channel delivery, and queue and storage while
 keeping every existing field. Long interactive translations show throttled
 segment progress, and HTTP error codes are allowlisted before propagation.
-The declared runtime range stays `wuwaterm>=0.32.2,<1.0`: Core `0.33.0` keeps
-the `/v1` HTTP contract backward compatible, and an older Core without
-knowledge inspect still answers from the dictionary while reporting the
-knowledge base as unavailable.
+(Historically, Telegram `0.17.0` declared `wuwaterm>=0.32.2,<1.0` when the
+Core package was still embedded; Telegram `0.18.0+` drops that package
+dependency and uses the `/v1` HTTP API only.)
 
 Telegram `0.18.0` uses HTTP for every bot request and retains the same
 Python compatibility range and Core 0.33.0 pin. Formatted responses carry
 the dictionary miss flag through to the lookup button. Interactive commands
 request dictionary fallback when advertised and distinguish exhausted quota
 from general service failures. See the [upgrade notes](../CHANGELOG.md).
+
+Telegram `0.20.7+` aligns with Core `1.0.18+` over the `/v1` HTTP API
+(`wuwaterm-cjk-matcher-v20` on Hant-free dictionaries; ADR 0029 term-driven
+corrective retry retired). Long and formatted channel posts still require
+Core `0.39.0` or later with `document-translation-v1`; short plain requests
+remain compatible with Core `0.32.2` or later.
 
 ## Not done
 
