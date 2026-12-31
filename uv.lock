@@ -101,7 +101,7 @@ wheels = [
 
 [[package]]
 name = "wuwaterm-telegram"
-version = "0.20.7"
+version = "0.20.8"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
