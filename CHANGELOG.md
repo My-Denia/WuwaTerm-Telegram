@@ -1,5 +1,10 @@
 # WuwaTerm Telegram changelog
 
+## Unreleased
+
+- 持久化频道队列改用 SQLite DELETE 日志、EXTRA 同步和安全删除。启动时检查完整性并自动升级 0.20.9 的 WAL 库。升级前停掉旧进程，保留数据库旁的日志文件。
+- 共享 Core 能力探测的等待者各自遵守取消和超时预算。Telegram 回复按分片降级为纯文本，避免从头重发。
+
 ## 0.20.9
 
 - 频道队列改用 Python 标准库 SQLite WAL，替代手工全量重写 JSON 文件与三字典内存镜像：内存模式（`WUWATERM_CHANNEL_QUEUE_PERSIST=0`）使用 `:memory:`，落盘模式（`=1`）使用 `channel_queue.db`（权限 `0600`，`user_version = 1`，需支持 `-wal`/`-shm` 的本地 POSIX 文件系统）。

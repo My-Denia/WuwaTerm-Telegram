@@ -443,12 +443,9 @@ def test_delete_reply_chunks_uses_flood_retry(monkeypatch, sample_db):
 
 
 def _queue_disk_bytes(db_path: Path) -> bytes:
-    """Read raw bytes from SQLite DB + WAL sidecar for physical privacy checks."""
-    chunks = [db_path.read_bytes()] if db_path.exists() else []
-    wal = Path(f"{db_path}-wal")
-    if wal.exists():
-        chunks.append(wal.read_bytes())
-    return b"".join(chunks)
+    for suffix in ("-journal", "-wal", "-shm"):
+        assert not Path(f"{db_path}{suffix}").exists()
+    return db_path.read_bytes()
 
 
 def test_channel_queue_state_machine_backoff_supersede_and_disk_privacy(
@@ -569,7 +566,6 @@ def test_channel_queue_state_machine_backoff_supersede_and_disk_privacy(
         assert asyncio.run(reloaded.process_once(fail_then_succeed)) is True
         assert reloaded.get(-2001, 7001) is None
         assert reloaded.stats().completed == 1
-        reloaded.checkpoint()
         persisted_bytes = _queue_disk_bytes(storage)
         assert secret_v1.encode("utf-8") not in persisted_bytes
         assert secret_v2.encode("utf-8") not in persisted_bytes
@@ -1483,7 +1479,6 @@ def test_t2_five_stage_state_enum_and_write_ahead_delivering_schema(tmp_path):
     assert started.ok is True
     assert leased.state == ChannelTaskState.DELIVERING
 
-    queue.checkpoint()
     with sqlite3.connect(storage) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
         task_rows = conn.execute("SELECT state, plain, html FROM queue_tasks").fetchall()
@@ -1582,7 +1577,6 @@ def test_t2_persist_failure_blocks_all_delivery_paths_without_calling_bot_api(
         storage_path=storage,
         clock=lambda: now[0],
     )
-    assert queue.checkpoint() is True
 
     # 1. Queue path: SQLite write fails during DELIVERING -> 0 Bot API calls & rollback.
     task = queue.enqueue(
@@ -1999,7 +1993,6 @@ def test_t2_waiting_edit_and_supersede_respect_unknown_tombstone(
     assert reloaded.get(-2001, 6401) is None
     assert reloaded.stats().pending == 0
     assert reloaded.storage_path is not None
-    reloaded.checkpoint()
     assert "待恢复的编辑正文SECRET".encode("utf-8") not in _queue_disk_bytes(reloaded.storage_path)
 
 
@@ -2653,7 +2646,6 @@ def test_t2_edit_buffered_during_delivery_is_blocked_or_promoted_after_restart(t
         initial_delay_seconds=0.0,
     )
 
-    queue.checkpoint()
     with sqlite3.connect(queue_path) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
         assert [r[0] for r in conn.execute("SELECT message_id FROM delivery_records").fetchall()] == [6710]
@@ -3217,7 +3209,7 @@ def test_newer_edits_keep_retry_deadlines_across_promotion_and_restart(tmp_path)
 
 
 # ---------------------------------------------------------------------------
-# 7. SQLite WAL queue: migration, secure_delete, corrupt WAL & zero idle polling
+# 7. SQLite queue: migration, secure_delete, corrupt WAL & zero idle polling
 # ---------------------------------------------------------------------------
 
 
@@ -3347,6 +3339,8 @@ def test_sqlite_queue_secure_delete_erases_body_bytes_on_complete_unknown_and_ex
             source="queue",
             now=now[0],
         ).ok
+        assert list(tmp_path.iterdir()) == [db_path]
+        assert sentinels[7301].encode() not in _queue_disk_bytes(db_path)
         queue.complete(-2001, 7301, now=now[0], lease_id=l1.lease_id)
 
         # 2) Mark post 7302 delivery_unknown
@@ -3367,12 +3361,14 @@ def test_sqlite_queue_secure_delete_erases_body_bytes_on_complete_unknown_and_ex
             -2001, 7302, reason="TimedOut", lease_id=l2.lease_id, now=now[0]
         )
 
+        assert list(tmp_path.iterdir()) == [db_path]
+        assert sentinels[7302].encode() not in _queue_disk_bytes(db_path)
+
         # 3) Expire post 7303
         now[0] += 120.0
         assert queue.prune_expired(now=now[0]) >= 1
 
-        # Checkpoint and inspect raw bytes of both .db and .db-wal.
-        assert queue.checkpoint() is True
+        assert list(tmp_path.iterdir()) == [db_path]
         after_bytes = _queue_disk_bytes(db_path)
         for body in sentinels.values():
             assert body.encode("utf-8") not in after_bytes
@@ -3381,43 +3377,68 @@ def test_sqlite_queue_secure_delete_erases_body_bytes_on_complete_unknown_and_ex
         queue.close()
 
 
-def test_sqlite_queue_corrupt_db_and_wal_fail_closed_and_reset_backs_up_all_sidecars(
-    tmp_path,
-):
-    now = [8000.0]
+@pytest.mark.parametrize("suffix", ["", "-wal", "-journal"])
+def test_empty_db_or_orphan_journal_locks_queue(tmp_path, suffix):
+    db = tmp_path / "queue.db"
+    target = Path(f"{db}{suffix}")
+    target.write_bytes(b"journal" if suffix else b"")
+    queue = ChannelTaskQueue(storage_path=db)
+    try:
+        assert queue.persistence_error() == "persistence_corrupt_db"
+        assert target.exists() and db.exists() == (not suffix)
+        assert queue.reset_corrupt_persistence() == (True, "reset")
+        assert len(list(tmp_path.glob(f"{target.name}.corrupt.*.bak"))) == 1
+    finally:
+        queue.close()
 
-    # Case A: Valid .db + corrupted active frame in .db-wal fails closed.
+
+def _legacy_wal_snapshot(db_path):
+    # Copy while the writer is open so both records still live only in the WAL.
+    src = db_path.parent / "old" / "queue.db"
+    queue = ChannelTaskQueue(storage_path=src, clock=lambda: 8000.0)
+    try:
+        assert queue._conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        assert queue.enqueue(
+            chat_id=-2001, message_id=7401, chat_type="supergroup", plain="ACTIVE_WAL_ROW",
+            html=None, is_edit=False, update_id=1, message_date_ts=8000.0,
+            length_limit=4096, reason="timeout",
+        )
+        assert queue.mark_delivery_unknown(-2001, 7402, reason="timeout")
+        db_path.write_bytes(src.read_bytes())
+        Path(f"{db_path}-wal").write_bytes(Path(f"{src}-wal").read_bytes())
+    finally:
+        queue.close()
+
+
+def test_sqlite_queue_upgrades_live_v0209_wal(tmp_path):
+    db = tmp_path / "queue.db"
+    _legacy_wal_snapshot(db)
+    queue = ChannelTaskQueue(storage_path=db, clock=lambda: 8000.0)
+    try:
+        assert queue._conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+        assert queue.get(-2001, 7401).plain == "ACTIVE_WAL_ROW"
+        assert queue.has_delivery_unknown(-2001, 7402)
+        assert b"ACTIVE_WAL_ROW" in _queue_disk_bytes(db)
+    finally:
+        queue.close()
+
+
+@pytest.mark.parametrize("damage", ["commit_body", "commit_salt", "middle_salt"])
+def test_sqlite_queue_corrupt_wal_fails_closed_and_reset_backs_up_all_sidecars(tmp_path, damage):
+    now = [8000.0]
     wal_dir = tmp_path / "corrupt_wal_case"
     wal_dir.mkdir()
     db_path = wal_dir / "channel_queue.db"
+    _legacy_wal_snapshot(db_path)
     wal_path = Path(f"{db_path}-wal")
-    shm_path = Path(f"{db_path}-shm")
-
-    q1 = ChannelTaskQueue(
-        post_max_age_seconds=86400.0, storage_path=db_path, clock=lambda: now[0]
-    )
-    q1.enqueue(
-        chat_id=-2001,
-        message_id=7401,
-        chat_type="supergroup",
-        plain="ACTIVE_WAL_ROW",
-        html=None,
-        is_edit=False,
-        update_id=1,
-        message_date_ts=now[0],
-        length_limit=4096,
-        reason="timeout",
-    )
-    assert wal_path.exists() and wal_path.stat().st_size > 32
     wal_raw = bytearray(wal_path.read_bytes())
-    # Snapshot WAL before clean close truncates it.
-    q1.close()
-
-    # Corrupt one byte inside WAL frame 0 and place sidecars beside DB.
-    wal_raw[32 + 28] ^= 0xFF
+    frame_size = 24 + int.from_bytes(wal_raw[8:12], "big")
+    assert len(wal_raw) >= 32 + 3 * frame_size
+    offset = {"commit_body": -1, "commit_salt": -frame_size + 8, "middle_salt": 32 + frame_size + 8}
+    wal_raw[offset[damage]] ^= 0xFF
     corrupt_wal_bytes = bytes(wal_raw)
     wal_path.write_bytes(corrupt_wal_bytes)
-    shm_path.write_bytes(b"shm-sidecar-bytes")
+    Path(f"{db_path}-shm").write_bytes(b"shm-sidecar-bytes")
 
     locked_wal = ChannelTaskQueue(
         post_max_age_seconds=86400.0, storage_path=db_path, clock=lambda: now[0]
@@ -3463,7 +3484,9 @@ def test_sqlite_queue_corrupt_db_and_wal_fail_closed_and_reset_backs_up_all_side
     finally:
         locked_wal.close()
 
-    # Case B: Corrupt .db header + sidecars fails closed and resets cleanly.
+
+def test_sqlite_queue_corrupt_db_fails_closed_and_reset_backs_up_all_sidecars(tmp_path):
+    now = [8000.0]
     db_dir = tmp_path / "corrupt_db_case"
     db_dir.mkdir()
     bad_db = db_dir / "channel_queue.db"
@@ -3566,22 +3589,15 @@ def test_sqlite_queue_idle_scheduler_zero_polling_wakeups():
     asyncio.run(exercise())
 
 
-def test_sqlite_queue_uses_synchronous_full_on_create_and_reopen(tmp_path):
-    db_path = tmp_path / "sync_full.db"
-    q1 = ChannelTaskQueue(storage_path=db_path)
-    try:
-        assert q1._conn is not None
-        # SQLite PRAGMA synchronous: 2 == FULL
-        assert q1._conn.execute("PRAGMA synchronous").fetchone()[0] == 2
-    finally:
-        q1.close()
-
-    q2 = ChannelTaskQueue(storage_path=db_path)
-    try:
-        assert q2._conn is not None
-        assert q2._conn.execute("PRAGMA synchronous").fetchone()[0] == 2
-    finally:
-        q2.close()
+def test_sqlite_queue_durable_on_create_and_reopen(tmp_path):
+    for _ in range(2):
+        queue = ChannelTaskQueue(storage_path=tmp_path / "queue.db")
+        try:
+            assert queue._conn.execute("PRAGMA synchronous").fetchone()[0] == 3
+            assert queue._conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+            assert queue._conn.execute("PRAGMA secure_delete").fetchone()[0] == 1
+        finally:
+            queue.close()
 
 
 def test_sqlite_queue_mark_unknown_write_failure_still_blocks_resend_and_flushes(tmp_path):
@@ -3649,7 +3665,7 @@ def test_sqlite_queue_mark_unknown_write_failure_still_blocks_resend_and_flushes
             ).reason
             == "delivery_unknown_blocked"
         )
-        queue.prune_expired(now=now[0])
+        assert queue._conn.execute("SELECT state FROM delivery_records").fetchone()[0] == "delivery_unknown"
     finally:
         queue.close()
 
@@ -3663,7 +3679,7 @@ def test_sqlite_queue_mark_unknown_write_failure_still_blocks_resend_and_flushes
         reopened.close()
 
 
-def test_sqlite_queue_complete_scrubs_wal_immediately_while_other_pending_remains(tmp_path):
+def test_sqlite_queue_complete_scrubs_body_immediately_while_other_pending_remains(tmp_path):
     now = [9100.0]
     db_path = tmp_path / "scrub_with_pending.db"
     queue = ChannelTaskQueue(
@@ -3724,77 +3740,12 @@ def test_sqlite_queue_complete_scrubs_wal_immediately_while_other_pending_remain
         ).ok
         queue.complete(-2001, 7701, now=now[0], lease_id=leased.lease_id)
 
-        # Without calling queue.checkpoint() manually, and while 7702 is still pending,
-        # raw .db + .db-wal bytes MUST NOT contain 7701's sentinel!
         assert queue.get(-2001, 7702) is not None
         raw = _queue_disk_bytes(db_path)
         assert sentinel_done.encode("utf-8") not in raw
         assert sentinel_pending.encode("utf-8") in raw
     finally:
         queue.close()
-
-
-@pytest.mark.parametrize("magic", [0x377F0682, 0x377F0683])
-def test_sqlite_wal_verifier_detects_middle_frame_salt_corruption(tmp_path, magic):
-    import struct
-    from wuwaterm_telegram.channel_queue import _verify_wal_integrity, _wal_checksum
-
-    page_size = 512
-    big_endian = magic == 0x377F0683
-    salt1, salt2 = 0x11223344, 0x55667788
-    hdr_prefix = struct.pack(">IIIIII", magic, 3007000, page_size, 1, salt1, salt2)
-    s0, s1 = _wal_checksum(hdr_prefix, 0, 0, big_endian)
-    header = hdr_prefix + struct.pack(">II", s0, s1)
-
-    def make_frame(pgno: int, dbsize: int, fs1: int, fs2: int, cur_s0: int, cur_s1: int):
-        page = bytes([pgno & 0xFF]) * page_size
-        f_prefix = struct.pack(">II", pgno, dbsize)
-        ns0, ns1 = _wal_checksum(f_prefix, cur_s0, cur_s1, big_endian)
-        ns0, ns1 = _wal_checksum(page, ns0, ns1, big_endian)
-        frame = struct.pack(">IIIIII", pgno, dbsize, fs1, fs2, ns0, ns1) + page
-        return frame, ns0, ns1
-
-    f0, s0, s1 = make_frame(1, 0, salt1, salt2, s0, s1)
-    f1, s0, s1 = make_frame(2, 0, salt1, salt2, s0, s1)
-    f2, s0, s1 = make_frame(3, 3, salt1, salt2, s0, s1)
-    old_tail, _, _ = make_frame(4, 4, salt1 ^ 1, salt2, 0, 0)
-
-    wal_ok = tmp_path / f"ok_{magic:x}.db-wal"
-    wal_ok.write_bytes(header + f0 + f1 + f2)
-    assert _verify_wal_integrity(wal_ok) == (True, "ok")
-
-    wal_tail = tmp_path / f"tail_{magic:x}.db-wal"
-    wal_tail.write_bytes(header + f0 + f1 + old_tail)
-    assert _verify_wal_integrity(wal_tail) == (True, "ok")
-
-    wal_empty = tmp_path / f"empty_{magic:x}.db-wal"
-    wal_empty.write_bytes(b"")
-    assert _verify_wal_integrity(wal_empty) == (True, "empty")
-
-    # Flip 1 bit in frame 1's salt (middle frame between valid frame 0 and frame 2).
-    bad_f1 = bytearray(f1)
-    bad_f1[8] ^= 0x01
-    wal_bad = tmp_path / f"bad_salt_{magic:x}.db-wal"
-    wal_bad.write_bytes(header + f0 + bytes(bad_f1) + f2)
-    ok, detail = _verify_wal_integrity(wal_bad)
-    assert ok is False
-    assert detail == "invalid_wal_frame_salt"
-
-    # Non-contiguous old-generation frame followed by current-generation frame.
-    wal_gap = tmp_path / f"bad_gap_{magic:x}.db-wal"
-    wal_gap.write_bytes(header + f0 + old_tail + f2)
-    ok, detail = _verify_wal_integrity(wal_gap)
-    assert ok is False
-    assert detail == "invalid_wal_salt_sequence"
-
-    # Flip 1 bit in the FINAL commit frame's salt (checksum still continues current generation).
-    bad_f2 = bytearray(f2)
-    bad_f2[8] ^= 0x01
-    wal_bad_tail = tmp_path / f"bad_final_salt_{magic:x}.db-wal"
-    wal_bad_tail.write_bytes(header + f0 + f1 + bytes(bad_f2))
-    ok, detail = _verify_wal_integrity(wal_bad_tail)
-    assert ok is False
-    assert detail == "invalid_wal_frame_salt"
 
 
 def test_sqlite_queue_legacy_migration_marker_prevents_replay_after_rename_failure(
@@ -4064,11 +4015,10 @@ def test_sqlite_queue_unpersisted_unknown_cap1_schedules_wakeup_and_clears_stale
         queue.close()
 
 
-def test_sqlite_queue_flushed_unknown_scrubs_task_body_and_busy_checkpoint_retries(tmp_path):
-    import sqlite3
+def test_sqlite_queue_flushed_unknown_scrubs_task_body(tmp_path):
 
     now = [11000.0]
-    db_path = tmp_path / "scrub_flush_busy.db"
+    db_path = tmp_path / "unknown_flush.db"
     queue = ChannelTaskQueue(
         ttl_seconds=300.0,
         post_max_age_seconds=86400.0,
@@ -4077,10 +4027,9 @@ def test_sqlite_queue_flushed_unknown_scrubs_task_body_and_busy_checkpoint_retri
         clock=lambda: now[0],
     )
     sentinel_a = "FLUSH_UNKNOWN_SCRUB_SENTINEL_8101"
-    sentinel_b = "BUSY_CHECKPOINT_RETRY_SENTINEL_8102"
     try:
-        # Part 1: Queued task for 8101 exists on disk; mark_delivery_unknown fails (query_only=ON),
-        # then DB recovers -> next prune_expired flushes unknown, deletes task 8101 AND scrubs WAL.
+        # Queued task for 8101 exists on disk; mark_delivery_unknown fails (query_only=ON),
+        # then DB recovers -> next prune_expired flushes unknown, deletes task 8101.
         assert (
             queue.enqueue(
                 chat_id=-2001,
@@ -4107,129 +4056,8 @@ def test_sqlite_queue_flushed_unknown_scrubs_task_body_and_busy_checkpoint_retri
         assert queue.has_delivery_unknown(-2001, 8101, now=now[0]) is True
         assert sentinel_a.encode("utf-8") not in _queue_disk_bytes(db_path)
 
-        # Part 2: Hold a read transaction on a second connection so wal_checkpoint(TRUNCATE)
-        # returns busy=1; verify _wal_scrub_pending stays True, schedules wakeup, and scrubs
-        # cleanly once the reader releases its snapshot.
-        assert (
-            queue.enqueue(
-                chat_id=-2001,
-                message_id=8102,
-                chat_type="supergroup",
-                plain=sentinel_b,
-                html=None,
-                is_edit=False,
-                update_id=2,
-                message_date_ts=now[0],
-                length_limit=4096,
-                reason="timeout",
-                initial_delay_seconds=0.0,
-            )
-            is not None
-        )
-        reader = sqlite3.connect(str(db_path), isolation_level=None)
-        try:
-            reader.execute("BEGIN")
-            reader.execute("SELECT COUNT(*) FROM queue_tasks").fetchone()
-            queue.complete(-2001, 8102, now=now[0])
-            # Checkpoint returned busy=1 -> dirty flag set and wakeup scheduled.
-            assert queue._wal_scrub_pending is True
-            assert queue._next_wait_seconds(None, expiry_only=True) is not None
-        finally:
-            reader.execute("ROLLBACK")
-            reader.close()
-
-        # Before retry deadline, prune_expired does not spam checkpoint retries.
-        queue.prune_expired(now=now[0])
-        assert queue._wal_scrub_pending is True
-
-        # After retry deadline elapses, sweeper prune retries -> busy=0 clears flag & erases sentinel_b.
-        now[0] += 0.1
-        queue.prune_expired(now=now[0])
-        assert queue._wal_scrub_pending is False
-        assert sentinel_b.encode("utf-8") not in _queue_disk_bytes(db_path)
     finally:
         queue.close()
-
-
-def test_sqlite_queue_busy_checkpoint_backs_off_without_worker_sweeper_ping_pong(tmp_path):
-    import sqlite3
-
-    db_path = tmp_path / "busy_backoff.db"
-    sentinel = "BUSY_BACKOFF_NO_SPIN_SENTINEL_8150"
-
-    async def exercise() -> None:
-        queue = ChannelTaskQueue(
-            ttl_seconds=300.0,
-            post_max_age_seconds=86400.0,
-            base_backoff_seconds=0.25,
-            storage_path=db_path,
-        )
-        checkpoint_calls = 0
-        orig_checkpoint = queue.checkpoint
-
-        def counted_checkpoint(*, now=None):
-            nonlocal checkpoint_calls
-            checkpoint_calls += 1
-            return orig_checkpoint(now=now)
-
-        queue.checkpoint = counted_checkpoint  # type: ignore[method-assign]
-
-        async def noop_executor(task):
-            return TaskExecutionOutcome("completed", "ok")
-
-        assert (
-            queue.enqueue(
-                chat_id=-2001,
-                message_id=8150,
-                chat_type="supergroup",
-                plain=sentinel,
-                html=None,
-                is_edit=False,
-                update_id=1,
-                message_date_ts=time.time(),
-                length_limit=4096,
-                reason="timeout",
-                initial_delay_seconds=60.0,
-            )
-            is not None
-        )
-
-        reader = sqlite3.connect(str(db_path), isolation_level=None)
-        queue.start(noop_executor, poll_interval_seconds=60.0)
-        try:
-            await asyncio.sleep(0.03)
-            # Hold an active read snapshot so PRAGMA wal_checkpoint(TRUNCATE) returns busy=1.
-            reader.execute("BEGIN")
-            reader.execute("SELECT COUNT(*) FROM queue_tasks").fetchone()
-
-            calls_before = checkpoint_calls
-            queue.complete(-2001, 8150)
-            assert queue._wal_scrub_pending is True
-            assert queue._next_wait_seconds(None) is None  # worker is NOT woken for scrub retry
-            assert queue._next_wait_seconds(None, expiry_only=True) is not None
-
-            # Wait 0.12s (inside the 0.25s backoff window): must NOT hot-loop or ping-pong!
-            await asyncio.sleep(0.12)
-            assert checkpoint_calls - calls_before == 1
-
-            # Release read snapshot and wait past backoff window -> sweeper scrubs WAL cleanly.
-            reader.execute("ROLLBACK")
-            reader.close()
-            deadline = time.monotonic() + 1.5
-            while queue._wal_scrub_pending and time.monotonic() < deadline:
-                await asyncio.sleep(0.03)
-            assert queue._wal_scrub_pending is False
-            assert checkpoint_calls - calls_before <= 3
-            assert sentinel.encode("utf-8") not in _queue_disk_bytes(db_path)
-        finally:
-            try:
-                reader.close()
-            except sqlite3.Error:
-                pass
-            await queue.stop()
-            queue.close()
-
-    asyncio.run(exercise())
 
 
 def test_sqlite_queue_reopen_db_and_legacy_archive_fail_closed_on_0600_chmod_error(

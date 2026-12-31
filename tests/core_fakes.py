@@ -87,15 +87,13 @@ class ChannelCore:
         return 0.0
 
     async def translate_text(self, text, **kwargs):
-        from wuwaterm_telegram.channel import _run_coro_with_budget_cancel
-
         budget = kwargs.pop("execution_budget", None)
         try:
             with server_budget(budget) as model_budget:
                 call = self.translator.translate_async(
                     text, propagate_errors=True, execution_budget=model_budget, **kwargs
                 )
-                result = await _run_coro_with_budget_cancel(call, budget) if budget else await call
+                result = await budget.run(call) if budget else await call
         except (LLMTranslationError, BotTranslationError) as exc:
             # The guard passed as before_llm_call raises the bot's error.
             return TranslationOutcome(kind=KIND_ERROR, text=str(exc), error_code=exc.reason)

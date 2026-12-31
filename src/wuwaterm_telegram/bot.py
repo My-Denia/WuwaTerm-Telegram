@@ -48,6 +48,7 @@ from .channel_operations import (
     ChannelOperationRegistry,
 )
 from .channel_queue import (
+    ChannelQueueStats,
     ChannelTaskQueue,
     ChannelTaskState,
     DEFAULT_DELIVERY_UNKNOWN_MAX_SIZE,
@@ -104,16 +105,12 @@ from .state_files import sync_parent
 from .settings import ChatSettings, ChatSettingsDurabilityError, ChatSettingsError
 from .state_paths import state_paths
 from .telegram_html import (
-    normalize_telegram_html,
+    prepare_telegram_chunks,
     strip_telegram_html,
     telegram_html_has_tags,
     validate_telegram_html,
 )
-from .telegram_text import (
-    TELEGRAM_TEXT_MESSAGE_LIMIT,
-    split_telegram_text,
-    telegram_text_units,
-)
+from .telegram_text import TELEGRAM_TEXT_MESSAGE_LIMIT
 from .term_lookup import (
     KB_LOOKUP_UNAVAILABLE_NOTICE,
     KB_TOO_LONG_NOTICE,
@@ -877,7 +874,7 @@ async def reply_to_user(
         return sent_messages
     chat = update.effective_chat
     chat_type = chat.type if chat else "unknown"
-    chunks, delivery_parse_mode = _reply_chunks(text, parse_mode)
+    chunks, delivery_parse_mode = prepare_telegram_chunks(text, parse_mode)
     first_reply_to_message_id = (
         message.message_id if quote and is_group_chat(update) else None
     )
@@ -894,23 +891,6 @@ async def reply_to_user(
                 reply_markup=chunk_markup,
             )
         except BadRequest as exc:
-            if delivery_parse_mode is not None and _bad_request_is_html_parse_error(exc):
-                # Final guard for future send paths; the chunk helper normally
-                # strips invalid Telegram HTML before BadRequest escapes.
-                LOGGER.warning(
-                    "bot_reply fallback: HTML parse failed chat_type=%s "
-                    "incoming_message=%s error_type=%s",
-                    chat_type,
-                    redact_id(message.message_id),
-                    safe_error_type(exc),
-                )
-                return await reply_to_user(
-                    update,
-                    strip_telegram_html(text),
-                    retry_gate=retry_gate,
-                    reply_markup=reply_markup,
-                    quote=quote,
-                )
             if (
                 reply_to_message_id is None
                 or not _bad_request_is_missing_reply_target(exc)
@@ -1119,20 +1099,6 @@ def _bad_request_is_html_parse_error(exc: BadRequest) -> bool:
             "unclosed start tag",
         )
     )
-
-
-def _reply_chunks(
-    text: str, parse_mode: str | None, limit: int = TELEGRAM_TEXT_MESSAGE_LIMIT
-) -> tuple[list[str], str | None]:
-    if parse_mode == "HTML":
-        text = normalize_telegram_html(text)
-        if not validate_telegram_html(text):
-            return split_telegram_text(strip_telegram_html(text), limit=limit), None
-        visible = strip_telegram_html(text)
-        if telegram_text_units(visible) > limit:
-            return split_telegram_text(visible, limit=limit), None
-        return [text], parse_mode
-    return split_telegram_text(text, limit=limit), parse_mode
 
 
 BOT_COMMANDS = (
@@ -2213,25 +2179,18 @@ async def grant_command(
         return  # owner-only; does not advertise itself to others
     settings: ChatSettings = context.application.bot_data[CHAT_SETTINGS_KEY]
     arg = context.args[0].strip().lower() if context.args else ""
-    if is_group_chat(update) and not arg:
-        cid = update.effective_chat.id
-        outcome = _try_persist(settings.allow, cid)
-        if outcome is _PersistenceOutcome.FAILED:
-            await reply_to_user(update, SETTINGS_SAVE_FAILED_NOTICE)
-            return
-        if outcome is _PersistenceOutcome.DURABILITY_UNCERTAIN:
-            await reply_to_user(update, SETTINGS_DURABILITY_UNCERTAIN_NOTICE)
-            return
-        await reply_to_user(update, _grant_success_text(cid, current_chat=True))
-        return
-    if arg in {"", "list"}:
+    current_chat = is_group_chat(update) and not arg
+    if current_chat:
+        target = update.effective_chat.id
+    elif arg in {"", "list"}:
         await reply_to_user(update, _grant_list_text(settings.allowed_chats()))
         return
-    try:
-        target = int(arg)
-    except ValueError:
-        await reply_to_user(update, GRANT_USAGE)
-        return
+    else:
+        try:
+            target = int(arg)
+        except ValueError:
+            await reply_to_user(update, GRANT_USAGE)
+            return
     outcome = _try_persist(settings.allow, target)
     if outcome is _PersistenceOutcome.FAILED:
         await reply_to_user(update, SETTINGS_SAVE_FAILED_NOTICE)
@@ -2239,7 +2198,7 @@ async def grant_command(
     if outcome is _PersistenceOutcome.DURABILITY_UNCERTAIN:
         await reply_to_user(update, SETTINGS_DURABILITY_UNCERTAIN_NOTICE)
         return
-    await reply_to_user(update, _grant_success_text(target, current_chat=False))
+    await reply_to_user(update, _grant_success_text(target, current_chat=current_chat))
 
 
 async def revoke_command(
@@ -2716,57 +2675,40 @@ def _status_text(
         for reason, count in skipped.items()
         if reason not in ("llm_budget", "queue_full")
     )
-    if channel_queue is not None:
-        qstats = channel_queue.stats()
-        queue_persist = "on" if qstats.persistence_enabled else "off"
-        if not qstats.persistence_enabled:
-            queue_persist_health = "not configured"
-        elif qstats.persistence_corrupt:
-            queue_persist_health = f"corrupt ({qstats.persistence_error})"
-        else:
-            queue_persist_health = "ok"
-        unknown_reasons = (
-            ",".join(f"{name}={count}" for name, count in qstats.unknown_reasons)
-            or "none"
-        )
-        unknown_full = "yes" if qstats.unknown_full else "no"
-        queue_unknown = f"{qstats.delivery_unknown}/{qstats.unknown_cap}"
-        queue_failed = qstats.failed
-        queue_lines = (
-            f"Channel queue persistence: {queue_persist}\n"
-            f"Channel queue persistence health: {queue_persist_health}\n"
-            f"Channel queue pending: {qstats.pending}\n"
-            f"Channel queue in-flight: {qstats.in_flight}\n"
-            f"Channel queue translating: {qstats.translating}\n"
-            f"Channel queue delivering: {qstats.delivering}\n"
-            f"Channel queue completed: {qstats.completed}\n"
-            f"Channel queue delivery unknown: {queue_unknown}\n"
-            f"Channel queue delivery unknown full: {unknown_full}\n"
-            f"Channel queue delivery unknown reasons: {unknown_reasons}\n"
-            f"Channel queue dropped unknown cap: {qstats.dropped_unknown_cap}\n"
-            f"Channel queue dropped persistence locked: {qstats.dropped_persistence_locked}\n"
-            f"Channel queue failed: {queue_failed}\n"
-            f"Channel queue expired: {qstats.expired}"
-        )
+    qstats = channel_queue.stats() if channel_queue is not None else ChannelQueueStats(
+        pending=0, in_flight=0, completed=0, failed=0, expired=0, superseded=0,
+        dropped_overflow=0, persistence_enabled=False, unknown_cap=config.channel_queue_unknown_max_size,
+    )
+    queue_persist = "on" if qstats.persistence_enabled else "off"
+    if not qstats.persistence_enabled:
+        queue_persist_health = "not configured"
+    elif qstats.persistence_corrupt:
+        queue_persist_health = f"corrupt ({qstats.persistence_error})"
     else:
-        queue_unknown = f"0/{config.channel_queue_unknown_max_size}"
-        queue_failed = 0
-        queue_lines = (
-            "Channel queue persistence: off\n"
-            "Channel queue persistence health: not configured\n"
-            "Channel queue pending: 0\n"
-            "Channel queue in-flight: 0\n"
-            "Channel queue translating: 0\n"
-            "Channel queue delivering: 0\n"
-            "Channel queue completed: 0\n"
-            f"Channel queue delivery unknown: {queue_unknown}\n"
-            "Channel queue delivery unknown full: no\n"
-            "Channel queue delivery unknown reasons: none\n"
-            "Channel queue dropped unknown cap: 0\n"
-            "Channel queue dropped persistence locked: 0\n"
-            "Channel queue failed: 0\n"
-            "Channel queue expired: 0"
-        )
+        queue_persist_health = "ok"
+    unknown_reasons = (
+        ",".join(f"{name}={count}" for name, count in qstats.unknown_reasons)
+        or "none"
+    )
+    unknown_full = "yes" if qstats.unknown_full else "no"
+    queue_unknown = f"{qstats.delivery_unknown}/{qstats.unknown_cap}"
+    queue_failed = qstats.failed
+    queue_lines = (
+        f"Channel queue persistence: {queue_persist}\n"
+        f"Channel queue persistence health: {queue_persist_health}\n"
+        f"Channel queue pending: {qstats.pending}\n"
+        f"Channel queue in-flight: {qstats.in_flight}\n"
+        f"Channel queue translating: {qstats.translating}\n"
+        f"Channel queue delivering: {qstats.delivering}\n"
+        f"Channel queue completed: {qstats.completed}\n"
+        f"Channel queue delivery unknown: {queue_unknown}\n"
+        f"Channel queue delivery unknown full: {unknown_full}\n"
+        f"Channel queue delivery unknown reasons: {unknown_reasons}\n"
+        f"Channel queue dropped unknown cap: {qstats.dropped_unknown_cap}\n"
+        f"Channel queue dropped persistence locked: {qstats.dropped_persistence_locked}\n"
+        f"Channel queue failed: {queue_failed}\n"
+        f"Channel queue expired: {qstats.expired}"
+    )
     runtime_lines = (
         f"Core backend: http\n"
         f"{remote_lines}"
