@@ -1203,8 +1203,13 @@ class HttpCoreBackend:
             raise CoreBackendError("llm_unavailable") from exc
         if resp.status_code != 200:
             raise CoreBackendError(_extract_error_code(resp))
-        body = resp.json()
-        matches = body.get("matches") or []
+        try:
+            body = resp.json()
+        except ValueError as exc:
+            raise CoreBackendError("invalid_response") from exc
+        matches = body.get("matches") if isinstance(body, Mapping) else None
+        if not isinstance(matches, list):
+            raise CoreBackendError("invalid_response")
         return [
             CoreTermMatch(
                 zh=str(item.get("zh", "")),

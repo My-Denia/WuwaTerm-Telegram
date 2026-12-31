@@ -5481,6 +5481,133 @@ def test_kb_reply_with_argument_truncates_from_start_when_term_absent(sample_db)
     assert excerpt.startswith("开头内容")
 
 
+def test_kb_reply_caption_passes_bounded_context_excerpt(sample_db):
+    from wuwaterm_telegram.core_backend import CoreKnowledgeInspect, CoreLocalizedTerm
+
+    replied = SimpleNamespace(
+        text=None,
+        caption=("前" * 250) + "声骸说明" + ("后" * 250),
+    )
+    update, message = fake_update(reply_to=replied)
+    backend = InspectBackend(
+        CoreKnowledgeInspect(
+            provenance="official_confirmed",
+            knowledge_status="available",
+            official=CoreLocalizedTerm(zh="声骸", en="Echo"),
+        )
+    )
+    context = fake_context(sample_db, ["声骸"], backend=backend)
+
+    asyncio.run(kb_command(update, context))
+
+    excerpt = backend.inspect_calls[0][1]["context_excerpt"]
+    assert excerpt is not None
+    assert len(excerpt) <= 400
+    assert "声骸说明" in excerpt
+
+
+def test_kb_inspect_candidates_escape_html_characters(sample_db):
+    from wuwaterm_telegram.core_backend import CoreKnowledgeInspect, CoreTermMatch
+
+    update, message = fake_update()
+    backend = InspectBackend(
+        CoreKnowledgeInspect(
+            provenance="unrecorded_model",
+            knowledge_status="available",
+        ),
+        legacy_terms=(
+            CoreTermMatch(
+                zh="<声骸>&测试",
+                en="Echo <Test> & More",
+                reason="fuzzy",
+                category="cat<1>&2",
+            ),
+        ),
+    )
+    context = fake_context(sample_db, ["ech"], backend=backend)
+
+    asyncio.run(kb_command(update, context))
+
+    text = message.replies[0][0]
+    assert "可能是 Candidates" in text
+    assert "&lt;声骸&gt;&amp;测试" in text
+    assert "Echo &lt;Test&gt; &amp; More" in text
+    assert "cat&lt;1&gt;&amp;2" in text
+    assert "<声骸>" not in text
+    assert "<Test>" not in text
+
+
+@pytest.mark.parametrize(
+    "terms_response",
+    [
+        {"content": b"{invalid", "headers": {"content-type": "application/json"}},
+        {"json": ["not-an-object"]},
+    ],
+)
+def test_kb_inspect_keeps_reply_when_http_terms_returns_malformed_200(
+    sample_db, terms_response
+):
+    from wuwaterm_telegram.core_backend import HttpCoreBackend
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/meta":
+            return httpx.Response(
+                200,
+                json={
+                    "service_version": "1.0.18",
+                    "api_version": "v1",
+                    "llm_configured": False,
+                },
+            )
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(
+                200,
+                json={
+                    "api_version": "v1",
+                    "capabilities": ["knowledge-inspect-v1"],
+                    "request_id": "r1",
+                },
+            )
+        if request.url.path == "/v1/knowledge/inspect":
+            return httpx.Response(
+                200,
+                json={
+                    "provenance": "unrecorded_model",
+                    "knowledge_status": "available",
+                    "official": None,
+                    "dossiers": [],
+                    "senses": [],
+                    "phrases": [],
+                    "relations": [],
+                    "examples": [],
+                    "examples_available": False,
+                    "truncated": False,
+                },
+            )
+        if request.url.path == "/v1/terms":
+            return httpx.Response(200, **terms_response)
+        raise AssertionError(f"unexpected request: {request.url}")
+
+    update, message = fake_update()
+
+    async def exercise():
+        backend = HttpCoreBackend(
+            "http://127.0.0.1:8000",
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            context = fake_context(sample_db, ["ech"], backend=backend)
+            await kb_command(update, context)
+        finally:
+            await backend.aclose()
+
+    asyncio.run(exercise())
+
+    text = message.replies[0][0]
+    assert "未收录" in text
+    assert "可能是 Candidates" not in text
+
+
 # --- long-text progress ---
 
 
