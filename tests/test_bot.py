@@ -314,6 +314,7 @@ def fake_context(
     config=None,
     chat_settings=None,
     allowlist=(-2001, -2002, -2003),
+    backend=None,
 ):
     config = config or BotConfig(rate_limit_per_minute=limit, owner_user_id=11)
     bot = FakeBot(default_status=member_status, overrides=member_overrides)
@@ -329,7 +330,7 @@ def fake_context(
         bot=bot,
         application=SimpleNamespace(
             bot_data={
-                CORE_BACKEND_KEY: command_backend(sample_db),
+                CORE_BACKEND_KEY: command_backend(sample_db) if backend is None else backend,
                 CONFIG_KEY: config,
                 RATE_LIMITER_KEY: PerChatRateLimiter(limit=config.rate_limit_per_minute),
                 REJECT_LIMITER_KEY: PerChatRateLimiter(limit=config.rate_limit_per_minute),
@@ -5227,23 +5228,37 @@ class InspectBackend:
         *,
         raises: Exception | None = None,
         legacy_terms=(),
+        localized_terms=(),
+        candidate_raises: Exception | None = None,
     ):
         self.inspect_result = inspect_result
         self.raises = raises
         self.legacy_terms = tuple(legacy_terms)
+        self.localized_terms = tuple(localized_terms)
+        self.candidate_raises = candidate_raises
         self.legacy_calls: list[str] = []
+        self.inspect_calls: list[tuple[str, dict]] = []
+        self.localized_kwargs: list[dict] = []
 
-    async def inspect_knowledge(self, _query, *, limit=2):
+    async def inspect_knowledge(self, query, *, limit=2, context_excerpt=None):
+        self.inspect_calls.append(
+            (query, {"limit": limit, "context_excerpt": context_excerpt})
+        )
         if self.raises is not None:
             raise self.raises
         return self.inspect_result
 
-    async def lookup_localized_terms(self, *_args, **_kwargs):
+    async def lookup_localized_terms(self, *_args, **kwargs):
         self.legacy_calls.append("localized")
-        return ()
+        self.localized_kwargs.append(dict(kwargs))
+        if self.candidate_raises is not None:
+            raise self.candidate_raises
+        return list(self.localized_terms)
 
     async def lookup_terms(self, *_args, **_kwargs):
         self.legacy_calls.append("terms")
+        if self.candidate_raises is not None:
+            raise self.candidate_raises
         return list(self.legacy_terms)
 
     async def query_knowledge(self, *_args, **_kwargs):
@@ -5255,7 +5270,6 @@ def test_kb_prefers_knowledge_inspect_when_the_core_supports_it(sample_db):
     from wuwaterm_telegram.core_backend import CoreKnowledgeInspect, CoreLocalizedTerm
 
     update, message = fake_update()
-    context = fake_context(sample_db, ["声骸"])
     backend = InspectBackend(
         CoreKnowledgeInspect(
             provenance="official_confirmed",
@@ -5266,7 +5280,7 @@ def test_kb_prefers_knowledge_inspect_when_the_core_supports_it(sample_db):
             examples_available=True,
         )
     )
-    context.application.bot_data[CORE_BACKEND_KEY] = backend
+    context = fake_context(sample_db, ["声骸"], backend=backend)
 
     asyncio.run(kb_command(update, context))
 
@@ -5281,18 +5295,317 @@ def test_kb_falls_back_to_the_dictionary_when_inspect_fails(sample_db):
     from wuwaterm_telegram.core_backend import CoreTermMatch
 
     update, message = fake_update()
-    context = fake_context(sample_db, ["Echo"])
     backend = InspectBackend(
         raises=CoreBackendError("timeout"),
         legacy_terms=(CoreTermMatch(zh="声骸", en="Echo", reason="exact"),),
     )
-    context.application.bot_data[CORE_BACKEND_KEY] = backend
+    context = fake_context(sample_db, ["Echo"], backend=backend)
 
     asyncio.run(kb_command(update, context))
 
     text = message.replies[0][0]
     assert "官方收录" in text and "Echo" in text
     assert backend.legacy_calls == ["localized", "terms", "knowledge"]
+
+
+def test_kb_inspect_unrecorded_fetches_up_to_three_non_official_candidates(
+    sample_db,
+):
+    from wuwaterm_telegram.core_backend import CoreKnowledgeInspect, CoreTermMatch
+
+    update, message = fake_update()
+    backend = InspectBackend(
+        CoreKnowledgeInspect(
+            provenance="unrecorded_model",
+            knowledge_status="available",
+        ),
+        legacy_terms=(
+            CoreTermMatch(zh="声骸", en="Echo", reason="prefix"),
+            CoreTermMatch(zh="声骸强化", en="Echo Upgrade", reason="prefix"),
+            CoreTermMatch(zh="回音", en="Echoing", reason="fuzzy"),
+            CoreTermMatch(zh="第四条", en="Fourth", reason="contains"),
+        ),
+    )
+    context = fake_context(sample_db, ["ech"], backend=backend)
+
+    asyncio.run(kb_command(update, context))
+
+    text = message.replies[0][0]
+    assert "未收录" in text
+    assert "可能是 Candidates" in text
+    assert "官方收录" not in text
+    assert "官方确认" not in text
+    assert "声骸" in text and "声骸强化" in text and "回音" in text
+    assert "第四条" not in text
+    assert backend.legacy_calls == ["terms"]
+
+
+def test_kb_inspect_unrecorded_uses_localized_candidates_for_ja_and_ko(
+    sample_db,
+):
+    from wuwaterm_telegram.core_backend import CoreKnowledgeInspect, CoreLocalizedTerm
+
+    update, message = fake_update()
+    backend = InspectBackend(
+        CoreKnowledgeInspect(
+            provenance="unrecorded_model",
+            knowledge_status="available",
+        ),
+        localized_terms=(
+            CoreLocalizedTerm(
+                zh="声骸",
+                en="Echo",
+                ja="音骸",
+                ko="성해",
+                match_kind="exact",
+            ),
+        ),
+    )
+    context = fake_context(sample_db, ["성해"], backend=backend)
+
+    asyncio.run(kb_command(update, context))
+
+    text = message.replies[0][0]
+    assert "未收录" in text
+    assert "可能是 Candidates" in text
+    assert "官方收录" not in text
+    assert "韩 성해" in text and "日 音骸" in text
+    assert backend.legacy_calls == ["localized"]
+    assert backend.localized_kwargs == [
+        {"source_lang": "ko", "match": "candidates", "limit": 3}
+    ]
+
+
+def test_kb_inspect_with_evidence_makes_zero_extra_calls(sample_db):
+    from wuwaterm_telegram.core_backend import (
+        CoreInspectDossier,
+        CoreKnowledgeInspect,
+    )
+
+    update, message = fake_update()
+    backend = InspectBackend(
+        CoreKnowledgeInspect(
+            provenance="retrieval_candidate",
+            knowledge_status="available",
+            dossiers=(
+                CoreInspectDossier(
+                    entity_type="monster",
+                    field_role="name",
+                    zh="声骸",
+                    en="Echo",
+                    summary="残留于世界的战斗记忆。",
+                ),
+            ),
+        ),
+    )
+    context = fake_context(sample_db, ["声骸"], backend=backend)
+
+    asyncio.run(kb_command(update, context))
+
+    assert "检索候选" in message.replies[0][0]
+    assert backend.legacy_calls == []
+
+
+def test_kb_inspect_candidate_failure_still_returns_inspect_reply(sample_db):
+    from wuwaterm_telegram.core_backend import CoreKnowledgeInspect
+
+    update, message = fake_update()
+    backend = InspectBackend(
+        CoreKnowledgeInspect(
+            provenance="unrecorded_model",
+            knowledge_status="available",
+        ),
+        candidate_raises=CoreBackendError("timeout"),
+    )
+    context = fake_context(sample_db, ["ech"], backend=backend)
+
+    asyncio.run(kb_command(update, context))
+
+    text = message.replies[0][0]
+    assert "未收录" in text
+    assert "可能是 Candidates" not in text
+    assert backend.legacy_calls == ["terms"]
+
+
+def test_kb_reply_with_argument_passes_bounded_context_excerpt(sample_db):
+    from wuwaterm_telegram.core_backend import CoreKnowledgeInspect, CoreLocalizedTerm
+
+    long_prefix = "前文" * 220
+    long_suffix = "后文" * 220
+    replied = SimpleNamespace(
+        text=f"{long_prefix} 这一段讨论声骸词条的用法 {long_suffix}",
+        caption=None,
+    )
+    update, message = fake_update(reply_to=replied)
+    backend = InspectBackend(
+        CoreKnowledgeInspect(
+            provenance="official_confirmed",
+            knowledge_status="available",
+            official=CoreLocalizedTerm(zh="声骸", en="Echo"),
+        )
+    )
+    context = fake_context(sample_db, ["声骸"], backend=backend)
+
+    asyncio.run(kb_command(update, context))
+
+    assert "官方收录" in message.replies[0][0]
+    assert len(backend.inspect_calls) == 1
+    query, kwargs = backend.inspect_calls[0]
+    assert query == "声骸"
+    excerpt = kwargs["context_excerpt"]
+    assert excerpt is not None
+    assert len(excerpt) <= 400
+    assert "这一段讨论声骸词条的用法" in excerpt
+    assert backend.legacy_calls == []
+
+
+def test_kb_reply_with_argument_truncates_from_start_when_term_absent(sample_db):
+    from wuwaterm_telegram.core_backend import CoreKnowledgeInspect, CoreLocalizedTerm
+
+    replied = SimpleNamespace(text="开头内容" + ("甲" * 600), caption=None)
+    update, message = fake_update(reply_to=replied)
+    backend = InspectBackend(
+        CoreKnowledgeInspect(
+            provenance="official_confirmed",
+            knowledge_status="available",
+            official=CoreLocalizedTerm(zh="声骸", en="Echo"),
+        )
+    )
+    context = fake_context(sample_db, ["声骸"], backend=backend)
+
+    asyncio.run(kb_command(update, context))
+
+    excerpt = backend.inspect_calls[0][1]["context_excerpt"]
+    assert excerpt is not None
+    assert len(excerpt) == 400
+    assert excerpt.startswith("开头内容")
+
+
+def test_kb_reply_caption_passes_bounded_context_excerpt(sample_db):
+    from wuwaterm_telegram.core_backend import CoreKnowledgeInspect, CoreLocalizedTerm
+
+    replied = SimpleNamespace(
+        text=None,
+        caption=("前" * 250) + "声骸说明" + ("后" * 250),
+    )
+    update, message = fake_update(reply_to=replied)
+    backend = InspectBackend(
+        CoreKnowledgeInspect(
+            provenance="official_confirmed",
+            knowledge_status="available",
+            official=CoreLocalizedTerm(zh="声骸", en="Echo"),
+        )
+    )
+    context = fake_context(sample_db, ["声骸"], backend=backend)
+
+    asyncio.run(kb_command(update, context))
+
+    excerpt = backend.inspect_calls[0][1]["context_excerpt"]
+    assert excerpt is not None
+    assert len(excerpt) <= 400
+    assert "声骸说明" in excerpt
+
+
+def test_kb_inspect_candidates_escape_html_characters(sample_db):
+    from wuwaterm_telegram.core_backend import CoreKnowledgeInspect, CoreTermMatch
+
+    update, message = fake_update()
+    backend = InspectBackend(
+        CoreKnowledgeInspect(
+            provenance="unrecorded_model",
+            knowledge_status="available",
+        ),
+        legacy_terms=(
+            CoreTermMatch(
+                zh="<声骸>&测试",
+                en="Echo <Test> & More",
+                reason="fuzzy",
+                category="cat<1>&2",
+            ),
+        ),
+    )
+    context = fake_context(sample_db, ["ech"], backend=backend)
+
+    asyncio.run(kb_command(update, context))
+
+    text = message.replies[0][0]
+    assert "可能是 Candidates" in text
+    assert "&lt;声骸&gt;&amp;测试" in text
+    assert "Echo &lt;Test&gt; &amp; More" in text
+    assert "cat&lt;1&gt;&amp;2" in text
+    assert "<声骸>" not in text
+    assert "<Test>" not in text
+
+
+@pytest.mark.parametrize(
+    "terms_response",
+    [
+        {"content": b"{invalid", "headers": {"content-type": "application/json"}},
+        {"json": ["not-an-object"]},
+    ],
+)
+def test_kb_inspect_keeps_reply_when_http_terms_returns_malformed_200(
+    sample_db, terms_response
+):
+    from wuwaterm_telegram.core_backend import HttpCoreBackend
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/meta":
+            return httpx.Response(
+                200,
+                json={
+                    "service_version": "1.0.18",
+                    "api_version": "v1",
+                    "llm_configured": False,
+                },
+            )
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(
+                200,
+                json={
+                    "api_version": "v1",
+                    "capabilities": ["knowledge-inspect-v1"],
+                    "request_id": "r1",
+                },
+            )
+        if request.url.path == "/v1/knowledge/inspect":
+            return httpx.Response(
+                200,
+                json={
+                    "provenance": "unrecorded_model",
+                    "knowledge_status": "available",
+                    "official": None,
+                    "dossiers": [],
+                    "senses": [],
+                    "phrases": [],
+                    "relations": [],
+                    "examples": [],
+                    "examples_available": False,
+                    "truncated": False,
+                },
+            )
+        if request.url.path == "/v1/terms":
+            return httpx.Response(200, **terms_response)
+        raise AssertionError(f"unexpected request: {request.url}")
+
+    update, message = fake_update()
+
+    async def exercise():
+        backend = HttpCoreBackend(
+            "http://127.0.0.1:8000",
+            transport=httpx.MockTransport(handler),
+        )
+        try:
+            context = fake_context(sample_db, ["ech"], backend=backend)
+            await kb_command(update, context)
+        finally:
+            await backend.aclose()
+
+    asyncio.run(exercise())
+
+    text = message.replies[0][0]
+    assert "未收录" in text
+    assert "可能是 Candidates" not in text
 
 
 # --- long-text progress ---
