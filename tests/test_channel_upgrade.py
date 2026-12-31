@@ -3778,7 +3778,23 @@ def test_sqlite_wal_verifier_detects_middle_frame_salt_corruption(tmp_path, magi
     wal_bad.write_bytes(header + f0 + bytes(bad_f1) + f2)
     ok, detail = _verify_wal_integrity(wal_bad)
     assert ok is False
+    assert detail == "invalid_wal_frame_salt"
+
+    # Non-contiguous old-generation frame followed by current-generation frame.
+    wal_gap = tmp_path / f"bad_gap_{magic:x}.db-wal"
+    wal_gap.write_bytes(header + f0 + old_tail + f2)
+    ok, detail = _verify_wal_integrity(wal_gap)
+    assert ok is False
     assert detail == "invalid_wal_salt_sequence"
+
+    # Flip 1 bit in the FINAL commit frame's salt (checksum still continues current generation).
+    bad_f2 = bytearray(f2)
+    bad_f2[8] ^= 0x01
+    wal_bad_tail = tmp_path / f"bad_final_salt_{magic:x}.db-wal"
+    wal_bad_tail.write_bytes(header + f0 + f1 + bytes(bad_f2))
+    ok, detail = _verify_wal_integrity(wal_bad_tail)
+    assert ok is False
+    assert detail == "invalid_wal_frame_salt"
 
 
 def test_sqlite_queue_legacy_migration_marker_prevents_replay_after_rename_failure(
@@ -3988,3 +4004,202 @@ def test_sqlite_queue_reset_corrupt_enforces_0600_and_stays_locked_on_chmod_fail
             assert stat.S_IMODE(bak.stat().st_mode) == 0o600
     finally:
         queue.close()
+
+
+def test_sqlite_queue_unpersisted_unknown_cap1_schedules_wakeup_and_clears_stale_delivering_after_ttl(
+    tmp_path,
+):
+    now = [10000.0]
+    db_path = tmp_path / "cap1_unpersisted.db"
+    queue = ChannelTaskQueue(
+        ttl_seconds=60.0,
+        post_max_age_seconds=60.0,
+        unknown_max_size=1,
+        base_backoff_seconds=0.1,
+        storage_path=db_path,
+        clock=lambda: now[0],
+    )
+    try:
+        assert queue.begin_delivery(
+            chat_id=-2001,
+            message_id=8001,
+            is_edit=False,
+            update_id=1,
+            message_date_ts=now[0],
+            expected_chunks=1,
+            source="direct",
+            now=now[0],
+        ).ok
+
+        # DB becomes read-only when recording delivery_unknown; cap=1 is occupied.
+        assert queue._conn is not None
+        queue._conn.execute("PRAGMA query_only = ON")
+        assert queue.mark_delivery_unknown(-2001, 8001, reason="TimedOut", now=now[0]) is False
+
+        # Scheduler must schedule retry/expiry wakeup (never return None while unpersisted).
+        wait_worker = queue._next_wait_seconds(None)
+        wait_sweeper = queue._next_wait_seconds(None, expiry_only=True)
+        assert wait_worker is not None and wait_worker > 0
+        assert wait_sweeper is not None and wait_sweeper > 0
+
+        # Advance past TTL, then restore DB writeability: stale DB `delivering` row MUST
+        # be settled/deleted so capacity=1 is freed and new deliveries succeed!
+        now[0] += 120.0
+        queue._conn.execute("PRAGMA query_only = OFF")
+        res = queue.begin_delivery(
+            chat_id=-2001,
+            message_id=8002,
+            is_edit=False,
+            update_id=2,
+            message_date_ts=now[0],
+            expected_chunks=1,
+            source="direct",
+            now=now[0],
+        )
+        assert res.ok is True
+        assert queue.get_delivery_record(-2001, 8001, now=now[0]) is None
+        assert queue.stats().delivering == 1
+        assert queue.stats().delivery_unknown == 0
+    finally:
+        queue.close()
+
+
+def test_sqlite_queue_flushed_unknown_scrubs_task_body_and_busy_checkpoint_retries(tmp_path):
+    import sqlite3
+
+    now = [11000.0]
+    db_path = tmp_path / "scrub_flush_busy.db"
+    queue = ChannelTaskQueue(
+        ttl_seconds=300.0,
+        post_max_age_seconds=86400.0,
+        base_backoff_seconds=0.05,
+        storage_path=db_path,
+        clock=lambda: now[0],
+    )
+    sentinel_a = "FLUSH_UNKNOWN_SCRUB_SENTINEL_8101"
+    sentinel_b = "BUSY_CHECKPOINT_RETRY_SENTINEL_8102"
+    try:
+        # Part 1: Queued task for 8101 exists on disk; mark_delivery_unknown fails (query_only=ON),
+        # then DB recovers -> next prune_expired flushes unknown, deletes task 8101 AND scrubs WAL.
+        assert (
+            queue.enqueue(
+                chat_id=-2001,
+                message_id=8101,
+                chat_type="supergroup",
+                plain=sentinel_a,
+                html=f"<b>{sentinel_a}</b>",
+                is_edit=False,
+                update_id=1,
+                message_date_ts=now[0],
+                length_limit=4096,
+                reason="timeout",
+                initial_delay_seconds=60.0,
+            )
+            is not None
+        )
+        assert sentinel_a.encode("utf-8") in _queue_disk_bytes(db_path)
+        assert queue._conn is not None
+        queue._conn.execute("PRAGMA query_only = ON")
+        assert queue.mark_delivery_unknown(-2001, 8101, reason="TimedOut", now=now[0]) is False
+        queue._conn.execute("PRAGMA query_only = OFF")
+        queue.prune_expired(now=now[0])
+        assert queue.get(-2001, 8101) is None
+        assert queue.has_delivery_unknown(-2001, 8101, now=now[0]) is True
+        assert sentinel_a.encode("utf-8") not in _queue_disk_bytes(db_path)
+
+        # Part 2: Hold a read transaction on a second connection so wal_checkpoint(TRUNCATE)
+        # returns busy=1; verify _wal_scrub_pending stays True, schedules wakeup, and scrubs
+        # cleanly once the reader releases its snapshot.
+        assert (
+            queue.enqueue(
+                chat_id=-2001,
+                message_id=8102,
+                chat_type="supergroup",
+                plain=sentinel_b,
+                html=None,
+                is_edit=False,
+                update_id=2,
+                message_date_ts=now[0],
+                length_limit=4096,
+                reason="timeout",
+                initial_delay_seconds=0.0,
+            )
+            is not None
+        )
+        reader = sqlite3.connect(str(db_path), isolation_level=None)
+        try:
+            reader.execute("BEGIN")
+            reader.execute("SELECT COUNT(*) FROM queue_tasks").fetchone()
+            queue.complete(-2001, 8102, now=now[0])
+            # Checkpoint returned busy=1 -> dirty flag set and wakeup scheduled.
+            assert queue._wal_scrub_pending is True
+            assert queue._next_wait_seconds(None, expiry_only=True) is not None
+        finally:
+            reader.execute("ROLLBACK")
+            reader.close()
+
+        # Next sweeper prune retries checkpoint -> busy=0 clears flag and erases sentinel_b.
+        queue.prune_expired(now=now[0])
+        assert queue._wal_scrub_pending is False
+        assert sentinel_b.encode("utf-8") not in _queue_disk_bytes(db_path)
+    finally:
+        queue.close()
+
+
+def test_sqlite_queue_reopen_db_and_legacy_archive_fail_closed_on_0600_chmod_error(
+    monkeypatch, tmp_path
+):
+    if os.name != "posix":
+        pytest.skip("POSIX file mode check only")
+    import json
+
+    now = [12000.0]
+    orig_chmod = os.chmod
+
+    # Case A: Reopening an existing DB when chmod 0600 fails must fail closed.
+    reopen_dir = tmp_path / "reopen_perm"
+    reopen_dir.mkdir()
+    db_path = reopen_dir / "channel_queue.db"
+    q_init = ChannelTaskQueue(storage_path=db_path, clock=lambda: now[0])
+    q_init.close()
+    os.chmod(db_path, 0o644)
+
+    def deny_chmod(path, mode, *args, **kwargs):
+        raise PermissionError("chmod denied")
+
+    monkeypatch.setattr(os, "chmod", deny_chmod)
+    q_locked = ChannelTaskQueue(storage_path=db_path, clock=lambda: now[0])
+    try:
+        assert q_locked.is_persistence_corrupt() is True
+        assert q_locked.persistence_error() == "persistence_insecure_permissions"
+    finally:
+        q_locked.close()
+        monkeypatch.setattr(os, "chmod", orig_chmod)
+
+    # Case B: Legacy JSON migration archiving when chmod 0600 fails on legacy JSON
+    # must leave NO readable .migrated.*.bak backup and lock fail-closed.
+    mig_dir = tmp_path / "mig_perm"
+    mig_dir.mkdir()
+    legacy_json = mig_dir / "channel_queue.json"
+    mig_db = mig_dir / "channel_queue.db"
+    legacy_json.write_text(
+        json.dumps({"version": 1, "tasks": [_valid_task_row(8201, "pending", now=now[0])]}),
+        encoding="utf-8",
+    )
+    os.chmod(legacy_json, 0o644)
+
+    def deny_legacy_chmod(path, mode, *args, **kwargs):
+        if Path(path).name.startswith("channel_queue.json"):
+            raise PermissionError("chmod denied on legacy json")
+        return orig_chmod(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", deny_legacy_chmod)
+    q_mig = ChannelTaskQueue(storage_path=mig_db, clock=lambda: now[0] + 1.0)
+    try:
+        assert q_mig.is_persistence_corrupt() is True
+        assert q_mig.persistence_error() == "persistence_insecure_permissions"
+        assert list(mig_dir.glob("channel_queue.json.migrated.*.bak")) == []
+        assert legacy_json.exists()
+    finally:
+        q_mig.close()
+        monkeypatch.setattr(os, "chmod", orig_chmod)
