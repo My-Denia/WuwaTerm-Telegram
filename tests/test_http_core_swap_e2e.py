@@ -505,7 +505,7 @@ def test_pure_http_mode_full_pipeline_without_local_db(monkeypatch, tmp_path, ca
         channel_queue = app.bot_data[CHANNEL_QUEUE_KEY]
         assert settings.path == state_dir / "chat_settings.json"
         assert reply_index.storage_path == state_dir / "channel_replies.json"
-        assert channel_queue.storage_path == state_dir / "channel_queue.json"
+        assert channel_queue.storage_path == state_dir / "channel_queue.db"
         settings.allow(-2001)
         assert (state_dir / "chat_settings.json").exists()
 
@@ -684,9 +684,9 @@ def test_pure_http_mode_full_pipeline_without_local_db(monkeypatch, tmp_path, ca
                 assert channel_queue.stats().pending == 1
 
                 # Replay the queued task now that Core has recovered.
-                queued_tasks = list(channel_queue._tasks.values())
-                assert len(queued_tasks) == 1
-                replay_outcome = await execute_queued_channel_task(app, queued_tasks[0])
+                queued_task = channel_queue.get(-2001, 203)
+                assert queued_task is not None
+                replay_outcome = await execute_queued_channel_task(app, queued_task)
                 assert replay_outcome.status == "completed"
                 assert any(
                     m["parse_mode"] == "HTML" and "<b>Jinhsi</b>" in m["text"]
@@ -888,7 +888,7 @@ def test_http_mode_state_paths_fallback_to_db_parent_without_db_file(monkeypatch
     try:
         assert app.bot_data[CHAT_SETTINGS_KEY].path == db_parent / "chat_settings.json"
         assert app.bot_data[CHANNEL_REPLY_INDEX_KEY].storage_path == db_parent / "channel_replies.json"
-        assert app.bot_data[CHANNEL_QUEUE_KEY].storage_path == db_parent / "channel_queue.json"
+        assert app.bot_data[CHANNEL_QUEUE_KEY].storage_path == db_parent / "channel_queue.db"
         app.bot_data[CHAT_SETTINGS_KEY].allow(-4001)
         assert (db_parent / "chat_settings.json").exists()
         assert not missing_db.exists()
