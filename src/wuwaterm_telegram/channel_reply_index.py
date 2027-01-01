@@ -51,6 +51,7 @@ class ChannelReplyIndex:
         trail = json.loads(rows[0][0]) if rows else {}
         self._missed_posts: dict[object, dict] = {object(): r for r in trail.get("missed_posts", [])}
         self.last_channel_update: str | None = trail.get("last_channel_update")
+        self._diagnostics_dirty = False
         self._in_flight: dict[tuple[int, int], asyncio.Event] = {}
         self._latest_edit_tokens: dict[tuple[int, int], tuple[int, float]] = {}
         self._edit_delivery_locks: dict[tuple[int, int], asyncio.Lock] = {}
@@ -148,7 +149,9 @@ class ChannelReplyIndex:
         row = self._row(chat_id, message_id, now)
         return row is not None and row[0] is None
 
-    def _save_diagnostics(self) -> None:
+    def flush_diagnostics(self) -> None:
+        if not self._diagnostics_dirty:
+            return
         value = json.dumps({"last_channel_update": self.last_channel_update,
                             "missed_posts": self.missed_posts()})
         try:
@@ -157,10 +160,13 @@ class ChannelReplyIndex:
             ))
         except OSError:
             LOGGER.warning("could not save channel diagnostics")
+        else:
+            self._diagnostics_dirty = False
 
     def note_channel_update(self, at: str) -> None:
+        # Snapshot with the next missed-post change or orderly shutdown.
         self.last_channel_update = at
-        self._save_diagnostics()
+        self._diagnostics_dirty = True
 
     def missed_post(self, key: object) -> dict | None:
         return self._missed_posts.get(key)
@@ -172,11 +178,13 @@ class ChannelReplyIndex:
         self._missed_posts[key] = row
         while len(self._missed_posts) > MISSED_POSTS_MAX_ENTRIES:
             del self._missed_posts[next(iter(self._missed_posts))]
-        self._save_diagnostics()
+        self._diagnostics_dirty = True
+        self.flush_diagnostics()
 
     def forget_missed_posts(self, *keys: object) -> None:
         if [self._missed_posts.pop(key) for key in keys if key in self._missed_posts]:
-            self._save_diagnostics()
+            self._diagnostics_dirty = True
+            self.flush_diagnostics()
 
     def _count(self, observed: bool, now: float | None) -> int:
         rows = self.queue.read_state(

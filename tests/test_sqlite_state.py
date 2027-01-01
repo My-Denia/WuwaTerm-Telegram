@@ -206,3 +206,63 @@ def test_files_migrate_independently_when_one_arrives_later(release):
     assert ChannelReplyIndex(queue=queue, clock=lambda: NOW).is_partial_delivery(-12, 11)
     assert stale.exists() and not settings.exists()
     queue.close()
+
+
+def test_empty_lease_does_not_compete_with_writer(tmp_path):
+    path = tmp_path / "queue.db"
+    with closing(ChannelTaskQueue(storage_path=path)) as queue, closing(sqlite3.connect(path)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        queue._conn.execute("PRAGMA busy_timeout=0")
+        statements = []
+        queue._conn.set_trace_callback(statements.append)
+        assert queue.lease_due() is None
+        assert "BEGIN IMMEDIATE" not in statements
+
+
+def test_idle_lease_skips_writer_and_rechecks_after_competing_claim(release, monkeypatch):
+    with closing(ChannelTaskQueue(storage_path=release, clock=lambda: NOW)) as queue, closing(
+        ChannelTaskQueue(storage_path=release, clock=lambda: NOW)
+    ) as other:
+        statements = []
+        queue._conn.set_trace_callback(statements.append)
+        assert queue.lease_due() is None  # retry deadline has not arrived
+        assert "BEGIN IMMEDIATE" not in statements
+        needs_write = queue._needs_write
+
+        def claim_after_read(query, params):
+            assert needs_write(query, params)
+            assert other.lease_due(now=NOW + 5).message_id == 11
+            return True
+
+        monkeypatch.setattr(queue, "_needs_write", claim_after_read)
+        assert queue.lease_due(now=NOW + 5) is None
+        assert queue.get(-12, 11).attempts == 1
+
+
+def test_channel_timestamps_share_diagnostic_writes_and_flush_on_shutdown(tmp_path):
+    from types import SimpleNamespace
+    from wuwaterm_telegram.bot import CHANNEL_QUEUE_KEY, CHANNEL_REPLY_INDEX_KEY, _close_backend_on_shutdown
+
+    path = tmp_path / "queue.db"
+    queue = ChannelTaskQueue(storage_path=path)
+    index = ChannelReplyIndex(queue=queue)
+    statements = []
+    queue._conn.set_trace_callback(statements.append)
+    for second in range(10):
+        index.note_channel_update(f"2026-12-13T18:00:0{second}+00:00")
+    assert statements.count("BEGIN IMMEDIATE") == 0
+    index.note_missed_post(1, REPLIES["missed_posts"][0])
+    assert statements.count("BEGIN IMMEDIATE") == 1
+    trail = json.loads(queue.read_state("SELECT value FROM queue_meta WHERE key='diagnostics'")[0][0])
+    assert trail == {"last_channel_update": index.last_channel_update, "missed_posts": REPLIES["missed_posts"]}
+    index.forget_missed_posts(1)
+    index.flush_diagnostics()
+    assert statements.count("BEGIN IMMEDIATE") == 2
+    index.note_channel_update("2026-12-13T18:00:10+00:00")
+    app = SimpleNamespace(bot_data={CHANNEL_QUEUE_KEY: queue, CHANNEL_REPLY_INDEX_KEY: index})
+    asyncio.run(_close_backend_on_shutdown(app))
+    assert statements.count("BEGIN IMMEDIATE") == 3
+    with closing(ChannelTaskQueue(storage_path=path)) as reopened:
+        restored = ChannelReplyIndex(queue=reopened)
+        assert restored.last_channel_update == index.last_channel_update
+        assert restored.missed_posts() == []

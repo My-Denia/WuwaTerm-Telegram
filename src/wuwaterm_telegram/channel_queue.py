@@ -81,6 +81,17 @@ _ORPHAN_SUPERSEDES = (
     "AND a.message_id=s.message_id AND a.slot='active')"
 )
 
+_PRUNE_CANDIDATES = (
+    "SELECT 1 FROM queue_tasks WHERE expires_at <= ? "
+    "UNION ALL SELECT 1 FROM delivery_records WHERE state='delivery_unknown' AND expires_at <= ? "
+    f"UNION ALL SELECT 1 FROM ({_ORPHAN_SUPERSEDES})"
+)
+_LEASE_CANDIDATES = (
+    "SELECT rowid FROM queue_tasks WHERE slot='active' AND state='pending' "
+    "AND next_attempt_at<=? AND NOT EXISTS (SELECT 1 FROM delivery_records d "
+    "WHERE d.chat_id=queue_tasks.chat_id AND d.message_id=queue_tasks.message_id)"
+)
+
 _TASK_SQL = """
 CREATE TABLE IF NOT EXISTS queue_tasks (
     chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
@@ -1371,12 +1382,7 @@ class ChannelTaskQueue:
         if self._usable() is None:
             return 0
         ts = self._now(now)
-        if not self._needs_write(
-            "SELECT 1 FROM queue_tasks WHERE expires_at <= ? "
-            "UNION ALL SELECT 1 FROM delivery_records WHERE state='delivery_unknown' AND expires_at <= ? "
-            f"UNION ALL SELECT 1 FROM ({_ORPHAN_SUPERSEDES}) LIMIT 1",
-            (ts, ts),
-        ):
+        if not self._needs_write(f"{_PRUNE_CANDIDATES} LIMIT 1", (ts, ts)):
             return 0
         ok, _ = self._write_tx(lambda _: None, now=ts, prune=True)
         return self._last_pruned if ok else 0
@@ -1427,14 +1433,16 @@ class ChannelTaskQueue:
         if self._stop_requested or self._usable() is None:
             return None
         ts = self._now(now)
+        if not self._needs_write(
+            f"{_LEASE_CANDIDATES} UNION ALL {_PRUNE_CANDIDATES} LIMIT 1", (ts, ts, ts)
+        ):
+            return None
 
         def _tx(conn: sqlite3.Connection) -> sqlite3.Row | None:
             self._next_lease_id += 1
             return conn.execute(
                 "UPDATE queue_tasks SET state='translating', lease_id=?, attempts=attempts+1, updated_at=? "
-                "WHERE rowid=(SELECT rowid FROM queue_tasks WHERE slot='active' AND state='pending' "
-                "AND next_attempt_at<=? AND NOT EXISTS (SELECT 1 FROM delivery_records d "
-                "WHERE d.chat_id=queue_tasks.chat_id AND d.message_id=queue_tasks.message_id) "
+                f"WHERE rowid=({_LEASE_CANDIDATES} "
                 f"ORDER BY next_attempt_at, created_at LIMIT 1) RETURNING rowid, {_TASK_COLUMNS}",
                 (self._next_lease_id, ts, ts),
             ).fetchone()
