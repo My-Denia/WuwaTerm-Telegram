@@ -23,9 +23,11 @@ from telegram.ext import (
 )
 
 from bot_fakes import html_with_segments, placeholder_for
+from wuwaterm_telegram.channel_queue import ChannelTaskQueue
 from wuwaterm_telegram.redaction import REDACTION_SECRET_ENV, redact_id
 from wuwaterm_telegram.bot import (
     ADMIN_CACHE_KEY,
+    CHANNEL_QUEUE_KEY,
     ADMIN_CHECK_UNAVAILABLE,
     CHANNEL_REPLY_INDEX_KEY,
     CHANNEL_RUNTIME_KEY,
@@ -46,7 +48,6 @@ from wuwaterm_telegram.bot import (
     PUBLIC_ONLY_GROUPS_NOTICE,
     PUBLIC_REJECT_NOTICE,
     SETTINGS_DENY_NOT_PERSISTED_NOTICE,
-    SETTINGS_DURABILITY_UNCERTAIN_NOTICE,
     SETTINGS_SAVE_FAILED_NOTICE,
     PUBLIC_STATUS_OFF,
     PUBLIC_STATUS_ON,
@@ -59,7 +60,7 @@ from wuwaterm_telegram.bot import (
     TELEGRAM_TEXT_MESSAGE_LIMIT,
     THROTTLE_NOTICE,
     UNAUTHORIZED_GROUP_NOTICE,
-    AdminStatusCache,
+    admin_cache,
     BotConfig,
     BotConfigError,
     ChannelReplyIndex,
@@ -99,7 +100,7 @@ from wuwaterm_telegram.outcome import (
     BUDGET_EXHAUSTED_NOTICE,
     TRANSLATION_UNAVAILABLE_NOTICE,
 )
-from wuwaterm_telegram.settings import ChatSettings, ChatSettingsDurabilityError
+from wuwaterm_telegram.settings import ChatSettings
 from wuwaterm_telegram.telegram_text import telegram_text_units
 
 
@@ -319,10 +320,9 @@ def fake_context(
     config = config or BotConfig(rate_limit_per_minute=limit, owner_user_id=11)
     bot = FakeBot(default_status=member_status, overrides=member_overrides)
     if chat_settings is None:
-        # Each test gets its own settings file under sample_db's per-test tmp dir.
         # The bot only serves allowlisted groups, so the common test group ids are
         # authorized by default; pass allowlist=() to exercise the unauthorized path.
-        chat_settings = ChatSettings(sample_db.parent / "chat_settings.json")
+        chat_settings = ChatSettings(ChannelTaskQueue())
         for _cid in allowlist:
             chat_settings.allow(_cid)
     return SimpleNamespace(
@@ -334,7 +334,7 @@ def fake_context(
                 CONFIG_KEY: config,
                 RATE_LIMITER_KEY: PerChatRateLimiter(limit=config.rate_limit_per_minute),
                 REJECT_LIMITER_KEY: PerChatRateLimiter(limit=config.rate_limit_per_minute),
-                ADMIN_CACHE_KEY: AdminStatusCache(),
+                ADMIN_CACHE_KEY: admin_cache(),
                 CHANNEL_REPLY_INDEX_KEY: ChannelReplyIndex(
                     ttl_seconds=config.channel_max_age_seconds
                 ),
@@ -342,10 +342,6 @@ def fake_context(
             }
         ),
     )
-def raise_durability_uncertain(*_args):
-    raise ChatSettingsDurabilityError("directory durability uncertain")
-
-
 
 
 def enable_mock_llm(monkeypatch, calls, response_factory):
@@ -984,7 +980,7 @@ def test_public_invalid_direction_uses_reject_limiter_not_translation_budget(
     context = fake_context(sample_db, ["on"], limit=1, member_status="administrator")
     asyncio.run(public_command(admin_update, context))
     context.bot.default_status = "member"
-    context.application.bot_data[ADMIN_CACHE_KEY] = AdminStatusCache()
+    context.application.bot_data[ADMIN_CACHE_KEY] = admin_cache()
 
     context.args = ["--to", "jp", "今汐说声骸很强"]
     first_update, first_message = fake_update(
@@ -1796,44 +1792,6 @@ def test_create_application_shutdown_closes_backend(monkeypatch, sample_db):
     assert closed == [True]
 
 
-def test_create_application_shutdown_flushes_reply_index(monkeypatch, sample_db):
-    app = create_application("123:ABC", sample_db, config=BotConfig())
-    reply_index = app.bot_data[CHANNEL_REPLY_INDEX_KEY]
-    flushed = []
-
-    async def fake_aflush():
-        flushed.append(True)
-
-    monkeypatch.setattr(reply_index, "aflush", fake_aflush)
-
-    asyncio.run(app.post_shutdown(app))
-
-    assert flushed == [True]
-
-
-def test_create_application_shutdown_flushes_even_if_backend_close_fails(
-    monkeypatch, sample_db
-):
-    app = create_application("123:ABC", sample_db, config=BotConfig())
-    translator = app.bot_data[CORE_BACKEND_KEY]
-    reply_index = app.bot_data[CHANNEL_REPLY_INDEX_KEY]
-    flushed = []
-
-    async def failing_aclose():
-        raise RuntimeError("transport close failed")
-
-    async def fake_aflush():
-        flushed.append(True)
-
-    monkeypatch.setattr(translator, "aclose", failing_aclose)
-    monkeypatch.setattr(reply_index, "aflush", fake_aflush)
-
-    with pytest.raises(RuntimeError):
-        asyncio.run(app.post_shutdown(app))
-
-    assert flushed == [True]
-
-
 def test_state_dir_keeps_runtime_state_writable_when_db_parent_is_read_only(
     monkeypatch, caplog, sample_db
 ):
@@ -1853,11 +1811,8 @@ def test_state_dir_keeps_runtime_state_writable_when_db_parent_is_read_only(
     finally:
         os.chmod(data_dir, 0o755)
 
-    assert (state_dir / "chat_settings.json").exists()
-    assert (state_dir / "chat_settings.json.lock").exists()
-    assert (state_dir / "channel_replies.json").exists()
-    assert not (data_dir / "chat_settings.json").exists()
-    assert f"chat settings path={settings.path} allowed=0 public=0" in caplog.text
+    assert list(state_dir.iterdir()) == [state_dir / "channel_queue.db"]
+    assert settings.queue is reply_index.queue is app.bot_data[CHANNEL_QUEUE_KEY]
     assert not (data_dir / "chat_settings.json.lock").exists()
     assert not (data_dir / "channel_replies.json").exists()
 
@@ -1883,12 +1838,9 @@ def test_state_dir_migrates_legacy_db_adjacent_state_once(monkeypatch, sample_db
     assert settings.is_allowed(-2001) is True
     assert settings.is_public(-2001) is True
     assert reply_index.get_many(-2001, 4001) == (5001,)
-    assert (state_dir / "chat_settings.json").read_text(encoding="utf-8") == (
-        data_dir / "chat_settings.json"
-    ).read_text(encoding="utf-8")
-    assert (state_dir / "channel_replies.json").read_text(encoding="utf-8") == (
-        data_dir / "channel_replies.json"
-    ).read_text(encoding="utf-8")
+    for filename in ("chat_settings.json", "channel_replies.json"):
+        archive, = state_dir.glob(filename + ".migrated.*.bak")
+        assert archive.read_bytes() == (data_dir / filename).read_bytes()
 
     (data_dir / "chat_settings.json").write_text(
         '{"public":{"-3001":true},"allowed":[-3001]}',
@@ -1937,8 +1889,8 @@ def test_state_dir_migrates_legacy_explicit_db_adjacent_paths(
     settings = app.bot_data[CHAT_SETTINGS_KEY]
     reply_index = app.bot_data[CHANNEL_REPLY_INDEX_KEY]
 
-    assert settings.path == (state_dir / "chat_settings.json").resolve(strict=False)
-    assert reply_index.storage_path == state_dir / "channel_replies.json"
+    assert settings.queue.storage_path == state_dir / "channel_queue.db"
+    assert reply_index.queue is settings.queue
     assert settings.is_allowed(-2001) is True
     assert settings.is_public(-2001) is True
     assert reply_index.get_many(-2001, 4001) == (5001,)
@@ -1991,7 +1943,7 @@ def test_state_dir_migration_never_overwrites_existing_state(monkeypatch, sample
     settings = app.bot_data[CHAT_SETTINGS_KEY]
 
     assert settings.is_allowed(-2001) is False
-    assert (state_dir / "chat_settings.json").read_text(encoding="utf-8") == existing
+    assert next(state_dir.glob("chat_settings.json.migrated.*.bak")).read_text() == existing
 
 
 def test_state_dir_invalid_existing_target_with_legacy_fails_fast(
@@ -2059,7 +2011,6 @@ def test_handler_set_is_exactly_commands_plus_channel_listener(sample_db):
         "123:ABC",
         sample_db,
         config=BotConfig(),
-        chat_settings=ChatSettings(sample_db.parent / "chat_settings.json"),
     )
     handlers = [handler for group in app.handlers.values() for handler in group]
     command_handlers = [h for h in handlers if isinstance(h, CommandHandler)]
@@ -2067,8 +2018,8 @@ def test_handler_set_is_exactly_commands_plus_channel_listener(sample_db):
 
     chat_member_handlers = [h for h in handlers if isinstance(h, ChatMemberHandler)]
     callback_handlers = [h for h in handlers if isinstance(h, CallbackQueryHandler)]
-    assert len(handlers) == 13  # 10 command + 1 callback + 1 message + 1 chat-member
-    assert len(command_handlers) == 10
+    assert len(handlers) == 14  # 11 command + 1 callback + 1 message + 1 chat-member
+    assert len(command_handlers) == 11
     assert len(callback_handlers) == 1
     assert len(message_handlers) == 1
     assert len(chat_member_handlers) == 1
@@ -2083,7 +2034,6 @@ def test_data_plane_handlers_are_non_blocking_control_handlers_block(sample_db):
         "123:ABC",
         sample_db,
         config=BotConfig(),
-        chat_settings=ChatSettings(sample_db.parent / "chat_settings.json"),
     )
     handlers = [handler for group in app.handlers.values() for handler in group]
     command_handlers = [h for h in handlers if isinstance(h, CommandHandler)]
@@ -2255,33 +2205,6 @@ def test_group_tr_member_verdict_is_cached_across_calls(sample_db):
     assert first_message.replies == [(DEFAULT_GROUP_TR_REJECT_TEXT, 905)]
     assert second_message.replies == [(DEFAULT_GROUP_TR_REJECT_TEXT, 906)]
     assert context.bot.member_calls == [(-2001, 42)]
-
-
-def test_admin_status_cache_expires_after_ttl():
-    cache = AdminStatusCache(ttl_seconds=300.0)
-    cache.put(-2001, 11, False, now=0.0)
-    cache.put(-2001, 12, True, now=0.0)
-
-    assert cache.get(-2001, 11, now=299.9) is False
-    assert cache.get(-2001, 12, now=299.9) is True
-    assert cache.get(-2001, 11, now=300.0) is None
-    assert cache.get(-2001, 99, now=0.0) is None
-
-
-def test_admin_status_cache_enforces_stable_capacity_and_prunes_expired():
-    cache = AdminStatusCache(ttl_seconds=10.0, max_entries=2)
-    cache.put(2, 1, False, now=0.0)
-    cache.put(1, 2, True, now=0.0)
-    cache.put(3, 1, True, now=0.0)
-
-    assert cache.entry_count(now=0.0) == 2
-    assert cache.get(1, 2, now=0.0) is None
-    assert cache.get(2, 1, now=0.0) is False
-    assert cache.get(3, 1, now=0.0) is True
-
-    cache.put(4, 1, True, now=10.0)
-    assert cache.entry_count(now=10.0) == 1
-    assert cache.get(4, 1, now=10.0) is True
 
 
 def test_group_tr_silent_flag_suppresses_rejection_reply(monkeypatch, sample_db):
@@ -3450,7 +3373,6 @@ def test_help_lists_every_registered_command(sample_db):
         "123:ABC",
         sample_db,
         config=BotConfig(),
-        chat_settings=ChatSettings(sample_db.parent / "chat_settings.json"),
     )
     handlers = [handler for group in app.handlers.values() for handler in group]
     commands = {
@@ -3716,10 +3638,6 @@ def test_status_owner_gets_sanitized_counts(monkeypatch, sample_db):
     assert "LLM configured: yes" in reply
     assert "Tracked channel posts: 1" in reply
     assert "Channel reply persistence: off" in reply
-    assert "Channel reply load failures: 0" in reply
-    assert "Channel reply last load: not configured" in reply
-    assert "Channel reply save failures: 0" in reply
-    assert "Channel reply last save: not configured" in reply
     assert "Authorized chats: 3" in reply
     assert "Public chats: 1" in reply
     assert "Public LLM input limit: 2000" in reply
@@ -3730,33 +3648,6 @@ def test_status_owner_gets_sanitized_counts(monkeypatch, sample_db):
     assert "test-key" not in reply
     # Dictionary revision is an independent public content digest.
     assert re.search(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", reply) is None
-
-
-def test_status_reports_channel_reply_persistence_health_without_paths(
-    sample_db, tmp_path
-):
-    update, message = fake_update(chat_id=1, chat_type="private", user_id=11)
-    context = fake_context(sample_db, [])
-    blocked_parent = tmp_path / "not-a-directory"
-    blocked_parent.write_text("x", encoding="utf-8")
-    storage_path = blocked_parent / "channel_replies.json"
-    reply_index = ChannelReplyIndex(ttl_seconds=60.0, storage_path=storage_path)
-    context.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = reply_index
-
-    reply_index.remember_many(-2001, 4001, (5001,))
-    asyncio.run(status_command(update, context))
-
-    assert len(message.replies) == 1
-    reply = message.replies[0][0]
-    assert "Channel reply persistence: on" in reply
-    assert "Channel reply load failures: 0" in reply
-    assert "Channel reply last load: not attempted" in reply
-    assert "Channel reply save failures: 1" in reply
-    assert "Channel reply last save: failed" in reply
-    assert str(tmp_path) not in reply
-    assert "-2001" not in reply
-    assert "4001" not in reply
-    assert "5001" not in reply
 
 
 def test_status_groups_diagnostics_and_leads_with_key_numbers(sample_db):
@@ -3817,58 +3708,6 @@ def test_status_reports_channel_runtime_counters_without_message_content(sample_
     assert "received:update=1" in reply
     assert "skipped:queue_full=1" in reply
     assert "sensitive message body" not in reply
-
-
-def test_status_reports_healthy_channel_reply_persistence_without_paths(
-    sample_db, tmp_path
-):
-    update, message = fake_update(chat_id=1, chat_type="private", user_id=11)
-    context = fake_context(sample_db, [])
-    storage_path = tmp_path / "channel_replies.json"
-    reply_index = ChannelReplyIndex(ttl_seconds=60.0, storage_path=storage_path)
-    context.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = reply_index
-
-    reply_index.remember_many(-2001, 4001, (5001,))
-    asyncio.run(status_command(update, context))
-
-    assert len(message.replies) == 1
-    reply = message.replies[0][0]
-    assert "Channel reply persistence: on" in reply
-    assert "Channel reply load failures: 0" in reply
-    assert "Channel reply last load: not attempted" in reply
-    assert "Channel reply save failures: 0" in reply
-    assert "Channel reply last save: ok" in reply
-    assert str(tmp_path) not in reply
-    assert "-2001" not in reply
-    assert "4001" not in reply
-    assert "5001" not in reply
-
-
-def test_status_reports_channel_reply_load_failure_without_details(sample_db, tmp_path):
-    update, message = fake_update(chat_id=1, chat_type="private", user_id=11)
-    context = fake_context(sample_db, [])
-    storage_path = tmp_path / "channel_replies.json"
-    storage_path.write_text("{not json", encoding="utf-8")
-    reply_index = ChannelReplyIndex(ttl_seconds=60.0, storage_path=storage_path)
-    context.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = reply_index
-
-    asyncio.run(status_command(update, context))
-
-    assert len(message.replies) == 1
-    reply = message.replies[0][0]
-    assert "Channel reply persistence: on" in reply
-    assert "Channel reply load failures: 1" in reply
-    assert "Channel reply last load: failed" in reply
-    assert "Channel reply save failures: 0" in reply
-    assert "Channel reply last save: not attempted" in reply
-    assert str(tmp_path) not in reply
-    assert storage_path.name not in reply
-    assert "-2001" not in reply
-    assert "4001" not in reply
-    assert "5001" not in reply
-    assert "test-key" not in reply
-    assert "JSONDecodeError" not in reply
-    assert "Expecting" not in reply
 
 
 def test_status_non_owner_is_silent(sample_db):
@@ -4008,7 +3847,7 @@ def test_public_mode_allows_non_admin_translate_commands(sample_db):
     # FakeBot default.
     context.bot.default_status = "member"
     # Clear admin cache so the new user isn't poisoned by the prior admin lookup.
-    context.application.bot_data[ADMIN_CACHE_KEY] = AdminStatusCache()
+    context.application.bot_data[ADMIN_CACHE_KEY] = admin_cache()
 
     asyncio.run(term_command(member_update, context))
 
@@ -4087,7 +3926,7 @@ def test_public_toggle_ignores_stale_admin_cache(sample_db):
     # NOT be able to flip /public — the control-plane toggle checks fresh.
     context = fake_context(sample_db, ["on"], member_status="member")
     cache = context.application.bot_data[ADMIN_CACHE_KEY]
-    cache.put(-2001, 11, True)  # stale positive verdict
+    cache[-2001, 11] = True  # stale positive verdict
 
     update, message = fake_update(
         chat_id=-2001, chat_type="supergroup", message_id=810, user_id=11
@@ -4165,7 +4004,7 @@ def test_public_off_write_failure_reports_memory_only_disable(
     def boom(*_args):
         raise OSError("disk full")
 
-    monkeypatch.setattr(settings, "_save_state", boom)
+    monkeypatch.setattr(settings.queue, "write_state", boom)
     update, message = fake_update(
         chat_id=-2001, chat_type="supergroup", message_id=833
     )
@@ -4173,38 +4012,9 @@ def test_public_off_write_failure_reports_memory_only_disable(
     asyncio.run(public_command(update, context))
 
     assert settings.is_public(-2001) is False
-    assert ChatSettings(settings.path).is_public(-2001) is True
+    assert ChatSettings(settings.queue).is_public(-2001) is True
     assert message.replies == [(SETTINGS_DENY_NOT_PERSISTED_NOTICE, 833)]
     assert "state unchanged" not in message.replies[0][0]
-
-
-def test_public_on_reports_durability_uncertainty(monkeypatch, sample_db):
-    context = fake_context(sample_db, ["on"], member_status="administrator")
-    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
-    monkeypatch.setattr(settings, "_save_state", raise_durability_uncertain)
-    update, message = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=831
-    )
-
-    asyncio.run(public_command(update, context))
-
-    assert settings.is_public(-2001) is True
-    assert message.replies == [(SETTINGS_DURABILITY_UNCERTAIN_NOTICE, 831)]
-
-
-def test_public_off_reports_durability_uncertainty(monkeypatch, sample_db):
-    context = fake_context(sample_db, ["off"], member_status="administrator")
-    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
-    settings.set_public(-2001, True)
-    monkeypatch.setattr(settings, "_save_state", raise_durability_uncertain)
-    update, message = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=832
-    )
-
-    asyncio.run(public_command(update, context))
-
-    assert settings.is_public(-2001) is False
-    assert message.replies == [(SETTINGS_DURABILITY_UNCERTAIN_NOTICE, 832)]
 
 
 # --- group authorization gate: my_chat_member ---
@@ -4354,23 +4164,6 @@ def test_owner_add_that_cannot_persist_leaves_fail_closed(monkeypatch, sample_db
     asyncio.run(my_chat_member_handler(update, context))
 
     assert context.bot.left_chats == [-2001]
-
-
-def test_owner_add_durability_uncertain_stays_and_notifies(
-    monkeypatch, sample_db
-):
-    context = fake_context(sample_db, [], allowlist=())
-    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
-    monkeypatch.setattr(settings, "_save_state", raise_durability_uncertain)
-    update = fake_member_update(chat_id=-7001, from_id=11)
-
-    asyncio.run(my_chat_member_handler(update, context))
-
-    assert settings.is_allowed(-7001) is True
-    assert context.bot.left_chats == []
-    assert context.bot.sent_messages == [
-        (-7001, SETTINGS_DURABILITY_UNCERTAIN_NOTICE)
-    ]
 
 
 # --- /grant, /revoke (owner-only) ---
@@ -4545,22 +4338,6 @@ def test_tr_rejected_in_non_allowlisted_group(sample_db):
     assert message.replies == [(DEFAULT_GROUP_TR_REJECT_TEXT, 950)]
 
 
-def test_grant_durability_uncertain_reports_applied_state(
-    monkeypatch, sample_db
-):
-    update, message = fake_update(
-        chat_id=-7001, chat_type="supergroup", message_id=949, user_id=11
-    )
-    context = fake_context(sample_db, [], allowlist=())
-    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
-    monkeypatch.setattr(settings, "_save_state", raise_durability_uncertain)
-
-    asyncio.run(grant_command(update, context))
-
-    assert settings.is_allowed(-7001) is True
-    assert message.replies == [(SETTINGS_DURABILITY_UNCERTAIN_NOTICE, 949)]
-
-
 def test_grant_save_failure_notifies_and_does_not_claim_success(monkeypatch, sample_db):
     update, message = fake_update(
         chat_id=-7001, chat_type="supergroup", message_id=951, user_id=11
@@ -4576,24 +4353,6 @@ def test_grant_save_failure_notifies_and_does_not_claim_success(monkeypatch, sam
 
     assert message.replies == [(SETTINGS_SAVE_FAILED_NOTICE, 951)]
     assert settings.is_allowed(-7001) is False  # not claimed authorized
-
-
-def test_revoke_durability_uncertain_reports_visible_revoke(
-    monkeypatch, sample_db
-):
-    update, message = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=950, user_id=11
-    )
-    context = fake_context(sample_db, [])
-    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
-    monkeypatch.setattr(settings, "_save_state", raise_durability_uncertain)
-
-    asyncio.run(revoke_command(update, context))
-
-    assert settings.is_allowed(-2001) is False
-    assert context.bot.left_chats == [-2001]
-    assert "durability is uncertain" in message.replies[0][0]
-    assert "Couldn't persist" not in message.replies[0][0]
 
 
 def test_revoke_save_failure_notifies_but_still_leaves(monkeypatch, sample_db):
@@ -4629,7 +4388,7 @@ def test_revoke_save_failure_keeps_chat_denied_and_unserved(monkeypatch, sample_
         raise OSError("disk full")
 
     monkeypatch.setattr(
-        settings, "_save_state", boom
+        settings.queue, "write_state", boom
     )  # the WRITE fails; real disallow runs
     asyncio.run(revoke_command(update, context))
 
@@ -4776,7 +4535,7 @@ def test_shutdown_stops_queue_in_post_stop_and_runs_cleanup_in_order(
 
     queue = app.bot_data[CHANNEL_QUEUE_KEY]
     backend = app.bot_data[CORE_BACKEND_KEY]
-    reply_index = app.bot_data[CHANNEL_REPLY_INDEX_KEY]
+    app.bot_data[CHANNEL_REPLY_INDEX_KEY]
     assert isinstance(backend, HttpCoreBackend)
 
     events: list[str] = []
@@ -4792,12 +4551,12 @@ def test_shutdown_stops_queue_in_post_stop_and_runs_cleanup_in_order(
         events.append("backend.aclose")
         await orig_backend_aclose()
 
-    async def tracked_aflush():
-        events.append("reply_index.aflush")
+    def tracked_close():
+        events.append("queue.close")
 
     monkeypatch.setattr(queue, "stop", tracked_queue_stop)
     monkeypatch.setattr(backend, "aclose", tracked_backend_aclose)
-    monkeypatch.setattr(reply_index, "aflush", tracked_aflush)
+    monkeypatch.setattr(queue, "close", tracked_close)
 
     async def run():
         # Normal lifecycle: post_stop runs while Bot & Core client are still alive.
@@ -4818,11 +4577,11 @@ def test_shutdown_stops_queue_in_post_stop_and_runs_cleanup_in_order(
         "bot.shutdown",
         "queue.stop",
         "backend.aclose",
-        "reply_index.aflush",
+        "queue.close",
     ]
 
 
-def test_shutdown_pre_start_without_post_stop_still_stops_queue_and_flushes(
+def test_shutdown_pre_start_without_post_stop_still_stops_queue_and_closes(
     monkeypatch, sample_db
 ):
     from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
@@ -4830,7 +4589,7 @@ def test_shutdown_pre_start_without_post_stop_still_stops_queue_and_flushes(
     app = create_application("123:ABC", sample_db, config=BotConfig())
     queue = app.bot_data[CHANNEL_QUEUE_KEY]
     translator = app.bot_data[CORE_BACKEND_KEY]
-    reply_index = app.bot_data[CHANNEL_REPLY_INDEX_KEY]
+    app.bot_data[CHANNEL_REPLY_INDEX_KEY]
 
     events: list[str] = []
     orig_stop = queue.stop
@@ -4842,16 +4601,16 @@ def test_shutdown_pre_start_without_post_stop_still_stops_queue_and_flushes(
     async def tracked_aclose():
         events.append("backend.aclose")
 
-    async def tracked_aflush():
-        events.append("reply_index.aflush")
+    def tracked_close():
+        events.append("queue.close")
 
     monkeypatch.setattr(queue, "stop", tracked_stop)
     monkeypatch.setattr(translator, "aclose", tracked_aclose)
-    monkeypatch.setattr(reply_index, "aflush", tracked_aflush)
+    monkeypatch.setattr(queue, "close", tracked_close)
 
     asyncio.run(app.post_shutdown(app))
 
-    assert events == ["queue.stop", "backend.aclose", "reply_index.aflush"]
+    assert events == ["queue.stop", "backend.aclose", "queue.close"]
 
 
 def test_shutdown_continues_all_cleanup_steps_when_earlier_step_fails(
@@ -4866,7 +4625,7 @@ def test_shutdown_continues_all_cleanup_steps_when_earlier_step_fails(
     )
     queue = app.bot_data[CHANNEL_QUEUE_KEY]
     backend = app.bot_data[CORE_BACKEND_KEY]
-    reply_index = app.bot_data[CHANNEL_REPLY_INDEX_KEY]
+    app.bot_data[CHANNEL_REPLY_INDEX_KEY]
 
     events: list[str] = []
     orig_backend_aclose = backend.aclose
@@ -4880,17 +4639,17 @@ def test_shutdown_continues_all_cleanup_steps_when_earlier_step_fails(
         await orig_backend_aclose()
         raise ValueError("backend close boom")
 
-    async def tracked_aflush():
-        events.append("reply_index.aflush")
+    def tracked_close():
+        events.append("queue.close")
 
     monkeypatch.setattr(queue, "stop", failing_queue_stop)
     monkeypatch.setattr(backend, "aclose", failing_backend_aclose)
-    monkeypatch.setattr(reply_index, "aflush", tracked_aflush)
+    monkeypatch.setattr(queue, "close", tracked_close)
 
     with pytest.raises(RuntimeError, match="queue stop boom"):
         asyncio.run(app.post_shutdown(app))
 
-    assert events == ["queue.stop", "backend.aclose", "reply_index.aflush"]
+    assert events == ["queue.stop", "backend.aclose", "queue.close"]
 
 
 def test_channel_queue_stop_is_idempotent_on_repeated_calls(tmp_path):
@@ -4982,11 +4741,25 @@ def test_t2_status_unknown_admin_controls_and_permission_gates(
         -2002, 8002, reason="NetworkError", message_date_ts=now[0], now=now[0]
     )
 
+    queue.close()
+    queue = ChannelTaskQueue(storage_path=storage, unknown_max_size=2)
+    app = create_application("123:LOCAL", sample_db, config=BotConfig(owner_user_id=11))
+    alias, = (handler for handlers in app.handlers.values() for handler in handlers
+              if isinstance(handler, CommandHandler) and "unknown_deliveries" in handler.commands)
+    update, message = fake_update(chat_id=1, chat_type="private", user_id=11)
+    owner = fake_context(sample_db, [])
+    owner.application.bot_data[CHANNEL_QUEUE_KEY] = queue
+    asyncio.run(status_command(update, owner))
+    assert "unknown deliveries 2/2" in message.replies[0][0]
+    asyncio.run(alias.callback(update, owner))
+    assert all(str(mid) in message.replies[-1][0] for mid in (8001, 8002))
+
     # 1. Non-owner in private chat -> silent rejection.
     upd_priv, msg_priv = fake_update(chat_id=99, chat_type="private", user_id=22)
     ctx_priv = fake_context(sample_db, ["unknown", "list"])
     ctx_priv.application.bot_data[CHANNEL_QUEUE_KEY] = queue
     asyncio.run(status_command(upd_priv, ctx_priv))
+    asyncio.run(alias.callback(upd_priv, ctx_priv))
     assert msg_priv.replies == []
 
     # 2. Ordinary group member -> silent rejection.
@@ -5000,7 +4773,7 @@ def test_t2_status_unknown_admin_controls_and_permission_gates(
     upd_rev, msg_rev = fake_update(chat_id=-2001, chat_type="supergroup", user_id=44)
     ctx_rev = fake_context(sample_db, ["unknown", "list"], member_status="member")
     ctx_rev.application.bot_data[CHANNEL_QUEUE_KEY] = queue
-    ctx_rev.application.bot_data[ADMIN_CACHE_KEY].put(-2001, 44, True)
+    ctx_rev.application.bot_data[ADMIN_CACHE_KEY][-2001, 44] = True
     asyncio.run(status_command(upd_rev, ctx_rev))
     assert msg_rev.replies == []
 
@@ -5109,6 +4882,7 @@ def test_t2_status_unknown_admin_controls_and_permission_gates(
         sample_db, ["unknown", "resend"], member_status="administrator"
     )
     ctx_rs.application.bot_data[CHANNEL_QUEUE_KEY] = queue
+    ctx_rs.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(queue=queue)
     asyncio.run(status_command(upd_rs, ctx_rs))
     assert len(replied_orig.replies) == 1
     assert queue.has_delivery_unknown(-2001, 8001) is False
@@ -5124,7 +4898,6 @@ def test_t2_post_stop_cancels_direct_translating_and_marks_hung_direct_deliverin
         CHANNEL_OPERATIONS_KEY,
         ChannelOperation,
     )
-    from wuwaterm_telegram.channel_queue import ChannelTaskQueue
     from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
 
     storage = tmp_path / "direct_shutdown_queue.db"

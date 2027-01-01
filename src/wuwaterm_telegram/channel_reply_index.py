@@ -1,26 +1,17 @@
-"""Persistent reply tracking for linked-channel translations."""
-
+"""Channel reply tracking and per-post concurrency coordination."""
 from __future__ import annotations
 
 import asyncio
-import concurrent.futures
 from dataclasses import dataclass
 import json
 import logging
+import sqlite3
 import time
-from pathlib import Path
 from typing import Callable, Literal
 
-from .state_files import staged_text, sync_parent
-from .channel_reply_schema import (
-    CHANNEL_REPLY_INDEX_VERSION,
-    MISSED_POSTS_MAX_ENTRIES,
-    ChannelReplyPayloadError,
-    parse_channel_reply_payload,
-    parse_missed_posts,
-)
+from .channel_queue import ChannelTaskQueue
 
-
+MISSED_POSTS_MAX_ENTRIES = 200
 LOGGER = logging.getLogger(__name__)
 CHANNEL_REPLY_INDEX_MAX_ENTRIES = 1024
 OriginalPostClaimRole = Literal[
@@ -30,10 +21,6 @@ OriginalPostClaimRole = Literal[
     "done",
     "partial",
 ]
-
-
-class ChannelReplyIndexDurabilityError(OSError):
-    """The new file is visible but its directory entry may not be durable."""
 
 
 @dataclass(frozen=True)
@@ -68,7 +55,7 @@ class ChannelReplyIndex:
     def __init__(
         self,
         ttl_seconds: float = 300.0,
-        storage_path: str | Path | None = None,
+        queue: ChannelTaskQueue | None = None,
         clock: Callable[[], float] = time.time,
         *,
         max_entries: int = CHANNEL_REPLY_INDEX_MAX_ENTRIES,
@@ -77,22 +64,16 @@ class ChannelReplyIndex:
             raise ValueError("max_entries must be at least 1")
         self.ttl_seconds = ttl_seconds
         self.max_entries = max_entries
-        self.storage_path = Path(storage_path) if storage_path is not None else None
+        self.queue = queue or ChannelTaskQueue(clock=clock, post_max_age_seconds=ttl_seconds)
         self._clock = clock
-        self._entries: dict[tuple[int, int], tuple[float, tuple[int, ...]]] = {}
-        # Tracks multi-chunk deliveries that sent >=1 chunk before failing mid-way:
-        # (chat_id, message_id) -> expected total chunk count.
-        self._incomplete_deliveries: dict[tuple[int, int], int] = {}
-        self._observed_without_reply: dict[tuple[int, int], float] = {}
         # Every post claimed for translation since start, kept in memory even
         # when its reply or sentinel is dropped: see is_unhandled.
         self._started_at = clock()
         self._claimed: dict[tuple[int, int], float] = {}
-        # The key stays in memory: it lets a later result of the same post
-        # replace or clear its row. Rows are replaced, never mutated, because
-        # the writer thread serializes them.
-        self._missed_posts: dict[object, dict] = {}
-        self.last_channel_update: str | None = None
+        rows = self.queue.read_state("SELECT value FROM queue_meta WHERE key='diagnostics'")
+        trail = json.loads(rows[0][0]) if rows else {}
+        self._missed_posts: dict[object, dict] = {object(): r for r in trail.get("missed_posts", [])}
+        self.last_channel_update: str | None = trail.get("last_channel_update")
         self._in_flight: dict[tuple[int, int], asyncio.Event] = {}
         # token -> (value, expires_at): tokens only matter while an edit is
         # in flight, so they share the entry TTL and are pruned on their own
@@ -101,22 +82,8 @@ class ChannelReplyIndex:
         self._latest_edit_tokens: dict[tuple[int, int], tuple[int, float]] = {}
         self._edit_delivery_locks: dict[tuple[int, int], asyncio.Lock] = {}
         self._next_edit_token = 0
-        self._load_failures = 0
-        self._last_load_ok: bool | None = None
-        self._save_failures = 0
-        self._last_save_ok: bool | None = None
-        self._last_save_durable: bool | None = None
-        self._pending_save_payload: dict | None = None
-        self._save_task: asyncio.Task | None = None
-        # Own single worker keeps writes serialized and gives aflush() a real
-        # concurrent.futures.Future to wait on: cancelling the asyncio task
-        # cannot drop a running write silently, and a job cancelled before it
-        # started raises immediately instead of hanging the shutdown flush.
-        self._write_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="channel-reply-index-save"
-        )
-        self._inflight_write: concurrent.futures.Future | None = None
-        self._load()
+        if not self.queue.is_persistence_corrupt():
+            self.prune()
 
     def remember(
         self,
@@ -136,114 +103,91 @@ class ChannelReplyIndex:
         *,
         complete: bool = True,
         expected_chunks: int | None = None,
+        delivery: tuple[int | None, int | None] | None = None,
     ) -> None:
         if not reply_message_ids:
             return
         now = self._clock() if now is None else now
-        key = (chat_id, message_id)
-        self._entries[key] = (
-            now + self.ttl_seconds,
-            tuple(reply_message_ids),
-        )
-        if complete:
-            self._incomplete_deliveries.pop(key, None)
-        else:
-            expected = max(
-                len(reply_message_ids) + 1,
-                int(expected_chunks) if expected_chunks is not None else 0,
-            )
-            self._incomplete_deliveries[key] = expected
-        self._observed_without_reply.pop(key, None)
-        self._trim_entries(now)
-        self._save_best_effort()
+        expected = None if complete else max(len(reply_message_ids) + 1, expected_chunks or 0)
 
-    def is_partial_delivery(
-        self, chat_id: int, message_id: int, now: float | None = None
-    ) -> bool:
-        """True when a post delivered only a prefix of its expected chunks."""
-        key = (chat_id, message_id)
-        if key not in self._incomplete_deliveries:
-            return False
-        if self.get(chat_id, message_id, now=now) is None:
-            self._incomplete_deliveries.pop(key, None)
-            return False
-        return True
+        def save(db: sqlite3.Connection) -> None:
+            db.execute("INSERT OR REPLACE INTO reply_index VALUES (?, ?, ?, ?, ?)",
+                       (chat_id, message_id, now + self.ttl_seconds, json.dumps(reply_message_ids), expected))
+            self._trim(db, now)
+
+        if delivery is not None:
+            self.queue.confirm_reply(chat_id, message_id, *delivery, save)
+        else:
+            self.queue.write_state(save)
+        self._prune_edit_state()
+
+    def _row(self, chat_id: int, message_id: int, now: float | None) -> sqlite3.Row | None:
+        rows = self.queue.read_state(
+            "SELECT reply_ids, expected_chunks FROM reply_index WHERE chat_id=? AND message_id=? AND expires_at>?",
+            (chat_id, message_id, self._clock() if now is None else now),
+        )
+        return rows[0] if rows else None
+
+    def is_partial_delivery(self, chat_id: int, message_id: int, now: float | None = None) -> bool:
+        row = self._row(chat_id, message_id, now)
+        return row is not None and row[1] is not None
 
     def expected_chunks(self, chat_id: int, message_id: int) -> int | None:
-        return self._incomplete_deliveries.get((chat_id, message_id))
+        row = self._row(chat_id, message_id, None)
+        return row[1] if row else None
 
-    def get(
-        self, chat_id: int, message_id: int, now: float | None = None
-    ) -> int | None:
-        now = self._clock() if now is None else now
-        key = (chat_id, message_id)
-        entry = self._entries.get(key)
-        if entry is None:
-            return None
-        expires_at, reply_message_ids = entry
-        if now >= expires_at:
-            self._forget_key(key, persist=False)
-            return None
-        return reply_message_ids[0] if reply_message_ids else None
+    def get(self, chat_id: int, message_id: int, now: float | None = None) -> int | None:
+        ids = self.get_many(chat_id, message_id, now)
+        return ids[0] if ids else None
 
-    def get_many(
-        self, chat_id: int, message_id: int, now: float | None = None
-    ) -> tuple[int, ...]:
-        now = self._clock() if now is None else now
-        key = (chat_id, message_id)
-        entry = self._entries.get(key)
-        if entry is None:
-            return ()
-        expires_at, reply_message_ids = entry
-        if now >= expires_at:
-            self._forget_key(key, persist=False)
-            return ()
-        return reply_message_ids
+    def get_many(self, chat_id: int, message_id: int, now: float | None = None) -> tuple[int, ...]:
+        row = self._row(chat_id, message_id, now)
+        return tuple(json.loads(row[0])) if row and row[0] else ()
 
     def forget(self, chat_id: int, message_id: int) -> None:
-        self._forget_key((chat_id, message_id), persist=True)
+        self.queue.write_state(lambda db: db.execute(
+            "DELETE FROM reply_index WHERE chat_id=? AND message_id=?", (chat_id, message_id)
+        ))
+        self._prune_edit_state()
 
     def remember_observed_without_reply(
-        self,
-        chat_id: int,
-        message_id: int,
-        now: float | None = None,
+        self, chat_id: int, message_id: int, now: float | None = None
     ) -> None:
         now = self._clock() if now is None else now
-        key = (chat_id, message_id)
-        current = self._observed_without_reply.get(key)
-        # An unexpired sentinel already says the post was seen inside the
-        # freshness window; refreshing it would only rewrite the file.
-        changed = current is None or current <= now
-        if changed:
-            self._observed_without_reply[key] = now + self.ttl_seconds
-        if self._trim_observed(now) or changed:
-            self._save_best_effort()
+        if self._row(chat_id, message_id, now):
+            return
 
-    def was_observed_without_reply(
-        self,
-        chat_id: int,
-        message_id: int,
-        now: float | None = None,
-    ) -> bool:
-        now = self._clock() if now is None else now
-        key = (chat_id, message_id)
-        expires_at = self._observed_without_reply.get(key)
-        if expires_at is None:
-            return False
-        if now >= expires_at:
-            self._observed_without_reply.pop(key, None)
-            return False
-        return True
+        def observe(db: sqlite3.Connection) -> None:
+            db.execute(
+                "INSERT INTO reply_index VALUES (?, ?, ?, NULL, NULL) "
+                "ON CONFLICT DO UPDATE SET expires_at=excluded.expires_at, reply_ids=NULL, "
+                "expected_chunks=NULL WHERE expires_at<=?",
+                (chat_id, message_id, now + self.ttl_seconds, now),
+            )
+            self._trim(db, now)
 
-    def forget_observed_without_reply(self, chat_id: int, message_id: int) -> None:
-        """Drop a sentinel whose post may already have an unknown-delivery reply."""
-        if self._observed_without_reply.pop((chat_id, message_id), None) is not None:
-            self._save_best_effort()
+        try:
+            self.queue.write_state(observe)
+        except OSError:
+            LOGGER.warning("could not save channel observation")
+
+    def was_observed_without_reply(self, chat_id: int, message_id: int, now: float | None = None) -> bool:
+        row = self._row(chat_id, message_id, now)
+        return row is not None and row[0] is None
+
+    def _save_diagnostics(self) -> None:
+        value = json.dumps({"last_channel_update": self.last_channel_update,
+                            "missed_posts": self.missed_posts()})
+        try:
+            self.queue.write_state(lambda db: db.execute(
+                "INSERT OR REPLACE INTO queue_meta VALUES ('diagnostics', ?)", (value,)
+            ))
+        except OSError:
+            LOGGER.warning("could not save channel diagnostics")
 
     def note_channel_update(self, at: str) -> None:
-        # Diagnostic only. The next state change or shutdown aflush snapshots it.
         self.last_channel_update = at
+        self._save_diagnostics()
 
     def missed_post(self, key: object) -> dict | None:
         return self._missed_posts.get(key)
@@ -255,77 +199,37 @@ class ChannelReplyIndex:
         self._missed_posts[key] = row
         while len(self._missed_posts) > MISSED_POSTS_MAX_ENTRIES:
             del self._missed_posts[next(iter(self._missed_posts))]
-        self._save_best_effort()
+        self._save_diagnostics()
 
     def forget_missed_posts(self, *keys: object) -> None:
         if [self._missed_posts.pop(key) for key in keys if key in self._missed_posts]:
-            self._save_best_effort()
+            self._save_diagnostics()
+
+    def _count(self, observed: bool, now: float | None) -> int:
+        rows = self.queue.read_state(
+            "SELECT count(*) FROM reply_index WHERE (reply_ids IS NULL)=? AND expires_at>?",
+            (observed, self._clock() if now is None else now),
+        )
+        return rows[0][0] if rows else 0
 
     def entry_count(self, now: float | None = None) -> int:
-        self.prune(now=now)
-        return len(self._entries)
+        return self._count(False, now)
 
     def observed_count(self, now: float | None = None) -> int:
-        now = self._clock() if now is None else now
-        self._trim_observed(now)
-        return len(self._observed_without_reply)
+        return self._count(True, now)
+
+    def _trim(self, db: sqlite3.Connection, now: float) -> None:
+        db.execute("DELETE FROM reply_index WHERE expires_at<=?", (now,))
+        for observed in (False, True):
+            db.execute(
+                "DELETE FROM reply_index WHERE rowid IN (SELECT rowid FROM reply_index "
+                "WHERE (reply_ids IS NULL)=? ORDER BY expires_at DESC, chat_id DESC, message_id DESC "
+                "LIMIT -1 OFFSET ?)", (observed, self.max_entries),
+            )
 
     def prune(self, now: float | None = None) -> None:
-        now = self._clock() if now is None else now
-        entries_changed = self._trim_entries(now)
-        observed_changed = self._trim_observed(now)
-        if entries_changed or observed_changed:
-            self._save_best_effort()
-
-    def _trim_entries(self, now: float) -> bool:
-        before = set(self._entries)
-        expired = [
-            key for key, entry in self._entries.items() if entry[0] <= now
-        ]
-        for key in expired:
-            self._forget_key(key, persist=False)
-        overflow = len(self._entries) - self.max_entries
-        if overflow > 0:
-            oldest = sorted(
-                self._entries,
-                key=lambda key: (self._entries[key][0], key[0], key[1]),
-            )
-            for key in oldest[:overflow]:
-                self._forget_key(key, persist=False)
+        self.queue.write_state(lambda db: self._trim(db, self._clock() if now is None else now))
         self._prune_edit_state()
-        return set(self._entries) != before
-
-    def _trim_observed(self, now: float) -> bool:
-        before = dict(self._observed_without_reply)
-        self._observed_without_reply = {
-            key: expires_at
-            for key, expires_at in self._observed_without_reply.items()
-            if expires_at > now
-        }
-        overflow = len(self._observed_without_reply) - self.max_entries
-        if overflow > 0:
-            oldest = sorted(
-                self._observed_without_reply,
-                key=lambda key: (
-                    self._observed_without_reply[key],
-                    key[0],
-                    key[1],
-                ),
-            )
-            for key in oldest[:overflow]:
-                self._observed_without_reply.pop(key, None)
-        return self._observed_without_reply != before
-
-    def _forget_key(self, key: tuple[int, int], *, persist: bool) -> None:
-        self._entries.pop(key, None)
-        self._incomplete_deliveries.pop(key, None)
-        self._observed_without_reply.pop(key, None)
-        self._latest_edit_tokens.pop(key, None)
-        lock = self._edit_delivery_locks.get(key)
-        if lock is not None and not lock.locked():
-            self._edit_delivery_locks.pop(key, None)
-        if persist:
-            self._save_best_effort()
 
     def begin_edit(
         self, chat_id: int, message_id: int, update_id: int | None = None
@@ -380,7 +284,11 @@ class ChannelReplyIndex:
         )
 
     def _prune_edit_state(self) -> None:
-        live_keys = set(self._entries)
+        if not self._latest_edit_tokens and not self._edit_delivery_locks:
+            return
+        live_keys = {tuple(row) for row in self.queue.read_state(
+            "SELECT chat_id, message_id FROM reply_index WHERE reply_ids IS NOT NULL"
+        )}
         self._latest_edit_tokens = {
             key: token
             for key, token in self._latest_edit_tokens.items()
@@ -450,219 +358,3 @@ class ChannelReplyIndex:
         if self._in_flight.get(claim.key) is claim.event:
             self._in_flight.pop(claim.key, None)
         claim.event.set()
-
-    def persistence_enabled(self) -> bool:
-        return self.storage_path is not None
-
-    def load_failure_count(self) -> int:
-        return self._load_failures
-
-    def last_load_succeeded(self) -> bool | None:
-        return self._last_load_ok
-
-    def save_failure_count(self) -> int:
-        return self._save_failures
-
-    def last_save_succeeded(self) -> bool | None:
-        return self._last_save_ok
-
-    def last_save_durable(self) -> bool | None:
-        return self._last_save_durable
-
-    async def aflush(self) -> None:
-        """Drain any queued offloaded save, then persist the current snapshot.
-
-        Wired to the application shutdown hook: without it, a remember close
-        to process exit can leave its payload queued in the background save
-        task while the loop tears down, losing the newest reply ids (duplicate
-        translations after restart). Cancellation of the in-flight task is
-        deliberately swallowed so the final inline write is best-effort
-        guaranteed even during loop teardown.
-        """
-        if self.storage_path is None:
-            return
-        task = self._save_task
-        if task is not None and not task.done():
-            try:
-                await task
-            except (asyncio.CancelledError, OSError):
-                pass
-        # A cancelled task does not stop a write already running in the
-        # executor: wait for that future before the inline final write, or
-        # the older snapshot can replace the newer one on disk afterwards.
-        # A job cancelled before it started raises CancelledError from
-        # result() instead of hanging here.
-        in_flight = self._inflight_write
-        if in_flight is not None and not in_flight.done():
-
-            def _wait(future: concurrent.futures.Future) -> None:
-                try:
-                    future.result()
-                except concurrent.futures.CancelledError:
-                    pass
-
-            await asyncio.to_thread(_wait, in_flight)
-        self._pending_save_payload = None
-        self._write_payload_recording(self._build_payload())
-
-    def _record_load_failure(
-        self, message: str = "channel reply index unreadable, starting empty"
-    ) -> None:
-        self._load_failures += 1
-        self._last_load_ok = False
-        LOGGER.warning(message)
-
-    def _load(self) -> None:
-        if self.storage_path is None or not self.storage_path.exists():
-            return
-        try:
-            with self.storage_path.open(encoding="utf-8") as f:
-                payload = json.load(f)
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            self._record_load_failure()
-            return
-        try:
-            parsed = parse_channel_reply_payload(payload, allow_partial=True)
-        except ChannelReplyPayloadError:
-            self._record_load_failure()
-            return
-        now = self._clock()
-        for row in parsed.entries:
-            if row.expires_at <= now:
-                continue
-            key = (row.chat_id, row.message_id)
-            self._entries[key] = (
-                row.expires_at,
-                row.reply_message_ids,
-            )
-            if (
-                row.expected_chunks is not None
-                and row.expected_chunks > len(row.reply_message_ids)
-            ):
-                self._incomplete_deliveries[key] = row.expected_chunks
-        for observed in parsed.observed:
-            if observed.expires_at <= now:
-                continue
-            self._observed_without_reply[
-                (observed.chat_id, observed.message_id)
-            ] = observed.expires_at
-        self.last_channel_update, missed = parse_missed_posts(payload)
-        self._missed_posts = {object(): row for row in missed}
-        if parsed.malformed:
-            self._record_load_failure(
-                "channel reply index contained malformed rows"
-            )
-        else:
-            self._last_load_ok = True
-        if self._trim_entries(now) or self._trim_observed(now):
-            self._save_best_effort()
-
-    def _save_best_effort(self) -> None:
-        if self.storage_path is None:
-            return
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            # Sync callers (construction, CLI, tests) keep the original
-            # inline semantics: the write has completed when the call returns.
-            self._write_payload_recording(self._build_payload())
-            return
-        # On the bot's event loop the write (tmp file + fsync + replace +
-        # directory fsync) must not run inline: remember_many fires once per
-        # delivered chunk, so a multi-chunk post would otherwise stall
-        # polling, other chats and flood sleeps once per chunk. Snapshot the
-        # payload on the loop thread and offload the write, single-flight; a
-        # burst coalesces into the latest snapshot instead of queueing one
-        # fsync pair per chunk. A save that lands late still holds every row,
-        # because the snapshot is taken at the last call before it starts.
-        self._pending_save_payload = self._build_payload()
-        if self._save_task is None or self._save_task.done():
-            self._save_task = loop.create_task(self._save_offloaded())
-
-    async def _save_offloaded(self) -> None:
-        while self._pending_save_payload is not None:
-            payload = self._pending_save_payload
-            self._pending_save_payload = None
-            self._inflight_write = self._write_executor.submit(
-                self._write_payload_recording, payload
-            )
-            try:
-                await asyncio.wrap_future(self._inflight_write)
-            except Exception:
-                # The sync path deliberately surfaces only OSError; in a
-                # background task anything unexpected would otherwise die as
-                # an unretrieved task exception. asyncio.CancelledError is
-                # BaseException and propagates to cancel the task.
-                LOGGER.exception("channel reply index save failed unexpectedly")
-
-    def _write_payload_recording(self, payload: dict) -> None:
-        """Write one snapshot, updating the durability counters.
-
-        May run on an executor thread; the counters are plain int/bool/bool
-        assignments, which stay consistent for the /status reader under the
-        GIL. Everything it touches besides the counters is immutable
-        (``storage_path``) or passed in (``payload``).
-        """
-        try:
-            self._write_payload(payload)
-        except ChannelReplyIndexDurabilityError:
-            self._save_failures += 1
-            self._last_save_ok = True
-            self._last_save_durable = False
-            LOGGER.warning("channel reply index durability uncertain")
-        except OSError:
-            self._save_failures += 1
-            self._last_save_ok = False
-            self._last_save_durable = False
-            LOGGER.warning("channel reply index save failed")
-        else:
-            self._last_save_ok = True
-            self._last_save_durable = True
-
-    def _build_payload(self) -> dict:
-        rows = []
-        for (chat_id, message_id), (expires_at, reply_ids) in sorted(
-            self._entries.items()
-        ):
-            row: dict[str, object] = {
-                "chat_id": chat_id,
-                "message_id": message_id,
-                "expires_at": expires_at,
-                "reply_message_ids": list(reply_ids),
-            }
-            expected = self._incomplete_deliveries.get((chat_id, message_id))
-            if expected is not None and expected > len(reply_ids):
-                row["expected_chunks"] = expected
-            rows.append(row)
-        payload: dict[str, object] = {
-            "version": CHANNEL_REPLY_INDEX_VERSION,
-            "entries": rows,
-        }
-        # Omitted while empty so state files from before the sentinel was
-        # persisted stay byte-identical until there is something to store.
-        if self._observed_without_reply:
-            payload["observed"] = [
-                {
-                    "chat_id": chat_id,
-                    "message_id": message_id,
-                    "expires_at": expires_at,
-                }
-                for (chat_id, message_id), expires_at in sorted(
-                    self._observed_without_reply.items()
-                )
-            ]
-        if self.last_channel_update is not None:
-            payload["last_channel_update"] = self.last_channel_update
-        if self._missed_posts:
-            payload["missed_posts"] = self.missed_posts()
-        return payload
-
-    def _write_payload(self, payload: dict) -> None:
-        assert self.storage_path is not None
-        self.storage_path.parent.mkdir(parents=True, exist_ok=True)
-        with staged_text(self.storage_path) as file:
-            json.dump(payload, file, ensure_ascii=False, separators=(",", ":"))
-        try:
-            sync_parent(self.storage_path)
-        except OSError as exc:
-            raise ChannelReplyIndexDurabilityError() from exc

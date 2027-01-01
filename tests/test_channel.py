@@ -5,7 +5,6 @@ import asyncio
 import inspect
 import json
 import logging
-import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -14,6 +13,7 @@ import pytest
 from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
 
 from bot_fakes import html_with_segments, placeholder_for
+from wuwaterm_telegram.channel_queue import ChannelTaskQueue
 from wuwaterm_telegram.redaction import REDACTION_SECRET_ENV, redact_id
 from wuwaterm_telegram.bot import (
     ADMIN_CACHE_KEY,
@@ -25,7 +25,7 @@ from wuwaterm_telegram.bot import (
     REJECT_LIMITER_KEY,
     CORE_BACKEND_KEY,
     TELEGRAM_TEXT_MESSAGE_LIMIT,
-    AdminStatusCache,
+    admin_cache,
     BotConfig,
     ChannelReplyIndex,
     PerChatRateLimiter,
@@ -202,7 +202,7 @@ def command_update(*, chat_id: int = -2001, message_id: int = 4101, user_id: int
 
 def make_context(sample_db, *, config=None, args=(), bot=None, allowlist=(-2001,)):
     config = config or BotConfig(rate_limit_per_minute=10, owner_user_id=11)
-    chat_settings = ChatSettings(sample_db.parent / "chat_settings.json")
+    chat_settings = ChatSettings(ChannelTaskQueue())
     for cid in allowlist:
         chat_settings.allow(cid)
     return SimpleNamespace(
@@ -214,7 +214,7 @@ def make_context(sample_db, *, config=None, args=(), bot=None, allowlist=(-2001,
                 CONFIG_KEY: config,
                 RATE_LIMITER_KEY: PerChatRateLimiter(limit=config.rate_limit_per_minute),
                 REJECT_LIMITER_KEY: PerChatRateLimiter(limit=config.rate_limit_per_minute),
-                ADMIN_CACHE_KEY: AdminStatusCache(),
+                ADMIN_CACHE_KEY: admin_cache(),
                 CHANNEL_REPLY_INDEX_KEY: ChannelReplyIndex(
                     ttl_seconds=config.channel_max_age_seconds
                 ),
@@ -472,6 +472,7 @@ def test_channel_tag_loss_uses_bounded_recovery(monkeypatch, sample_db, recovers
     app.bot = context.bot
     queue = ChannelTaskQueue(max_attempts=2, base_backoff_seconds=0)
     app.bot_data[CHANNEL_QUEUE_KEY] = queue
+    app.bot_data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(queue=queue)
 
     async def replay(task):
         return await execute_queued_channel_task(app, task)
@@ -513,6 +514,7 @@ def _queued_app(context):
     app.bot = context.bot
     queue = ChannelTaskQueue(base_backoff_seconds=0)
     app.bot_data[CHANNEL_QUEUE_KEY] = queue
+    app.bot_data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(queue=queue)
 
     async def replay(task):
         return await execute_queued_channel_task(app, task)
@@ -2611,13 +2613,12 @@ def test_long_channel_html_reply_is_split_to_plain_chunks(monkeypatch, sample_db
     )
     context = make_context(sample_db)
     path = tmp_path / "replies.json"
-    index = ChannelReplyIndex(storage_path=path)
+    index = ChannelReplyIndex(queue=ChannelTaskQueue(storage_path=path.with_suffix(".db"), persist_tasks=False))
     context.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = index
     update, message = channel_update(text=CN_TEXT, message_id=4280)
 
     async def deliver():
         await channel_post_handler(update, context)
-        await index.aflush()
 
     asyncio.run(deliver())
 
@@ -2634,7 +2635,7 @@ def test_long_channel_html_reply_is_split_to_plain_chunks(monkeypatch, sample_db
     assert "".join(text for text, _parse_mode, _reply_to in message.replies) == (
         long_visible_text
     )
-    reply_index = ChannelReplyIndex(storage_path=path)
+    reply_index = ChannelReplyIndex(queue=ChannelTaskQueue(storage_path=path.with_suffix(".db"), persist_tasks=False))
     assert not reply_index.is_partial_delivery(-2001, 4280)
     assert reply_index.get_many(-2001, 4280) == (5280, 5281)
     restarted = make_context(sample_db)
@@ -3142,125 +3143,6 @@ def test_channel_reply_index_edit_tokens_expire_with_ttl():
     assert index.is_latest_edit(1, 1, new_token) is True
 
 
-def test_channel_reply_index_save_offloaded_still_persists(tmp_path):
-    async def run() -> None:
-        path = tmp_path / "channel_replies.json"
-        index = ChannelReplyIndex(ttl_seconds=60.0, storage_path=path)
-        index.remember_many(-2001, 4001, (5001, 5002))
-        # The write is offloaded on a running loop; flush it before asserting.
-        task = index._save_task
-        assert task is not None
-        await task
-        reloaded = ChannelReplyIndex(ttl_seconds=60.0, storage_path=path)
-        assert reloaded.get_many(-2001, 4001) == (5001, 5002)
-
-    asyncio.run(run())
-
-
-def test_channel_update_timestamp_rides_on_reply_and_shutdown_snapshots(tmp_path):
-    path = tmp_path / "channel_replies.json"
-    index = ChannelReplyIndex(storage_path=path)
-    first, second, third = (f"2026-01-01T00:00:0{i}+00:00" for i in range(3))
-    index.note_channel_update(first)
-    index.note_channel_update(second)
-    assert index.last_channel_update == second
-    assert not path.exists()
-
-    index.remember_many(-2001, 4001, (5001,))
-    assert ChannelReplyIndex(storage_path=path).last_channel_update == second
-    index.note_channel_update(third)
-    assert ChannelReplyIndex(storage_path=path).last_channel_update == second
-    asyncio.run(index.aflush())
-    reloaded = ChannelReplyIndex(storage_path=path)
-    assert reloaded.last_channel_update == third
-    assert reloaded.get_many(-2001, 4001) == (5001,)
-
-
-def test_channel_reply_index_aflush_drains_queued_snapshot(tmp_path):
-    async def run() -> None:
-        path = tmp_path / "channel_replies.json"
-        index = ChannelReplyIndex(ttl_seconds=60.0, storage_path=path)
-        write_started = threading.Event()
-        release_write = threading.Event()
-        original_write = index._write_payload_recording
-
-        def blocking_write(payload):
-            write_started.set()
-            release_write.wait(timeout=5)
-            original_write(payload)
-
-        index._write_payload_recording = blocking_write
-        index.remember_many(-2001, 4001, (5001,))
-        while not write_started.is_set():
-            await asyncio.sleep(0.001)
-        # A second remember lands while the executor holds the first write:
-        # its payload sits queued in _pending_save_payload.
-        index.remember_many(-2001, 4002, (5002,))
-        release_write.set()
-
-        await index.aflush()
-
-        reloaded = ChannelReplyIndex(ttl_seconds=60.0, storage_path=path)
-        assert reloaded.get_many(-2001, 4001) == (5001,)
-        assert reloaded.get_many(-2001, 4002) == (5002,)
-
-    asyncio.run(run())
-
-
-def test_channel_reply_index_aflush_survives_cancelled_save_task(tmp_path):
-    async def run() -> None:
-        path = tmp_path / "channel_replies.json"
-        index = ChannelReplyIndex(ttl_seconds=60.0, storage_path=path)
-        index.remember_many(-2001, 4001, (5001,))
-        task = index._save_task
-        assert task is not None
-        # Shutdown tears the loop down before the offloaded write completes.
-        task.cancel()
-
-        await index.aflush()
-
-        reloaded = ChannelReplyIndex(ttl_seconds=60.0, storage_path=path)
-        assert reloaded.get_many(-2001, 4001) == (5001,)
-
-    asyncio.run(run())
-
-
-def test_channel_reply_index_aflush_outlives_cancelled_executor_write(tmp_path):
-    async def run() -> None:
-        path = tmp_path / "channel_replies.json"
-        index = ChannelReplyIndex(ttl_seconds=60.0, storage_path=path)
-        write_started = threading.Event()
-        release_write = threading.Event()
-        original_write = index._write_payload_recording
-
-        def blocking_write(payload):
-            write_started.set()
-            release_write.wait(timeout=5)
-            original_write(payload)
-
-        index._write_payload_recording = blocking_write
-        index.remember_many(-2001, 4001, (5001,))
-        while not write_started.is_set():
-            await asyncio.sleep(0.001)
-        # A newer remember queues behind the blocked write; teardown then
-        # cancels the save task, but the executor thread keeps running.
-        index.remember_many(-2001, 4002, (5002,))
-        task = index._save_task
-        assert task is not None
-        task.cancel()
-
-        flusher = asyncio.create_task(index.aflush())
-        await asyncio.sleep(0.05)  # let aflush reach the in-flight wait
-        release_write.set()  # the stale snapshot completes first
-        await flusher  # then the final inline write must land after it
-
-        reloaded = ChannelReplyIndex(ttl_seconds=60.0, storage_path=path)
-        assert reloaded.get_many(-2001, 4001) == (5001,)
-        assert reloaded.get_many(-2001, 4002) == (5002,)
-
-    asyncio.run(run())
-
-
 def test_channel_edit_missing_continuation_chunk_replaces_and_drops_bad_id(
     monkeypatch, sample_db
 ):
@@ -3518,18 +3400,17 @@ def test_observed_without_reply_survives_restart_so_caption_edit_translates(
 
     async def run():
         context.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(
-            ttl_seconds=ttl, storage_path=path
+            ttl_seconds=ttl, queue=ChannelTaskQueue(storage_path=path.with_suffix(".db"), persist_tasks=False)
         )
         original_update, original_message = channel_update(message_id=4262, date=now)
         await channel_post_handler(original_update, context)
         assert original_message.replies == []
         index = context.application.bot_data[CHANNEL_REPLY_INDEX_KEY]
-        await index.aflush()
-        assert json.loads(path.read_text(encoding="utf-8"))["observed"]
+        assert index.observed_count() == 1
 
         # Restart: a fresh instance loads the same state file.
         context.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(
-            ttl_seconds=ttl, storage_path=path
+            ttl_seconds=ttl, queue=ChannelTaskQueue(storage_path=path.with_suffix(".db"), persist_tasks=False)
         )
         edit_update, edit_message = channel_update(
             text=CN_TEXT, message_id=4262, date=now, edit_date=now
@@ -3570,13 +3451,12 @@ def test_uncertain_delivery_forgets_observed_sentinel_before_restart(
     async def run():
         context = make_context(sample_db)
         context.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(
-            ttl_seconds=ttl, storage_path=path
+            ttl_seconds=ttl, queue=ChannelTaskQueue(storage_path=path.with_suffix(".db"), persist_tasks=False)
         )
         # A media post without a caption is observed and persisted.
         original_update, _ = channel_update(message_id=4270, date=now)
         await channel_post_handler(original_update, context)
         index = context.application.bot_data[CHANNEL_REPLY_INDEX_KEY]
-        await index.aflush()
         assert index.was_observed_without_reply(-2001, 4270) is True
 
         # The caption edit times out while sending: delivery is uncertain.
@@ -3588,8 +3468,7 @@ def test_uncertain_delivery_forgets_observed_sentinel_before_restart(
         queue = context.application.bot_data[CHANNEL_QUEUE_KEY]
         assert queue.has_delivery_unknown(-2001, 4270) is True
         assert index.was_observed_without_reply(-2001, 4270) is False
-        await index.aflush()
-        assert "observed" not in json.loads(path.read_text(encoding="utf-8"))
+        assert index.observed_count() == 0
 
         # A text post whose very first send is uncertain is not remembered either.
         text_update, text_message = channel_update(text=CN_TEXT, message_id=4271, date=now)
@@ -3601,7 +3480,7 @@ def test_uncertain_delivery_forgets_observed_sentinel_before_restart(
         # untracked instead of resending the post.
         restarted = make_context(sample_db)
         restarted.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(
-            ttl_seconds=ttl, storage_path=path
+            ttl_seconds=ttl, queue=ChannelTaskQueue(storage_path=path.with_suffix(".db"), persist_tasks=False)
         )
         next_update, next_message = channel_update(
             text=CN_TEXT, message_id=4270, date=now, edit_date=now
@@ -3671,14 +3550,17 @@ def test_channel_reply_index_enforces_stable_capacity_for_entries_and_sentinels(
     assert index.get(2, 1, now=0.0) == 201
     assert index.get(3, 1, now=0.0) == 301
 
+    # A known reply cannot also be marked as never sent.
     index.remember_observed_without_reply(2, 1, now=0.0)
+    assert not index.was_observed_without_reply(2, 1, now=0.0)
+    index.remember_observed_without_reply(2, 2, now=0.0)
     index.remember_observed_without_reply(1, 2, now=0.0)
-    index.remember_observed_without_reply(3, 1, now=0.0)
+    index.remember_observed_without_reply(3, 2, now=0.0)
 
     assert index.observed_count(now=0.0) == 2
     assert index.was_observed_without_reply(1, 2, now=0.0) is False
-    assert index.was_observed_without_reply(2, 1, now=0.0) is True
-    assert index.was_observed_without_reply(3, 1, now=0.0) is True
+    assert index.was_observed_without_reply(2, 2, now=0.0) is True
+    assert index.was_observed_without_reply(3, 2, now=0.0) is True
 
 
 def test_channel_reply_index_observed_sentinels_persist_trim_and_load_legacy(
@@ -3690,7 +3572,7 @@ def test_channel_reply_index_observed_sentinels_persist_trim_and_load_legacy(
     path.write_text(json.dumps({"version": 1, "entries": []}), encoding="utf-8")
     index = ChannelReplyIndex(
         ttl_seconds=60.0,
-        storage_path=path,
+        queue=ChannelTaskQueue(storage_path=path.with_suffix(".db"), persist_tasks=False),
         clock=lambda: now,
         max_entries=2,
     )
@@ -3699,33 +3581,13 @@ def test_channel_reply_index_observed_sentinels_persist_trim_and_load_legacy(
     index.remember_observed_without_reply(-2001, 4001)
     index.remember_observed_without_reply(-2001, 4002)
     index.remember_observed_without_reply(-2001, 4003)
-    persisted = json.loads(path.read_text(encoding="utf-8"))
-    # Capped like the reply entries, oldest first, so the file cannot grow forever.
-    assert {row["message_id"] for row in persisted["observed"]} == {4002, 4003}
-
-    # Re-observing an unexpired post changes nothing, so it does not rewrite:
-    # even with the clock advanced, the stored expiry is not refreshed.
-    before = path.read_text(encoding="utf-8")
-    writes = []
-    original_write = index._write_payload
-
-    def counting_write(payload):
-        writes.append(payload)
-        original_write(payload)
-
-    index._write_payload = counting_write
+    assert index.observed_count() == 2
+    assert not index.was_observed_without_reply(-2001, 4001)
     now = 1010.0
     index.remember_observed_without_reply(-2001, 4002)
-    assert writes == []
-    assert path.read_text(encoding="utf-8") == before
-    assert [row["expires_at"] for row in json.loads(before)["observed"]] == [
-        1060.0,
-        1060.0,
-    ]
-
     now = 1060.0
     reloaded = ChannelReplyIndex(
-        ttl_seconds=60.0, storage_path=path, clock=lambda: now
+        ttl_seconds=60.0, queue=ChannelTaskQueue(storage_path=path.with_suffix(".db"), persist_tasks=False), clock=lambda: now
     )
     assert reloaded.observed_count() == 0
 
@@ -3748,7 +3610,7 @@ def test_channel_reply_index_trims_loaded_state_and_persists_survivors(tmp_path)
 
     index = ChannelReplyIndex(
         ttl_seconds=60.0,
-        storage_path=path,
+        queue=ChannelTaskQueue(storage_path=path.with_suffix(".db"), persist_tasks=False),
         clock=lambda: 1000.0,
         max_entries=2,
     )
@@ -3757,8 +3619,9 @@ def test_channel_reply_index_trims_loaded_state_and_persists_survivors(tmp_path)
     assert index.get_many(1, 1) == ()
     assert index.get_many(2, 1) == (102,)
     assert index.get_many(3, 1) == (103,)
-    persisted = json.loads(path.read_text(encoding="utf-8"))
-    assert {row["chat_id"] for row in persisted["entries"]} == {2, 3}
+    reopened = ChannelReplyIndex(queue=ChannelTaskQueue(storage_path=path.with_suffix(".db")), clock=lambda: 1000.0)
+    assert reopened.entry_count() == 2
+    assert reopened.get_many(1, 1) == ()
 
 
 def test_channel_reply_index_active_edit_eviction_fails_closed_and_cleans_lock():
@@ -3786,16 +3649,16 @@ def test_channel_reply_index_persists_and_loads_with_wall_clock_ttl(tmp_path):
         return now
 
     path = tmp_path / "channel_replies.json"
-    index = ChannelReplyIndex(ttl_seconds=60.0, storage_path=path, clock=clock)
+    index = ChannelReplyIndex(ttl_seconds=60.0, queue=ChannelTaskQueue(storage_path=path.with_suffix(".db"), persist_tasks=False), clock=clock)
     index.remember_many(-2001, 4001, (5001, 5002))
 
-    reloaded = ChannelReplyIndex(ttl_seconds=60.0, storage_path=path, clock=clock)
+    reloaded = ChannelReplyIndex(ttl_seconds=60.0, queue=ChannelTaskQueue(storage_path=path.with_suffix(".db"), persist_tasks=False), clock=clock)
     assert reloaded.get_many(-2001, 4001) == (5001, 5002)
 
     now = 1060.0
     assert reloaded.get_many(-2001, 4001) == ()
 
-    expired = ChannelReplyIndex(ttl_seconds=60.0, storage_path=path, clock=clock)
+    expired = ChannelReplyIndex(ttl_seconds=60.0, queue=ChannelTaskQueue(storage_path=path.with_suffix(".db"), persist_tasks=False), clock=clock)
     assert expired.get_many(-2001, 4001) == ()
 
 
@@ -3806,143 +3669,13 @@ def test_channel_reply_index_expired_read_does_not_rewrite_storage(tmp_path):
         return now
 
     path = tmp_path / "channel_replies.json"
-    index = ChannelReplyIndex(ttl_seconds=60.0, storage_path=path, clock=clock)
+    index = ChannelReplyIndex(ttl_seconds=60.0, queue=ChannelTaskQueue(storage_path=path.with_suffix(".db"), persist_tasks=False), clock=clock)
     index.remember_many(-2001, 4001, (5001,))
-    persisted = path.read_text(encoding="utf-8")
+    persisted = path.with_suffix(".db").read_bytes()
 
     now = 1060.0
     assert index.get_many(-2001, 4001) == ()
-    assert path.read_text(encoding="utf-8") == persisted
-
-
-@pytest.mark.parametrize("contents", [b"{not json", b"\xff", b"\xf0\x9f\x8c"])
-def test_channel_reply_index_ignores_corrupt_persistence_file(tmp_path, caplog, contents):
-    path = tmp_path / "channel_replies.json"
-    path.write_bytes(contents)
-
-    with caplog.at_level(logging.WARNING):
-        index = ChannelReplyIndex(ttl_seconds=60.0, storage_path=path)
-
-    assert index.entry_count() == 0
-    assert index.persistence_enabled() is True
-    assert index.load_failure_count() == 1
-    assert index.last_load_succeeded() is False
-    assert "channel reply index unreadable" in caplog.text
-    assert str(tmp_path) not in caplog.text
-    assert "-2001" not in caplog.text
-    assert "JSONDecodeError" not in caplog.text
-    assert "Expecting" not in caplog.text
-    assert path.read_bytes() == contents
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        "[]",
-        '{"entries": {}}',
-    ],
-)
-def test_channel_reply_index_counts_malformed_persistence_payload(
-    tmp_path, caplog, payload
-):
-    path = tmp_path / "channel_replies.json"
-    path.write_text(payload, encoding="utf-8")
-
-    with caplog.at_level(logging.WARNING):
-        index = ChannelReplyIndex(ttl_seconds=60.0, storage_path=path)
-
-    assert index.entry_count() == 0
-    assert index.persistence_enabled() is True
-    assert index.load_failure_count() == 1
-    assert index.last_load_succeeded() is False
-    assert "channel reply index unreadable" in caplog.text
-    assert str(tmp_path) not in caplog.text
-    assert "entries" not in caplog.text
-
-
-@pytest.mark.parametrize(
-    "malformed_row",
-    [
-        [],
-        {"chat_id": -2001, "message_id": 4002, "expires_at": 1100.0},
-        {
-            "chat_id": -2001,
-            "message_id": 4002,
-            "expires_at": 1100.0,
-            "reply_message_ids": None,
-        },
-        {
-            "chat_id": -2001,
-            "message_id": 4002,
-            "expires_at": 1100.0,
-            "reply_message_ids": [],
-        },
-    ],
-)
-def test_channel_reply_index_counts_partially_malformed_rows(
-    tmp_path, caplog, malformed_row
-):
-    path = tmp_path / "channel_replies.json"
-    payload = {
-        "version": 1,
-        "entries": [
-            {
-                "chat_id": -2001,
-                "message_id": 4001,
-                "expires_at": 1100.0,
-                "reply_message_ids": [5001, 5002],
-            },
-            malformed_row,
-        ],
-    }
-    path.write_text(json.dumps(payload), encoding="utf-8")
-
-    with caplog.at_level(logging.WARNING):
-        index = ChannelReplyIndex(
-            ttl_seconds=60.0, storage_path=path, clock=lambda: 1000.0
-        )
-
-    assert index.get_many(-2001, 4001) == (5001, 5002)
-    assert index.load_failure_count() == 1
-    assert index.last_load_succeeded() is False
-    assert "channel reply index contained malformed rows" in caplog.text
-    assert str(tmp_path) not in caplog.text
-    assert "-2001" not in caplog.text
-    assert "4002" not in caplog.text
-    assert "reply_message_ids" not in caplog.text
-
-
-def test_channel_reply_index_counts_unreadable_persistence_path(tmp_path, caplog):
-    path = tmp_path / "channel_replies.json"
-    path.mkdir()
-
-    with caplog.at_level(logging.WARNING):
-        index = ChannelReplyIndex(ttl_seconds=60.0, storage_path=path)
-
-    assert index.entry_count() == 0
-    assert index.persistence_enabled() is True
-    assert index.load_failure_count() == 1
-    assert index.last_load_succeeded() is False
-    assert "channel reply index unreadable" in caplog.text
-    assert str(tmp_path) not in caplog.text
-    assert "IsADirectoryError" not in caplog.text
-
-
-def test_channel_reply_index_save_failure_does_not_block_memory(tmp_path, caplog):
-    blocked_parent = tmp_path / "not-a-directory"
-    blocked_parent.write_text("x", encoding="utf-8")
-    path = blocked_parent / "channel_replies.json"
-    index = ChannelReplyIndex(ttl_seconds=60.0, storage_path=path)
-
-    with caplog.at_level(logging.WARNING):
-        index.remember_many(-2001, 4001, (5001,))
-
-    assert index.get_many(-2001, 4001) == (5001,)
-    assert index.persistence_enabled() is True
-    assert index.save_failure_count() == 1
-    assert index.last_save_succeeded() is False
-    assert "channel reply index save failed" in caplog.text
-    assert "-2001" not in caplog.text
+    assert path.with_suffix(".db").read_bytes() == persisted
 
 
 def test_channel_full_wrapper_post_returns_early_without_reserving_llm_budget(
@@ -4098,6 +3831,7 @@ def _make_http_channel_context(
         ttl_seconds=3600.0,
         post_max_age_seconds=float(cfg.channel_max_age_seconds),
     )
+    ctx.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(queue=ctx.application.bot_data[CHANNEL_QUEUE_KEY])
     return ctx, backend
 
 
@@ -5267,6 +5001,7 @@ def test_t2_direct_cancel_during_delivering_records_unknown_before_finally(
         queue = ChannelTaskQueue(post_max_age_seconds=86400.0)
         ctx = make_context(sample_db)
         ctx.application.bot_data[CHANNEL_QUEUE_KEY] = queue
+        ctx.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(queue=queue)
         now = datetime.now(timezone.utc)
         msg = _HangingReplyMessage(message_id=8200, text=CN_TEXT, date=now)
         upd = SimpleNamespace(
@@ -5325,6 +5060,7 @@ def test_t2_unified_pre_send_hook_enforces_lease_and_delete_gate(
     ctx = make_context(sample_db, bot=bot)
     ctx.application.bot = bot
     ctx.application.bot_data[CHANNEL_QUEUE_KEY] = queue
+    ctx.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(queue=queue)
     task = queue.enqueue(
         chat_id=-2001,
         message_id=8210,
@@ -5361,6 +5097,7 @@ def test_t2_unified_pre_send_hook_enforces_lease_and_delete_gate(
         -2001, 8299, reason="TimedOut", message_date_ts=now[0], now=now[0]
     )
     ctx.application.bot_data[CHANNEL_QUEUE_KEY] = cap_queue
+    ctx.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(queue=cap_queue)
     msg_del = FakeMessage(message_id=8211, text=CN_TEXT, date=datetime.now(timezone.utc))
     failed_ids = asyncio.run(
         _delete_reply_chunks(
@@ -5399,6 +5136,7 @@ def test_t2_stale_chunk_delete_timeout_marks_delivery_unknown_not_delivered(
     ctx1 = make_context(sample_db, bot=bot1)
     ctx1.application.bot = bot1
     ctx1.application.bot_data[CHANNEL_QUEUE_KEY] = queue1
+    ctx1.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(queue=queue1)
 
     orig_upd, orig_msg = channel_update(text=CN_TEXT, message_id=8301)
     assert asyncio.run(_handle_channel_post(orig_upd, ctx1)).kind == "delivered"
@@ -5422,6 +5160,7 @@ def test_t2_stale_chunk_delete_timeout_marks_delivery_unknown_not_delivered(
     ctx_q = make_context(sample_db, bot=bot_q)
     ctx_q.application.bot = bot_q
     ctx_q.application.bot_data[CHANNEL_QUEUE_KEY] = queue_q
+    ctx_q.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(queue=queue_q)
     ctx_q.application.bot_data[CHANNEL_REPLY_INDEX_KEY].remember_many(
         -2001, 8305, (9305, 9306), complete=True, expected_chunks=2
     )
@@ -5451,6 +5190,7 @@ def test_t2_stale_chunk_delete_timeout_marks_delivery_unknown_not_delivered(
     queue2 = ChannelTaskQueue(post_max_age_seconds=86400.0)
     ctx2 = make_context(sample_db, bot=bot2)
     ctx2.application.bot_data[CHANNEL_QUEUE_KEY] = queue2
+    ctx2.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(queue=queue2)
     orig_upd2, _ = channel_update(text=CN_TEXT, message_id=8302)
     assert asyncio.run(_handle_channel_post(orig_upd2, ctx2)).kind == "delivered"
     edit_upd2, _ = channel_update(
@@ -5520,7 +5260,7 @@ def test_skip_reason_is_still_in_status_after_restart(sample_db, tmp_path):
     def started():
         context = make_context(sample_db)
         context.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(
-            storage_path=path
+            queue=ChannelTaskQueue(storage_path=path.with_suffix(".db"), persist_tasks=False)
         )
         return context
 
@@ -5528,7 +5268,6 @@ def test_skip_reason_is_still_in_status_after_restart(sample_db, tmp_path):
         context = started()
         update, _message = channel_update(text="！！！", date=datetime.now(timezone.utc))
         await channel_post_handler(update, context)
-        await context.application.bot_data[CHANNEL_REPLY_INDEX_KEY].aflush()
         command, message = command_update()
         await status_command(command, started())
         return "".join(reply[0] for reply in message.replies)
@@ -5543,7 +5282,7 @@ def test_skip_reason_is_still_in_status_after_restart(sample_db, tmp_path):
 def test_missed_post_record_holds_no_text_or_ids(sample_db, tmp_path):
     path = tmp_path / "channel_replies.json"
     context = make_context(sample_db)
-    index = ChannelReplyIndex(storage_path=path)
+    index = ChannelReplyIndex(queue=ChannelTaskQueue(storage_path=path.with_suffix(".db"), persist_tasks=False))
     context.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = index
     update, _message = channel_update(
         text="好 https://example.com/post",
@@ -5553,11 +5292,10 @@ def test_missed_post_record_holds_no_text_or_ids(sample_db, tmp_path):
 
     async def run() -> None:
         await channel_post_handler(update, context)
-        await index.aflush()
 
     asyncio.run(run())
 
-    [row] = json.loads(path.read_text(encoding="utf-8"))["missed_posts"]
+    [row] = ChannelReplyIndex(queue=ChannelTaskQueue(storage_path=path.with_suffix(".db"))).missed_posts()
     assert set(row) == {"at", "outcome", "reason", "length", "edit", "media"}
     stored = json.dumps(row, ensure_ascii=False)
     for private in ("好", "example.com", "987654", "-2001"):
@@ -5574,7 +5312,7 @@ def test_post_rate_limited_by_core_waits_retry_after_and_is_delivered_once(sampl
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/meta":
-            return httpx.Response(200, json={"llm_configured": True})
+            return httpx.Response(200, json={"service_version": "1.0.0", "api_version": "v1", "llm_configured": True})
         if request.url.path == "/v1/capabilities":
             return httpx.Response(200, json={"capabilities": []})
         if request.url.path == "/v1/terms":
@@ -5641,7 +5379,7 @@ def test_document_retry_replays_only_the_checked_prefix(sample_db, failure):
 
     def handler(request):
         if request.url.path == "/v1/meta":
-            return httpx.Response(200, json={"llm_configured": True})
+            return httpx.Response(200, json={"service_version": "1.0.0", "api_version": "v1", "llm_configured": True})
         if request.url.path == "/v1/capabilities":
             return httpx.Response(200, json={"capabilities": ["document-translation-v1"]})
         assert request.url.path == "/v1/documents/translations"
@@ -5724,7 +5462,7 @@ def test_document_time_limit_before_first_segment_is_retried_and_delivered_once(
 
     def handler(request):
         if request.url.path == "/v1/meta":
-            return httpx.Response(200, json={"llm_configured": True})
+            return httpx.Response(200, json={"service_version": "1.0.0", "api_version": "v1", "llm_configured": True})
         if request.url.path == "/v1/capabilities":
             return httpx.Response(200, json={"capabilities": ["document-translation-v1"]})
         assert request.url.path == "/v1/documents/translations"
@@ -5765,7 +5503,9 @@ def test_unsupported_document_waits_until_edit_removes_translatable_text(sample_
 
     def handler(request):
         assert request.method == "GET"
-        return httpx.Response(200, json={"capabilities": [], "llm_configured": True})
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={"capabilities": []})
+        return httpx.Response(200, json={"service_version": "1.0.0", "api_version": "v1", "llm_configured": True})
 
     async def run():
         queue = ChannelTaskQueue()
@@ -5811,6 +5551,7 @@ def test_yielded_edit_replaces_rate_limited_update(monkeypatch, sample_db):
         max_active=1, max_pending=1, llm_calls_per_minute=4, clock=lambda: clock[0]
     )
     queue = data[CHANNEL_QUEUE_KEY] = ChannelTaskQueue(base_backoff_seconds=0)
+    data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(queue=queue)
     now = datetime.now(timezone.utc)
 
     async def replay(task):
@@ -5847,7 +5588,7 @@ def test_plain_document_fallback_keeps_visible_url_and_ampersand(sample_db):
 
     def handler(request):
         if request.url.path == "/v1/meta":
-            return httpx.Response(200, json={"llm_configured": True})
+            return httpx.Response(200, json={"service_version": "1.0.0", "api_version": "v1", "llm_configured": True})
         if request.url.path == "/v1/capabilities":
             return httpx.Response(200, json={"capabilities": ["document-translation-v1"]})
         if request.url.path == "/v1/terms":

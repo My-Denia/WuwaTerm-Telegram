@@ -19,7 +19,9 @@ import asyncio
 from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
+import hashlib
 import json
 import logging
 import math
@@ -30,18 +32,18 @@ import stat
 import struct
 import sys
 import time
-from typing import TYPE_CHECKING, Awaitable, Callable, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, Coroutine, TypeVar, cast
 
+from .state_validation import LegacyReplies, LegacySettings
 from .redaction import redact_id, safe_error_type
 from .state_files import staged_text, sync_parent
 
 if TYPE_CHECKING:
-    from .channel_reply_index import ChannelReplyIndex
     from .document import Document
 
 
 LOGGER = logging.getLogger(__name__)
-QUEUE_SCHEMA_VERSION = 1
+QUEUE_SCHEMA_VERSION = 2
 DEFAULT_QUEUE_MAX_SIZE = 128
 DEFAULT_QUEUE_TTL_SECONDS = 3600.0
 DEFAULT_QUEUE_MAX_ATTEMPTS = 5
@@ -71,7 +73,7 @@ _ORPHAN_SUPERSEDES = (
     "AND a.message_id=s.message_id AND a.slot='active')"
 )
 
-_SCHEMA_SQL = """
+_TASK_SQL = """
 CREATE TABLE IF NOT EXISTS queue_tasks (
     chat_id INTEGER NOT NULL,
     message_id INTEGER NOT NULL,
@@ -121,9 +123,29 @@ CREATE TABLE IF NOT EXISTS delivery_records (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS idx_delivery_records_state_expires
     ON delivery_records (state, expires_at);
+"""
+
+_SCHEMA_SQL = _TASK_SQL + """
 CREATE TABLE IF NOT EXISTS queue_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
+) STRICT;
+"""
+
+_STATE_SQL = """
+CREATE TABLE reply_index (
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    expires_at REAL NOT NULL,
+    reply_ids TEXT,
+    expected_chunks INTEGER CHECK(expected_chunks > 0),
+    PRIMARY KEY(chat_id, message_id)
+) STRICT;
+CREATE INDEX reply_expiry ON reply_index(expires_at, chat_id, message_id);
+CREATE TABLE chat_settings (
+    chat_id INTEGER PRIMARY KEY,
+    public INTEGER NOT NULL DEFAULT 0 CHECK(public IN (0,1)),
+    allowed INTEGER NOT NULL DEFAULT 0 CHECK(allowed IN (0,1))
 ) STRICT;
 """
 
@@ -378,7 +400,7 @@ class TaskExecutionOutcome:
     retry_after_seconds: float = 0.0  # least wait before a retry
 
 
-TaskExecutor = Callable[[ChannelTask], Awaitable[TaskExecutionOutcome]]
+TaskExecutor = Callable[[ChannelTask], Coroutine[Any, Any, TaskExecutionOutcome]]
 
 
 def _is_older_or_same_version(incoming: int | None, existing: int | None) -> bool:
@@ -400,6 +422,9 @@ def _row_to_delivery(row: sqlite3.Row) -> DeliveryRecord:
 
 
 def _upsert_delivery(conn: sqlite3.Connection, rec: DeliveryRecord) -> None:
+    # No observed-without-reply sentinel may survive a possible send.
+    conn.execute("DELETE FROM reply_index WHERE chat_id=? AND message_id=? AND reply_ids IS NULL",
+                 rec.post_key)
     conn.execute(_UPSERT_DELIVERY_SQL, vars(rec))
 
 
@@ -439,7 +464,9 @@ class ChannelTaskQueue:
         unknown_max_size: int = DEFAULT_DELIVERY_UNKNOWN_MAX_SIZE,
         shutdown_delivery_grace_seconds: float = DEFAULT_SHUTDOWN_DELIVERY_GRACE_SECONDS,
         storage_path: str | Path | None = None,
-        reply_index: ChannelReplyIndex | None = None,
+        legacy_replies: Path | None = None,
+        legacy_settings: Path | None = None,
+        persist_tasks: bool = True,
         clock: Callable[[], float] = time.time,
     ) -> None:
         if max_size < 1:
@@ -482,7 +509,13 @@ class ChannelTaskQueue:
                 self.storage_path = raw_path
                 self._legacy_json_path = raw_path.with_suffix(".json")
 
-        self._reply_index = reply_index
+        self._persist_tasks = persist_tasks
+        self._legacy_state: dict[str, Path] = {}
+        if self.storage_path:
+            self._legacy_state = {
+                "replies": legacy_replies or self.storage_path.with_name("channel_replies.json"),
+                "settings": legacy_settings or self.storage_path.with_name("chat_settings.json"),
+            }
         self._clock = clock
         self._conn: sqlite3.Connection | None = None
         self._live_tasks: dict[int, ChannelTask] = {}
@@ -492,7 +525,7 @@ class ChannelTaskQueue:
         self._persist_failures = 0
         self._last_persist_ok: bool | None = None
         self._load_error: str | None = None
-        self._corrupt_source: str | None = None  # "db" | "legacy_json"
+        self._corrupt_source: str | None = None
         self._next_lease_id = 0
         self._next_task_seq = 0
         self._wakeup = asyncio.Event()
@@ -512,7 +545,7 @@ class ChannelTaskQueue:
     # ------------------------------------------------------------------
 
     def persistence_enabled(self) -> bool:
-        return self.storage_path is not None
+        return self.storage_path is not None and self._persist_tasks
 
     def is_persistence_corrupt(self) -> bool:
         return self._load_error is not None
@@ -561,12 +594,13 @@ class ChannelTaskQueue:
             if not is_new:
                 if [result for result, in conn.execute("PRAGMA integrity_check")] != ["ok"]:
                     raise sqlite3.DatabaseError("integrity_check failed")
-                if conn.execute("PRAGMA user_version").fetchone()[0] != QUEUE_SCHEMA_VERSION:
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                if version not in (1, QUEUE_SCHEMA_VERSION):
                     raise ValueError("unsupported queue schema version")
                 # Check column order and primary keys without duplicating the schema
                 # or treating SQL whitespace differences as database corruption.
                 with closing(sqlite3.connect(":memory:")) as expected:
-                    expected.executescript(_SCHEMA_SQL)
+                    expected.executescript(_SCHEMA_SQL + (_STATE_SQL if version == QUEUE_SCHEMA_VERSION else ""))
                     tables = {r["name"] for r in conn.execute("PRAGMA main.table_list") if r["strict"]}
                     for name, in expected.execute("SELECT name FROM sqlite_schema WHERE type='table'"):
                         query = f"PRAGMA main.table_xinfo({name})"
@@ -578,15 +612,89 @@ class ChannelTaskQueue:
                 if conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
                     raise sqlite3.DatabaseError("journal mode change failed")
             if is_new:
-                conn.executescript(_SCHEMA_SQL)
-                conn.execute(f"PRAGMA user_version = {QUEUE_SCHEMA_VERSION}")
+                conn.executescript("BEGIN IMMEDIATE;" + _SCHEMA_SQL + "PRAGMA user_version=1; COMMIT;")
+                version = 1
+            if version == 1 or any(path.exists() for path in self._legacy_state.values()):
+                # A malformed input must never make a valid queue eligible for reset.
+                self._corrupt_source = "state_import"
+                with conn:
+                    conn.executescript("BEGIN IMMEDIATE;" + (_STATE_SQL if version == 1 else ""))
+                    for kind, path in self._legacy_state.items():
+                        if conn.execute("SELECT 1 FROM queue_meta WHERE key=?", (kind,)).fetchone():
+                            continue
+                        try:
+                            source = path.read_bytes()
+                        except FileNotFoundError:
+                            continue
+                        self._import_state(conn, kind, source)
+                        conn.execute("INSERT INTO queue_meta VALUES (?, ?)",
+                                     (kind, hashlib.sha256(source).hexdigest()))
+                    if version == 1:
+                        self._finish_legacy_originals(conn)
+                        conn.execute(f"PRAGMA user_version={QUEUE_SCHEMA_VERSION}")
+                self._corrupt_source = None
+            if not self._persist_tasks:
+                # Shadow only the two opt-in tables. No post body may spill to disk.
+                conn.execute("PRAGMA temp_store=MEMORY")
+                conn.executescript(_TASK_SQL.replace("CREATE TABLE", "CREATE TEMP TABLE"))
             return conn
         except Exception:
             conn.close()
             raise
 
+    def _finish_legacy_originals(self, conn: sqlite3.Connection) -> None:
+        # Only v1 could commit all original chunks separately from the gate.
+        # An old reply never proves an edit, or an unknown delivery, succeeded.
+        conn.execute(
+            "DELETE FROM delivery_records AS d WHERE state='delivering' AND is_edit=0 "
+            "AND EXISTS (SELECT 1 FROM reply_index AS r WHERE r.chat_id=d.chat_id "
+            "AND r.message_id=d.message_id AND r.expires_at>? AND r.reply_ids IS NOT NULL "
+            "AND r.expected_chunks IS NULL "
+            "AND json_array_length(r.reply_ids)>=coalesce(d.expected_chunks, 1))",
+            (self._clock(),),
+        )
+
+    @staticmethod
+    def _import_state(conn: sqlite3.Connection, kind: str, source: bytes) -> None:
+        if kind == "settings":
+            settings = LegacySettings.model_validate_json(source)
+            allowed = set(settings.allowed)
+            conn.executemany(
+                "INSERT INTO chat_settings VALUES (?, ?, ?)",
+                ((cid, settings.public.get(cid, False), cid in allowed)
+                 for cid in settings.public.keys() | allowed),
+            )
+            return
+        replies = LegacyReplies.model_validate_json(source)
+        conn.executemany(
+            "INSERT INTO reply_index VALUES (?, ?, ?, ?, ?)",
+            ((r.chat_id, r.message_id, r.expires_at, json.dumps(r.reply_message_ids),
+              r.expected_chunks if (r.expected_chunks or 0) > len(r.reply_message_ids) else None)
+             for r in replies.entries),
+        )
+        conn.executemany(
+            "INSERT INTO reply_index VALUES (?, ?, ?, NULL, NULL) ON CONFLICT DO NOTHING",
+            ((r.chat_id, r.message_id, r.expires_at) for r in replies.observed),
+        )
+        diagnostics = replies.model_dump(include={"last_channel_update", "missed_posts"})
+        conn.execute(
+            "INSERT OR IGNORE INTO queue_meta VALUES ('diagnostics', ?)",
+            (json.dumps(diagnostics, default=datetime.isoformat),),
+        )
+
+    def _archive_state(self, conn: sqlite3.Connection) -> None:
+        for kind, path in self._legacy_state.items():
+            marker = conn.execute("SELECT value FROM queue_meta WHERE key=?", (kind,)).fetchone()
+            if marker and path.exists():
+                # Never archive a newer file restored after the import committed.
+                if hashlib.sha256(path.read_bytes()).hexdigest() == marker[0]:
+                    self._archive_migrated_legacy_json(path)
+                    if self._load_error:
+                        return
+
     def _open_and_recover(self) -> None:
-        db_path, legacy = self.storage_path, self._legacy_json_path
+        db_path = self.storage_path
+        legacy = self._legacy_json_path if self._persist_tasks else None
         if db_path is None:
             self._conn = self._connect_and_configure(":memory:", is_new=True)
             return
@@ -612,6 +720,13 @@ class ChannelTaskQueue:
                 if parsed is None:
                     return
             self._conn = conn = self._connect_and_configure(db_path, is_new=not exists)
+            self._corrupt_source = "state_import"
+            self._archive_state(conn)
+            if self._load_error:
+                return
+            self._corrupt_source = None
+            if not self._persist_tasks:
+                return
             if legacy is not None:
                 if conn.execute("SELECT 1 FROM queue_meta WHERE key=? AND value='1'",
                                 (_LEGACY_MIGRATED_META_KEY,)).fetchone():
@@ -627,7 +742,7 @@ class ChannelTaskQueue:
                     return
             if exists:
                 self._recover_open_db()
-        except (OSError, sqlite3.Error, ValueError) as exc:
+        except (OSError, sqlite3.Error, ValueError, OverflowError) as exc:
             code = "persistence_corrupt_db"
             if isinstance(exc, PermissionError):
                 code = "persistence_insecure_permissions"
@@ -635,7 +750,9 @@ class ChannelTaskQueue:
                 code = "persistence_unreadable"
             elif isinstance(exc, ValueError):
                 code = "persistence_invalid_schema"
-            self._lock_corrupt_persistence(code, safe_error_type(exc), source="db")
+            if self._corrupt_source == "state_import":
+                code = "legacy_state_import_failed"
+            self._lock_corrupt_persistence(code, safe_error_type(exc), source=self._corrupt_source or "db")
 
     def _read_and_validate_legacy_json(
         self, legacy_path: Path
@@ -651,7 +768,7 @@ class ChannelTaskQueue:
             return None
 
         raw_ver = raw.get("version") if isinstance(raw, dict) else None
-        if not isinstance(raw, dict) or type(raw_ver) is not int or raw_ver != QUEUE_SCHEMA_VERSION:
+        if not isinstance(raw, dict) or type(raw_ver) is not int or raw_ver != 1:
             self._lock_corrupt_persistence("persistence_invalid_schema", "bad_version", source="legacy_json")
             return None
         sections = {}
@@ -686,6 +803,7 @@ class ChannelTaskQueue:
 
         def _tx(conn: sqlite3.Connection) -> None:
             conn.executemany(_UPSERT_DELIVERY_SQL, (item | {"lease_id": None} for item in deliveries))
+            self._finish_legacy_originals(conn)
             for slot, rows in (("active", tasks), ("supersede", supersedes)):
                 dedup: dict[tuple[int, int], dict] = {}
                 for item in rows:
@@ -711,12 +829,13 @@ class ChannelTaskQueue:
         self._archive_migrated_legacy_json(legacy_path)
 
     def _archive_migrated_legacy_json(self, legacy_path: Path) -> None:
+        source = self._corrupt_source or "legacy_json"
         # Enforce 0600 on source BEFORE renaming so a failed chmod never leaves a readable backup.
         try:
             _enforce_mode_0600(legacy_path)
         except OSError as exc:
             self._lock_corrupt_persistence(
-                "persistence_insecure_permissions", safe_error_type(exc), source="legacy_json"
+                "persistence_insecure_permissions", safe_error_type(exc), source=source
             )
             return
 
@@ -736,7 +855,7 @@ class ChannelTaskQueue:
             except OSError:
                 pass
             self._lock_corrupt_persistence(
-                "persistence_insecure_permissions", safe_error_type(exc), source="legacy_json"
+                "persistence_insecure_permissions", safe_error_type(exc), source=source
             )
             return
         LOGGER.info("channel_queue migrated legacy JSON state into SQLite")
@@ -755,10 +874,6 @@ class ChannelTaskQueue:
                     eff_exp = min(eff_exp, rec.message_date_ts + self.post_max_age_seconds)
                 if eff_exp <= now:
                     conn.execute("DELETE FROM delivery_records WHERE chat_id=? AND message_id=?", rec.post_key)
-                    continue
-                if self._reply_index_proves_complete(rec, now):
-                    conn.execute("DELETE FROM delivery_records WHERE chat_id=? AND message_id=?", rec.post_key)
-                    deltas["completed"] += 1
                     continue
                 active_deliveries.add(rec.post_key)
                 if rec.state == ChannelTaskState.DELIVERING:
@@ -835,6 +950,8 @@ class ChannelTaskQueue:
         if self._load_error is None or self.storage_path is None:
             return False, "not_corrupt"
 
+        if self._corrupt_source == "state_import":
+            return False, "repair_legacy_state_and_restart"
         prev_error, prev_source = self._load_error, self._corrupt_source
         self._close_conn_only()
         candidates = (
@@ -870,8 +987,8 @@ class ChannelTaskQueue:
         self._load_error = None
         self._corrupt_source = None
         try:
-            self._conn = self._connect_and_configure(self.storage_path, is_new=True)
-        except (OSError, sqlite3.Error):
+            self._conn = self._connect_and_configure(self.storage_path, is_new=not self.storage_path.exists())
+        except (OSError, sqlite3.Error, ValueError, OverflowError):
             _restore()
             self._load_error, self._corrupt_source = prev_error, prev_source
             return False, "persist_failed"
@@ -917,7 +1034,7 @@ class ChannelTaskQueue:
             self._unpersisted_unknowns.clear()
             self._wipe_handles(wiped)
             self._signal_wakeup()
-        if self.storage_path is not None:
+        if self.persistence_enabled():
             self._last_persist_ok = True
         return True, result
 
@@ -982,14 +1099,16 @@ class ChannelTaskQueue:
         horizon = self.post_max_age_seconds or self.ttl_seconds
         return (message_date_ts if message_date_ts is not None else now) + horizon
 
-    def _reply_index_proves_complete(self, rec: DeliveryRecord, now: float) -> bool:
-        index = self._reply_index
-        if rec.is_edit or index is None:
-            return False
-        replies = index.get_many(*rec.post_key, now=now)
-        if not replies or index.is_partial_delivery(*rec.post_key, now=now):
-            return False
-        return rec.expected_chunks is None or len(replies) >= rec.expected_chunks
+    def read_state(self, query: str, params: tuple = ()) -> list[sqlite3.Row]:
+        if self._conn is None:
+            return []
+        return self._conn.execute(query, params).fetchall()
+
+    def write_state(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
+        ok, result = self._write_tx(fn)
+        if not ok:
+            raise OSError("state transaction failed")
+        return cast(_T, result)
 
     # ------------------------------------------------------------------
     # Delivery records & write-ahead gate
@@ -1294,6 +1413,39 @@ class ChannelTaskQueue:
         self._signal_wakeup()
         return ok
 
+    def confirm_reply(
+        self, chat_id: int, message_id: int, lease_id: int | None, update_id: int | None,
+        save_reply: Callable[[sqlite3.Connection], None],
+    ) -> None:
+        """Commit final chunk IDs and retire only the matching delivery together."""
+        def save(conn: sqlite3.Connection) -> None:
+            if not conn.execute(
+                "SELECT 1 FROM delivery_records WHERE chat_id=? AND message_id=? "
+                "AND state='delivering' AND lease_id IS ? AND update_id IS ?",
+                (chat_id, message_id, lease_id, update_id),
+            ).fetchone():
+                raise sqlite3.DatabaseError("delivery superseded")
+            save_reply(conn)
+
+        if lease_id is not None:
+            self._settle_active(chat_id, message_id, terminal_state=ChannelTaskState.COMPLETED,
+                                reason="", now=None, lease_id=lease_id, save_reply=save)
+            return
+
+        def finish(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+            save(conn)
+            conn.execute("DELETE FROM delivery_records WHERE chat_id=? AND message_id=?",
+                         (chat_id, message_id))
+            return conn.execute(
+                "DELETE FROM queue_tasks WHERE chat_id=? AND message_id=? AND state='pending' "
+                "AND (? IS NULL OR update_id IS NULL OR update_id<=?) RETURNING rowid",
+                (chat_id, message_id, update_id, update_id),
+            ).fetchall()
+
+        rows = self.write_state(finish)
+        self._wipe_handles([(rid, ChannelTaskState.COMPLETED) for rid, in rows])
+        self._signal_wakeup()
+
     def finish_direct_delivery(
         self, chat_id: int, message_id: int, *, clear_unknown: bool = False, now: float | None = None
     ) -> None:
@@ -1585,6 +1737,7 @@ class ChannelTaskQueue:
     def _settle_active(
         self, chat_id: int, message_id: int, *, terminal_state: ChannelTaskState,
         reason: str, now: float | None, lease_id: int | None,
+        save_reply: Callable[[sqlite3.Connection], None] | None = None,
     ) -> None:
         if self._load_error is not None or self._conn is None:
             return
@@ -1600,7 +1753,11 @@ class ChannelTaskQueue:
                 (*key, lease_id, lease_id),
             ).fetchone()
             if active is None and lease_id is not None:
+                if save_reply:
+                    raise sqlite3.DatabaseError("lost delivery lease")
                 return None, False, False
+            if save_reply:
+                save_reply(conn)
             deleted = conn.execute(
                 "DELETE FROM delivery_records WHERE chat_id=? AND message_id=? "
                 "AND (? IS NULL OR lease_id IS NULL OR lease_id=?) AND (NOT ? OR state='delivering')",
@@ -1613,6 +1770,8 @@ class ChannelTaskQueue:
 
         ok, result = self._write_tx(_tx, now=now)
         if not ok or result is None:
+            if save_reply:
+                raise OSError("could not commit delivered reply")
             return
         active_info, wake, sup_expired = result
         count_key = terminal_state.value
@@ -2031,7 +2190,7 @@ class ChannelTaskQueue:
 def export_queue_to_legacy_json(db_path: str | Path, json_path: str | Path) -> None:
     """Export a SQLite queue DB back to v1 ``channel_queue.json`` for rollback."""
     src, dst = Path(db_path), Path(json_path)
-    conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{src.resolve().as_uri()}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
         def _fmt(row: sqlite3.Row) -> dict[str, object]:
@@ -2052,7 +2211,7 @@ def export_queue_to_legacy_json(db_path: str | Path, json_path: str | Path) -> N
     dst.parent.mkdir(parents=True, exist_ok=True)
     with staged_text(dst) as handle:
         json.dump(
-            {"version": QUEUE_SCHEMA_VERSION, "tasks": tasks, "supersede": supersede, "deliveries": deliveries},
+            {"version": 1, "tasks": tasks, "supersede": supersede, "deliveries": deliveries},
             handle, ensure_ascii=False, separators=(",", ":"),
         )
     if os.name == "posix":
@@ -2060,8 +2219,50 @@ def export_queue_to_legacy_json(db_path: str | Path, json_path: str | Path) -> N
     sync_parent(dst)
 
 
+def export_v1_state(source: Path, destination: Path) -> None:
+    """Create the complete v0.20.12 layout from one stopped SQLite snapshot."""
+    destination.mkdir(mode=0o700)
+    target = destination / "channel_queue.db"
+    os.close(os.open(target, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
+    with closing(sqlite3.connect(target)) as db:
+        with closing(sqlite3.connect(f"{source.resolve().as_uri()}?mode=ro", uri=True)) as src:
+            if src.execute("PRAGMA user_version").fetchone()[0] != QUEUE_SCHEMA_VERSION:
+                raise ValueError("expected a migrated database")
+            src.backup(db)
+        settings = db.execute("SELECT * FROM chat_settings ORDER BY chat_id").fetchall()
+        chats = {"public": {str(cid): bool(public) for cid, public, _ in settings},
+                 "allowed": [cid for cid, _, allowed in settings if allowed]}
+        trail = db.execute("SELECT value FROM queue_meta WHERE key='diagnostics'").fetchone()
+        replies = json.loads(trail[0]) if trail else {}
+        replies.update(version=1, entries=[], observed=[])
+        for cid, mid, expiry, ids, expected in db.execute("SELECT * FROM reply_index"):
+            row = {"chat_id": cid, "message_id": mid, "expires_at": expiry}
+            if ids is not None:
+                row["reply_message_ids"] = json.loads(ids)
+                if expected is not None:
+                    row["expected_chunks"] = expected
+            replies["observed" if ids is None else "entries"].append(row)
+        for name, payload in (("chat_settings.json", chats), ("channel_replies.json", replies)):
+            with staged_text(destination / name) as handle:
+                json.dump(payload, handle)
+        db.executescript("""
+            PRAGMA secure_delete=ON;
+            BEGIN IMMEDIATE;
+            DROP TABLE reply_index;
+            DROP TABLE chat_settings;
+            DELETE FROM queue_meta WHERE key IN ('replies', 'settings', 'diagnostics');
+            PRAGMA user_version=1;
+            COMMIT;
+        """)
+    sync_parent(target)
+    sync_parent(destination)
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "export-json":
         export_queue_to_legacy_json(sys.argv[2], sys.argv[3])
+    elif len(sys.argv) == 4 and sys.argv[1] == "export-v1":
+        export_v1_state(Path(sys.argv[2]), Path(sys.argv[3]))
     else:
-        raise SystemExit("Usage: python -m wuwaterm_telegram.channel_queue export-json <db_path> <json_path>")
+        raise SystemExit("Usage: python -m wuwaterm_telegram.channel_queue "
+                         "export-v1 <db_path> <new_directory> | export-json <db_path> <json_path>")

@@ -1,12 +1,8 @@
-"""Atomic publication shared by the three JSON stores and state migration."""
+"""Atomic publication for legacy queue export and upgrade archives."""
 from contextlib import contextmanager, suppress
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-
-
-def _flush_file(file) -> None:
-    file.flush()
 
 
 @contextmanager
@@ -18,7 +14,7 @@ def staged_text(path: Path):
     try:
         with file:
             yield file
-            _flush_file(file)
+            file.flush()
             os.fsync(file.fileno())
         os.replace(file.name, path)
     except BaseException:

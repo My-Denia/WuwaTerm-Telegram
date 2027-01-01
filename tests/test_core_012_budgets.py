@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 from wuwaterm.application import SentenceTranslator
+from wuwaterm_telegram.channel_queue import ChannelTaskQueue
 from wuwaterm_telegram.bot import (
     ADMIN_CACHE_KEY,
     CHANNEL_REPLY_INDEX_KEY,
@@ -20,7 +21,7 @@ from wuwaterm_telegram.bot import (
     RATE_LIMITER_KEY,
     REJECT_LIMITER_KEY,
     CORE_BACKEND_KEY,
-    AdminStatusCache,
+    admin_cache,
     BotConfig,
     ChannelReplyIndex,
     PerChatRateLimiter,
@@ -111,7 +112,7 @@ def _channel_context(
         owner_user_id=11,
         channel_llm_calls_per_minute=calls_per_minute,
     )
-    chat_settings = ChatSettings(sample_db.parent / "chat_settings.json")
+    chat_settings = ChatSettings(ChannelTaskQueue())
     chat_settings.allow(-2001)
     translator = SentenceTranslator(
         sample_db,
@@ -126,7 +127,7 @@ def _channel_context(
                 CONFIG_KEY: config,
                 RATE_LIMITER_KEY: PerChatRateLimiter(limit=config.rate_limit_per_minute),
                 REJECT_LIMITER_KEY: PerChatRateLimiter(limit=config.rate_limit_per_minute),
-                ADMIN_CACHE_KEY: AdminStatusCache(),
+                ADMIN_CACHE_KEY: admin_cache(),
                 CHANNEL_REPLY_INDEX_KEY: ChannelReplyIndex(
                     ttl_seconds=config.channel_max_age_seconds
                 ),

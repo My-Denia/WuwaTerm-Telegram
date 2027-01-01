@@ -242,6 +242,8 @@ import httpx, os
 os.environ["WUWATERM_POLL_HEALTH"] = "1"
 def respond(self, url, **kwargs):
     assert url in ("/v1/meta", "/v1/capabilities")
+    if url == "/v1/meta":
+        return httpx.Response(200, json={"service_version": "1.0.0", "api_version": "v1", "llm_configured": True})
     return httpx.Response(200, json={"capabilities": []})
 httpx.Client.get = respond
 poll_health.HEALTH_DIR=Path(sys.argv[1])

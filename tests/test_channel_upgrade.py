@@ -31,7 +31,7 @@ from wuwaterm_telegram.bot import (
     REJECT_LIMITER_KEY,
     CORE_BACKEND_KEY,
     TELEGRAM_TEXT_MESSAGE_LIMIT,
-    AdminStatusCache,
+    admin_cache,
     BotConfig,
     ChannelReplyIndex,
     PerChatRateLimiter,
@@ -283,15 +283,15 @@ class _FakeBot:
 
 def _make_context(sample_db, *, config=None, bot=None, queue=None):
     config = config or BotConfig(owner_user_id=11, channel_llm_calls_per_minute=20)
-    settings = ChatSettings(sample_db.parent / "chat_settings.json")
+    settings = ChatSettings(ChannelTaskQueue())
     settings.allow(-2001)
     bot_data = {
         CORE_BACKEND_KEY: ChannelCore(sample_db),
         CONFIG_KEY: config,
         RATE_LIMITER_KEY: PerChatRateLimiter(limit=10),
         REJECT_LIMITER_KEY: PerChatRateLimiter(limit=10),
-        ADMIN_CACHE_KEY: AdminStatusCache(),
-        CHANNEL_REPLY_INDEX_KEY: ChannelReplyIndex(ttl_seconds=3600.0),
+        ADMIN_CACHE_KEY: admin_cache(),
+        CHANNEL_REPLY_INDEX_KEY: ChannelReplyIndex(ttl_seconds=3600.0, queue=queue),
         CHAT_SETTINGS_KEY: settings,
     }
     if queue is not None:
@@ -1257,11 +1257,7 @@ def test_partial_delivery_persists_across_restart_and_completes_only_after_remai
         ),
         encoding="utf-8",
     )
-    legacy_idx = ChannelReplyIndex(
-        ttl_seconds=3600.0, storage_path=reply_path, clock=lambda: now[0]
-    )
-    assert legacy_idx.is_partial_delivery(-2001, 5949) is False
-    assert legacy_idx.claim_original(-2001, 5949).role == "done"
+
 
     # Process 1: Chunk 0 sends (9001), chunk 1 raises RetryAfter -> flush to disk.
     class _Chunk2ControlledBot(_FakeBot):
@@ -1282,6 +1278,11 @@ def test_partial_delivery_persists_across_restart_and_completes_only_after_remai
         storage_path=queue_path,
         clock=lambda: now[0],
     )
+    legacy_idx = ChannelReplyIndex(
+        ttl_seconds=3600.0, queue=queue1, clock=lambda: now[0]
+    )
+    assert legacy_idx.is_partial_delivery(-2001, 5949) is False
+    assert legacy_idx.claim_original(-2001, 5949).role == "done"
     bot1 = _Chunk2ControlledBot(allow_chunk2=False)
     ctx1 = _make_context(sample_db, bot=bot1, queue=queue1)
     ctx1.application.bot = bot1
@@ -1305,14 +1306,10 @@ def test_partial_delivery_persists_across_restart_and_completes_only_after_remai
             lambda t: execute_queued_channel_task(ctx1.application, t)
         )
     )
-    asyncio.run(legacy_idx.aflush())
     assert legacy_idx.is_partial_delivery(-2001, 5950) is True
     assert queue1.stats().completed == 0
 
     # Process 2 (simulated restart): fresh instances loaded from disk.
-    reloaded_idx = ChannelReplyIndex(
-        ttl_seconds=3600.0, storage_path=reply_path, clock=lambda: now[0]
-    )
     reloaded_queue = ChannelTaskQueue(
         max_attempts=4,
         base_backoff_seconds=1.0,
@@ -1321,6 +1318,10 @@ def test_partial_delivery_persists_across_restart_and_completes_only_after_remai
         storage_path=queue_path,
         clock=lambda: now[0],
     )
+    reloaded_idx = ChannelReplyIndex(
+        ttl_seconds=3600.0, queue=reloaded_queue, clock=lambda: now[0]
+    )
+
     assert reloaded_idx.is_partial_delivery(-2001, 5950) is True
     assert reloaded_idx.claim_original(-2001, 5950).role == "partial"
 
@@ -1336,6 +1337,10 @@ def test_partial_delivery_persists_across_restart_and_completes_only_after_remai
         )
     )
     assert reloaded_queue.stats().completed == 0
+    reloaded_idx = ChannelReplyIndex(
+        ttl_seconds=3600.0, queue=reloaded_queue, clock=lambda: now[0]
+    )
+
     assert reloaded_idx.is_partial_delivery(-2001, 5950) is True
 
     # Replay 2 after restart with chunk 2 succeeding -> edits chunk 0, sends chunk 1, marks completed.
@@ -1346,15 +1351,18 @@ def test_partial_delivery_persists_across_restart_and_completes_only_after_remai
             lambda t: execute_queued_channel_task(ctx2.application, t)
         )
     )
-    asyncio.run(reloaded_idx.aflush())
     assert reloaded_queue.stats().completed == 1
+    reloaded_idx = ChannelReplyIndex(
+        ttl_seconds=3600.0, queue=reloaded_queue, clock=lambda: now[0]
+    )
+
     assert reloaded_idx.is_partial_delivery(-2001, 5950) is False
     assert len(bot2.edits) == 2  # once on replay 1, once on replay 2
     assert len(bot2.sent) == 1  # chunk 1 sent once (no duplicate chunk 0)
 
     # Process 3: persisted snapshot reflects completion (no longer partial).
     final_idx = ChannelReplyIndex(
-        ttl_seconds=3600.0, storage_path=reply_path, clock=lambda: now[0]
+        ttl_seconds=3600.0, queue=ChannelTaskQueue(storage_path=queue_path), clock=lambda: now[0]
     )
     assert final_idx.is_partial_delivery(-2001, 5950) is False
     assert final_idx.claim_original(-2001, 5950).role == "done"
@@ -1496,7 +1504,7 @@ def test_t2_five_stage_state_enum_and_write_ahead_delivering_schema(tmp_path):
     assert leased.state == ChannelTaskState.DELIVERING
 
     with sqlite3.connect(storage) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
         task_rows = conn.execute("SELECT state, plain, html FROM queue_tasks").fetchall()
         assert task_rows == [("delivering", "", None)]
         del_rows = conn.execute("SELECT state FROM delivery_records").fetchall()
@@ -1676,7 +1684,9 @@ def test_t2_persist_failure_blocks_all_delivery_paths_without_calling_bot_api(
 
     # 3. Edit path: persist fails -> 0 edit_message_text calls.
     reply_index = context.application.bot_data[CHANNEL_REPLY_INDEX_KEY]
+    set_write_failure(False)
     reply_index.remember(-2001, 6212, 9100)
+    set_write_failure(True)
     edit_msg = _FakeMessage(6212, "今汐")
     edit_msg.text_html = None
     edit_msg.edit_date = datetime.now(timezone.utc)
@@ -2285,7 +2295,7 @@ def test_t2_shutdown_cancels_translating_and_grace_waits_delivering(tmp_path):
         ("after_delivering_persist_before_bot", 0, 0, True, 0),
         ("after_bot_accept_before_reply_index", 1, 0, True, 0),
         ("after_partial_reply_index_save", 1, 0, True, 0),
-        ("after_full_reply_index_save_before_complete", 1, 0, False, 1),
+        ("after_delivery_commit", 1, 0, False, 0),
         ("edit_after_bot_accept_with_old_reply_id", 1, 0, True, 0),
     ],
 )
@@ -2338,7 +2348,7 @@ from types import SimpleNamespace
 from wuwaterm_telegram.bot import (
     ADMIN_CACHE_KEY, CHANNEL_QUEUE_KEY, CHANNEL_REPLY_INDEX_KEY,
     CHAT_SETTINGS_KEY, CONFIG_KEY, RATE_LIMITER_KEY, REJECT_LIMITER_KEY,
-    AdminStatusCache, BotConfig, PerChatRateLimiter,
+    admin_cache, BotConfig, PerChatRateLimiter,
 )
 from wuwaterm_telegram.channel import execute_queued_channel_task
 from wuwaterm_telegram.channel_queue import ChannelTaskQueue
@@ -2382,17 +2392,16 @@ class HttpFakeBot:
     async def delete_message(self, chat_id, message_id):
         return True
 
-settings = ChatSettings(settings_path)
-settings.allow(-2001)
-reply_index = ChannelReplyIndex(ttl_seconds=86400.0, storage_path=reply_path)
 queue = ChannelTaskQueue(
     max_size=8,
     ttl_seconds=3600.0,
     post_max_age_seconds=86400.0,
     base_backoff_seconds=0.0,
     storage_path=queue_path,
-    reply_index=reply_index,
 )
+settings = ChatSettings(queue)
+settings.allow(-2001)
+reply_index = ChannelReplyIndex(ttl_seconds=86400.0, queue=queue)
 
 class FakeCore:
     timeout_seconds = 45
@@ -2424,7 +2433,7 @@ app = SimpleNamespace(
         CHANNEL_QUEUE_KEY: queue,
         RATE_LIMITER_KEY: PerChatRateLimiter(limit=10),
         REJECT_LIMITER_KEY: PerChatRateLimiter(limit=10),
-        ADMIN_CACHE_KEY: AdminStatusCache(),
+        ADMIN_CACHE_KEY: admin_cache(),
         CORE_BACKEND_KEY: FakeCore(),
     },
 )
@@ -2434,7 +2443,6 @@ if mode == "crash":
     is_edit = crash_point == "edit_after_bot_accept_with_old_reply_id"
     if is_edit:
         reply_index.remember(-2001, 7700, 8888, now=now)
-        asyncio.run(reply_index.aflush())
     queue.enqueue(
         chat_id=-2001,
         message_id=7700,
@@ -2462,11 +2470,9 @@ if mode == "crash":
     orig_remember = reply_index.remember_many
     def hooked_remember(*args, **kwargs):
         orig_remember(*args, **kwargs)
-        # Force synchronous flush to disk before simulating crash after reply_index save.
-        reply_index._write_payload_recording(reply_index._build_payload())
         if crash_point == "after_partial_reply_index_save" and not kwargs.get("complete", True):
             os._exit(99)
-        if crash_point == "after_full_reply_index_save_before_complete" and kwargs.get("complete", True):
+        if crash_point == "after_delivery_commit" and kwargs.get("complete", True):
             os._exit(99)
     reply_index.remember_many = hooked_remember
 
@@ -2475,7 +2481,6 @@ if mode == "crash":
 else:
     # Restart mode: drain any due tasks once and report final queue state.
     processed = asyncio.run(queue.process_once(lambda t: execute_queued_channel_task(app, t)))
-    asyncio.run(reply_index.aflush())
     print(json.dumps({
         "processed": processed,
         "unknown": queue.has_delivery_unknown(-2001, 7700),
@@ -2683,13 +2688,10 @@ def test_t2_active_delivering_never_pruned_and_blocks_supersede_promotion(tmp_pa
 
 
 def test_t2_edit_buffered_during_delivery_is_blocked_or_promoted_after_restart(tmp_path):
-    import json
     import sqlite3
-    from wuwaterm_telegram.channel_queue import export_queue_to_legacy_json
 
     now = [4000.0]
     queue_path = tmp_path / "buffered_edits.db"
-    reply_path = tmp_path / "buffered_replies.json"
     queue = ChannelTaskQueue(
         max_size=8,
         ttl_seconds=3600.0,
@@ -2771,7 +2773,7 @@ def test_t2_edit_buffered_during_delivery_is_blocked_or_promoted_after_restart(t
     )
 
     with sqlite3.connect(queue_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
         assert [r[0] for r in conn.execute("SELECT message_id FROM delivery_records").fetchall()] == [6710]
         assert sorted(
             r[0]
@@ -2779,9 +2781,24 @@ def test_t2_edit_buffered_during_delivery_is_blocked_or_promoted_after_restart(t
         ) == [6710, 6711]
 
     original_db_bytes = queue_path.read_bytes()
-    exported_json_path = tmp_path / "exported_snapshot.json"
-    export_queue_to_legacy_json(queue_path, exported_json_path)
-    original_payload = exported_json_path.read_text(encoding="utf-8")
+    # An older queue exports the buffered edit separately from its original.
+    from wuwaterm_telegram.channel_queue import export_queue_to_legacy_json
+    import json
+
+    old = tmp_path / "v1"
+    old.mkdir()
+    legacy = old / "channel_queue.json"
+    export_queue_to_legacy_json(queue_path, legacy)
+    payload = json.loads(legacy.read_text())
+    payload["delivery_supersede"] = [r for r in payload["supersede"] if r["message_id"] == 6710]
+    payload["supersede"] = [r for r in payload["supersede"] if r["message_id"] != 6710]
+    legacy.write_text(json.dumps(payload))
+    (old / "channel_replies.json").write_text(json.dumps({
+        "version": 1, "entries": [{"chat_id": -2001, "message_id": 6710,
+                                    "expires_at": now[0] + 300, "reply_message_ids": [9710]}],
+    }))
+    migrated = ChannelTaskQueue(storage_path=legacy, clock=lambda: now[0] + 1)
+    assert migrated.get(-2001, 6710).update_id == 101
 
     # Recovery without a complete reply -> 6710 becomes DELIVERY_UNKNOWN
     # and its buffered edit is blocked & wiped (never auto-sent).
@@ -2798,42 +2815,15 @@ def test_t2_edit_buffered_during_delivery_is_blocked_or_promoted_after_restart(t
     assert reloaded_unknown.get(-2001, 6711).update_id == 201
     assert b"POST_6710_BUFFERED_EDIT" not in _queue_disk_bytes(copy_unknown)
 
-    # Recovery WITH a complete reply in reply_index -> 6710 original
-    # reconciles to COMPLETED, so its buffered edit safely promotes!
-    reply_index = ChannelReplyIndex(
-        ttl_seconds=86400.0, storage_path=reply_path, clock=lambda: now[0]
-    )
-    reply_index.remember_many(
-        -2001, 6710, (9710,), complete=True, expected_chunks=1, now=now[0]
-    )
-    copy_complete = tmp_path / "reload_complete.db"
-    copy_complete.write_bytes(original_db_bytes)
-    reloaded_complete = ChannelTaskQueue(
-        post_max_age_seconds=86400.0,
-        storage_path=copy_complete,
-        reply_index=reply_index,
-        clock=lambda: now[0] + 1.0,
-    )
-    assert reloaded_complete.has_delivery_unknown(-2001, 6710) is False
-    assert reloaded_complete.stats().completed == 1
-    promoted_edit = reloaded_complete.get(-2001, 6710)
-    assert promoted_edit is not None
-    assert promoted_edit.is_edit is True
-    assert promoted_edit.update_id == 101
-
-    # 0.19.1 wrote that edit under `delivery_supersede`; legacy JSON migration keeps it.
-    old = json.loads(original_payload)
-    old["delivery_supersede"] = [r for r in old["supersede"] if r["message_id"] == 6710]
-    old["supersede"] = [r for r in old["supersede"] if r["message_id"] != 6710]
-    copy_old = tmp_path / "reload_0_19_1.json"
-    copy_old.write_text(json.dumps(old), encoding="utf-8")
-    reloaded_old = ChannelTaskQueue(
-        post_max_age_seconds=86400.0,
-        storage_path=copy_old,
-        reply_index=reply_index,
-        clock=lambda: now[0] + 1.0,
-    )
-    assert reloaded_old.get(-2001, 6710).update_id == 101
+    # The successful path commits the reply and promotes the buffered edit together.
+    index = ChannelReplyIndex(queue=queue, clock=lambda: now[0])
+    index.remember_many(-2001, 6710, (9710,), delivery=(l_del.lease_id, 100))
+    queue.close()
+    reopened = ChannelTaskQueue(storage_path=queue_path, clock=lambda: now[0] + 1)
+    assert not reopened.has_delivery_unknown(-2001, 6710)
+    assert ChannelReplyIndex(queue=reopened, clock=lambda: now[0]).get_many(-2001, 6710) == (9710,)
+    assert reopened.get(-2001, 6710).is_edit
+    assert reopened.get(-2001, 6710).update_id == 101
 
 
 @pytest.mark.parametrize(
@@ -3219,13 +3209,14 @@ def test_t2_corrupt_task_and_supersede_rows_fail_closed(
     # Even when reply_index already holds a complete original reply for 6901,
     # a corrupt row (e.g. missing `is_edit`) MUST fail closed instead of being
     # defaulted to is_edit=False and falsely cleared as completed.
-    reply_index = ChannelReplyIndex(ttl_seconds=86400.0, clock=lambda: now)
-    reply_index.remember_many(-2001, 6901, (9901,), complete=True, expected_chunks=1, now=now)
+    (tmp_path / "channel_replies.json").write_text(json.dumps({
+        "version": 1, "entries": [{"chat_id": -2001, "message_id": 6901,
+                                   "expires_at": now + 100, "reply_message_ids": [9901]}],
+    }))
 
     queue = ChannelTaskQueue(
         post_max_age_seconds=86400.0,
         storage_path=path,
-        reply_index=reply_index,
         clock=lambda: now,
     )
     assert queue.is_persistence_corrupt() is True

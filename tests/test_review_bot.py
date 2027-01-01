@@ -10,6 +10,7 @@ from review_fakes import FakeBackend, wire_response
 from telegram.error import BadRequest, Forbidden, NetworkError, TimedOut
 
 from wuwaterm_telegram import channel, review_bot
+from wuwaterm_telegram.channel_queue import ChannelTaskQueue
 from wuwaterm_telegram.bot import (
     ADMIN_CACHE_KEY,
     CHAT_SETTINGS_KEY,
@@ -18,7 +19,7 @@ from wuwaterm_telegram.bot import (
     REJECT_LIMITER_KEY,
     RESULT_LOST_NOTICE,
     THROTTLE_NOTICE,
-    AdminStatusCache,
+    admin_cache,
     BotConfig,
     PerChatRateLimiter,
     TranslationReply,
@@ -83,7 +84,7 @@ class Query:
 
 
 def make_context(tmp_path, backend, *, limit=10):
-    settings = ChatSettings(tmp_path / "chat_settings.json")
+    settings = ChatSettings(ChannelTaskQueue())
     settings.allow(CHAT)
     store = ReviewJobStore()
     config = BotConfig(rate_limit_per_minute=limit, owner_user_id=OWNER)
@@ -91,7 +92,7 @@ def make_context(tmp_path, backend, *, limit=10):
         args=[],
         bot=SimpleNamespace(id=999, send_chat_action=_noop, get_chat_member=_member),
         application=SimpleNamespace(bot_data={
-            CONFIG_KEY: config, CHAT_SETTINGS_KEY: settings, ADMIN_CACHE_KEY: AdminStatusCache(),
+            CONFIG_KEY: config, CHAT_SETTINGS_KEY: settings, ADMIN_CACHE_KEY: admin_cache(),
             RATE_LIMITER_KEY: PerChatRateLimiter(limit=limit), REJECT_LIMITER_KEY: PerChatRateLimiter(limit=limit),
             REVIEW_BACKEND_KEY: backend, REVIEW_STORE_KEY: store,
         }),
@@ -511,7 +512,7 @@ def test_a_demoted_admin_loses_the_buttons_at_once(tmp_path):
     settings.set_public(CHAT, True)
     command(context, "/review 甲乙\n---\nthis is wrong", user_id=77, chat_type="supergroup")
     job = newest_done(store)
-    context.application.bot_data[ADMIN_CACHE_KEY].put(CHAT, 78, True)  # stale "admin" verdict
+    context.application.bot_data[ADMIN_CACHE_KEY][CHAT, 78] = True  # stale "admin" verdict
     checks = []
 
     async def now_a_member(chat_id, user_id):
