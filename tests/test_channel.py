@@ -962,6 +962,26 @@ def test_flood_retry_aborts_when_authorization_revoked_during_wait(
     assert "flood-wait retry aborted: delivery gate closed" in caplog.text
 
 
+def test_edit_flood_retry_rechecks_authorization(monkeypatch, sample_db):
+    def revoke_on_first_edit(*_args):
+        settings.disallow(-2001)
+        return RetryAfter(0)
+
+    enable_mock_llm(monkeypatch, [], lambda *_: "Updated translation")
+    bot = FakeBot(edit_raises=revoke_on_first_edit)
+    context = make_context(sample_db, bot=bot)
+    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
+    context.application.bot_data[CHANNEL_REPLY_INDEX_KEY].remember(-2001, 4044, 5044)
+    update, message = channel_update(
+        text=CN_TEXT, message_id=4044, edit_date=datetime.now(timezone.utc)
+    )
+
+    asyncio.run(channel_post_handler(update, context))
+
+    assert len(bot.edit_attempts) == 1
+    assert bot.edits == message.replies == []
+
+
 def test_flood_retry_accepts_timedelta_retry_after(monkeypatch):
     # PTB >= 23 reports retry_after as datetime.timedelta (opt in early with
     # PTB_TIMEDELTA=1); the flood retry must treat both shapes identically.
@@ -2581,7 +2601,7 @@ def test_edit_from_non_exact_to_exact_updates_dictionary_reply_without_llm_confi
     assert llm_calls == []
 
 
-def test_long_channel_html_reply_is_split_to_plain_chunks(monkeypatch, sample_db):
+def test_long_channel_html_reply_is_split_to_plain_chunks(monkeypatch, sample_db, tmp_path):
     calls = []
     long_visible_text = "A" * (TELEGRAM_TEXT_MESSAGE_LIMIT + 17)
     enable_mock_llm(
@@ -2590,9 +2610,16 @@ def test_long_channel_html_reply_is_split_to_plain_chunks(monkeypatch, sample_db
         lambda _locked_text, _locks: long_visible_text,
     )
     context = make_context(sample_db)
+    path = tmp_path / "replies.json"
+    index = ChannelReplyIndex(storage_path=path)
+    context.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = index
     update, message = channel_update(text=CN_TEXT, message_id=4280)
 
-    asyncio.run(channel_post_handler(update, context))
+    async def deliver():
+        await channel_post_handler(update, context)
+        await index.aflush()
+
+    asyncio.run(deliver())
 
     assert len(message.replies) == 2
     assert all(len(text) <= TELEGRAM_TEXT_MESSAGE_LIMIT for text, _, _ in message.replies)
@@ -2607,8 +2634,14 @@ def test_long_channel_html_reply_is_split_to_plain_chunks(monkeypatch, sample_db
     assert "".join(text for text, _parse_mode, _reply_to in message.replies) == (
         long_visible_text
     )
-    reply_index = context.application.bot_data[CHANNEL_REPLY_INDEX_KEY]
+    reply_index = ChannelReplyIndex(storage_path=path)
+    assert not reply_index.is_partial_delivery(-2001, 4280)
     assert reply_index.get_many(-2001, 4280) == (5280, 5281)
+    restarted = make_context(sample_db)
+    restarted.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = reply_index
+    replay, duplicate = channel_update(text=CN_TEXT, message_id=4280)
+    asyncio.run(channel_post_handler(replay, restarted))
+    assert duplicate.replies == []
     assert len(calls) == 1
 
 

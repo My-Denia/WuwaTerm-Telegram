@@ -51,6 +51,22 @@ def test_ready_requires_live_sentinel_and_does_not_touch_state(monkeypatch, tmp_
             os.close(sentinel)
 
 
+def test_poll_record_size_limit(monkeypatch, tmp_path):
+    monkeypatch.setattr(poll_health, "HEALTH_DIR", tmp_path)
+    sentinel = _sentinel()
+    try:
+        poll_health.record_success(sentinel)
+        path = tmp_path / "poll.json"
+        padded = path.read_bytes().ljust(4096)
+        path.write_bytes(padded)
+        assert poll_health.health()["status"] == "ready"
+        path.write_bytes(padded + b" ")
+        with pytest.raises(ValueError, match="too large"):
+            poll_health.health()
+    finally:
+        os.close(sentinel)
+
+
 def test_poll_is_ready_through_exactly_90_seconds(monkeypatch, tmp_path):
     monkeypatch.setattr(poll_health, "HEALTH_DIR", tmp_path)
     now_ns = 1_000_000_000

@@ -2037,6 +2037,89 @@ def test_t2_waiting_edit_and_supersede_respect_unknown_tombstone(
     assert "待恢复的编辑正文SECRET".encode("utf-8") not in _queue_disk_bytes(reloaded.storage_path)
 
 
+def _enqueue_version(queue, version):
+    return queue.enqueue(
+        chat_id=-2001, message_id=6600, chat_type="supergroup", plain=f"v{version}",
+        html=None, is_edit=version > 1, update_id=version, message_date_ts=None,
+        length_limit=4096, reason="timeout", initial_delay_seconds=0,
+    )
+
+
+def test_stale_executor_cannot_promote_over_new_lease():
+    queue = ChannelTaskQueue()
+    _enqueue_version(queue, 1)
+
+    async def replaced(task):
+        queue.complete(*task.post_key, lease_id=task.lease_id)
+        _enqueue_version(queue, 2)
+        current = queue.lease_due()
+        assert current is not None and current.update_id == 2
+        _enqueue_version(queue, 3)
+        return TaskExecutionOutcome("completed")
+
+    assert asyncio.run(queue.process_once(replaced))
+    current = queue.get(-2001, 6600)
+    assert current.update_id == 2 and current.state == ChannelTaskState.TRANSLATING
+    assert queue.stats().persist_failures == 0
+    queue.complete(*current.post_key, lease_id=current.lease_id)
+    assert queue.lease_due().update_id == 3
+    queue.close()
+
+
+def test_shutdown_cancels_stale_translation_during_new_delivery():
+    async def run():
+        queue = ChannelTaskQueue(shutdown_delivery_grace_seconds=0.1)
+        _enqueue_version(queue, 1)
+        started = asyncio.Event()
+
+        async def translate(task):
+            started.set()
+            await asyncio.Event().wait()
+
+        queue.start(translate)
+        await asyncio.wait_for(started.wait(), timeout=2)
+        queue.complete(-2001, 6600)
+        _enqueue_version(queue, 2)
+        current = queue.lease_due()
+        assert queue.begin_delivery(
+            chat_id=-2001, message_id=6600, is_edit=True, update_id=2,
+            message_date_ts=None, lease_id=current.lease_id, source="queue",
+        ).ok
+
+        await queue.stop()
+
+        record = queue.get_delivery_record(-2001, 6600)
+        assert record.state == ChannelTaskState.DELIVERING
+        assert record.lease_id == current.lease_id
+        queue.close()
+
+    asyncio.run(run())
+
+
+def test_changed_chunk_count_written_once(sample_db):
+    from wuwaterm_telegram.channel import _ensure_delivery_session
+
+    queue = ChannelTaskQueue()
+    context = _make_context(sample_db, queue=queue)
+    session = _ensure_delivery_session(
+        context, None, reply_index=context.application.bot_data[CHANNEL_REPLY_INDEX_KEY],
+        message=SimpleNamespace(message_id=6600), chat_id=-2001, chat_type="supergroup",
+        is_edit=False,
+    )
+    assert session._persist_before_send("send", 1, 1000) == ""
+    # Replanning 1 -> 2 -> 2 -> 1 must skip the unchanged write transaction
+    # without suppressing the final return to the original count.
+    statements = []
+    queue._conn.set_trace_callback(statements.append)
+    before = queue._conn.total_changes
+    for count in (2, 2, 1):
+        assert session._persist_before_send("send", count, 1001) == ""
+    assert statements.count("BEGIN IMMEDIATE") == 2
+    assert queue._conn.total_changes - before == 2
+    assert queue.get_delivery_record(-2001, 6600, now=1002).expected_chunks == 1
+    queue.close()
+
+
 def test_t2_shutdown_cancels_translating_and_grace_waits_delivering(tmp_path):
     from wuwaterm_telegram.channel_queue import DEFAULT_SHUTDOWN_DELIVERY_GRACE_SECONDS
 
@@ -3651,7 +3734,7 @@ def test_sqlite_queue_mark_unknown_write_failure_still_blocks_resend_and_flushes
         assert queue.begin_delivery(
             chat_id=-2001,
             message_id=7601,
-            is_edit=False,
+            is_edit=True,
             update_id=1,
             message_date_ts=now[0],
             expected_chunks=1,
@@ -3715,7 +3798,9 @@ def test_sqlite_queue_mark_unknown_write_failure_still_blocks_resend_and_flushes
         post_max_age_seconds=86400.0, storage_path=db_path, clock=lambda: now[0] + 1.0
     )
     try:
-        assert reopened.has_delivery_unknown(-2001, 7601, now=now[0] + 1.0) is True
+        restored = reopened.get_delivery_unknown(-2001, 7601)
+        assert restored is not None and restored.is_edit
+        assert (restored.update_id, restored.expected_chunks) == (1, 1)
     finally:
         reopened.close()
 
