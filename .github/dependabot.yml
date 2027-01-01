@@ -20,8 +20,8 @@ updates:
     commit-message:
       prefix: "ci"
 
-  # Python dependencies pinned in pyproject.toml.
-  - package-ecosystem: "pip"
+  # CI installs the dependencies resolved in uv.lock.
+  - package-ecosystem: "uv"
     directory: "/"
     schedule:
       interval: "monthly"
