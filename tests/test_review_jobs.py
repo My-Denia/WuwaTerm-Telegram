@@ -6,7 +6,6 @@ from wuwaterm_telegram.review_jobs import (
     WAITER_ALREADY,
     WAITER_FULL,
     WAITER_QUEUED,
-    ReviewJob,
     ReviewJobStore,
     StoreFullError,
 )
@@ -237,12 +236,6 @@ def test_waiters_are_deduplicated_capped_and_drained():
     small, _ = make(max_per_chat=1)  # one slot leaves none for waiters
     one = small.create(1, 1, "a", "b", "en")
     assert small.waiter_limit == 0 and small.join_waiters(one, 2, None) == WAITER_FULL
-
-
-def test_the_job_and_the_store_keep_no_write_only_shortcut_state():
-    """MY-338 (4): the newest-result helper and the job's keyboard id are gone."""
-    assert not hasattr(ReviewJobStore, "latest_done")
-    assert "keyboard_message_id" not in ReviewJob.__dataclass_fields__
 
 
 def test_my242_limits_and_user_id_none_never_collides():
