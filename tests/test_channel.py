@@ -36,6 +36,8 @@ from wuwaterm_telegram.channel import (
     CapacitySkipNotifier,
     channel_post_handler,
     send_with_flood_retry,
+)
+from wuwaterm_telegram.telegram_html import (
     strip_telegram_html,
     validate_telegram_html,
 )
@@ -1041,7 +1043,8 @@ def test_invalid_html_result_is_delivered_as_plain(monkeypatch, sample_db):
     # Force the post-restore validation to reject the (otherwise valid) HTML
     # to exercise the belt-and-suspenders branch.
     monkeypatch.setattr(
-        "wuwaterm_telegram.channel.validate_telegram_html", lambda _html: False
+        "wuwaterm_telegram.channel.normalize_and_validate_telegram_html",
+        lambda html: (html, False),
     )
     update, message = channel_update(
         text=CN_TEXT,

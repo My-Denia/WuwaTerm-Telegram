@@ -520,6 +520,28 @@ def split_telegram_html(
         if raw_chunk:
             chunks.append(raw_chunk)
 
+    def atomic_fits(visible_units: int, raw_units: int) -> bool:
+        return buf_units + visible_units <= limit and (
+            max_raw_units is None
+            or buf_raw_units + raw_units + close_units(open_stack) <= max_raw_units
+        )
+
+    def emit_at_best_break() -> bool:
+        nonlocal buf_units, buf_raw_units
+        if best_break is None:
+            return False
+        cut_len, cut_units, cut_stack, priority = best_break
+        if cut_units < max(1, int(limit * (0.25 if priority == 2 else 0.5))):
+            return False
+        emit_chunk(buf[:cut_len], cut_stack)
+        tail = buf[cut_len:]
+        reset_buf(cut_stack)
+        buf.extend(tail)
+        joined = "".join(buf)
+        buf_raw_units = unit_counter(joined)
+        buf_units = unit_counter(strip_telegram_html(joined + close_tags(open_stack)))
+        return True
+
     def record_break_if_applicable(piece: str) -> None:
         nonlocal best_break
         if buf_units <= 0:
@@ -569,43 +591,10 @@ def split_telegram_html(
                 return None
             if max_raw_units is not None and token_raw_units > max_raw_units:
                 return None
-            fits_visible = buf_units + token_units <= limit
-            fits_raw = (
-                max_raw_units is None
-                or buf_raw_units + token_raw_units + close_units(open_stack) <= max_raw_units
-            )
-            if not (fits_visible and fits_raw):
+            if not atomic_fits(token_units, token_raw_units):
                 if buf_units == 0:
                     return None
-                if (
-                    best_break is not None
-                    and best_break[1]
-                    >= max(1, int(limit * (0.25 if best_break[3] == 2 else 0.5)))
-                ):
-                    cut_len, _cut_units, cut_stack, _prio = best_break
-                    head = buf[:cut_len]
-                    tail_items = buf[cut_len:]
-                    tail_stack = list(open_stack)
-                    emit_chunk(head, cut_stack)
-                    opened = open_tags(cut_stack)
-                    buf = ([opened] if opened else []) + tail_items
-                    joined_buf = "".join(buf)
-                    buf_raw_units = unit_counter(joined_buf)
-                    buf_units = unit_counter(
-                        strip_telegram_html(joined_buf + close_tags(tail_stack))
-                    )
-                    best_break = None
-                    if (
-                        buf_units + token_units > limit
-                        or (
-                            max_raw_units is not None
-                            and buf_raw_units + token_raw_units + close_units(tail_stack)
-                            > max_raw_units
-                        )
-                    ):
-                        emit_chunk(buf, tail_stack)
-                        reset_buf(tail_stack)
-                else:
+                if not emit_at_best_break() or not atomic_fits(token_units, token_raw_units):
                     emit_chunk(buf, open_stack)
                     reset_buf(open_stack)
             buf.append(raw)
@@ -623,24 +612,7 @@ def split_telegram_html(
             record_break_if_applicable(raw)
             continue
 
-        if (
-            buf_units > 0
-            and best_break is not None
-            and best_break[1] >= max(1, int(limit * (0.25 if best_break[3] == 2 else 0.5)))
-        ):
-            cut_len, _cut_units, cut_stack, _prio = best_break
-            head = buf[:cut_len]
-            tail_items = buf[cut_len:]
-            tail_stack = list(open_stack)
-            emit_chunk(head, cut_stack)
-            opened = open_tags(cut_stack)
-            buf = ([opened] if opened else []) + tail_items
-            joined_buf = "".join(buf)
-            buf_raw_units = unit_counter(joined_buf)
-            buf_units = unit_counter(
-                strip_telegram_html(joined_buf + close_tags(tail_stack))
-            )
-            best_break = None
+        if buf_units > 0 and emit_at_best_break():
             pending.append((kind, raw, extra))
             continue
 
@@ -692,16 +664,29 @@ def split_telegram_html(
     return chunks
 
 
+def normalize_and_validate_telegram_html(text: str) -> tuple[str, bool]:
+    text = normalize_telegram_html(text)
+    return text, validate_telegram_html(text)
+
+
+def telegram_html_visible_text(
+    text: str, limit: int = TELEGRAM_TEXT_MESSAGE_LIMIT,
+) -> tuple[str, bool]:
+    """Return visible text and whether it fits in one message."""
+    visible = strip_telegram_html(text)
+    return visible, telegram_text_units(visible) <= limit
+
+
 def prepare_telegram_chunks(
     text: str, parse_mode: str | None, *, allow_html_split: bool = False,
     limit: int = TELEGRAM_TEXT_MESSAGE_LIMIT,
 ) -> tuple[list[str], str | None]:
     if parse_mode != "HTML":
         return split_telegram_text(text, limit=limit), parse_mode
-    text = normalize_telegram_html(text)
-    visible = strip_telegram_html(text)
-    if validate_telegram_html(text):
-        if telegram_text_units(visible) <= limit:
+    text, valid = normalize_and_validate_telegram_html(text)
+    visible, fits = telegram_html_visible_text(text, limit)
+    if valid:
+        if fits:
             return [text], parse_mode
         if allow_html_split and telegram_html_has_tags(text):
             chunks = split_telegram_html(
