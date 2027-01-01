@@ -3382,7 +3382,6 @@ def test_telegram_reply_renders_outcomes_at_the_adapter_seam():
     from wuwaterm_telegram.bot import (
         TranslationReply,
         _telegram_reply,
-        _telegram_text,
     )
 
     plain = _telegram_reply(TranslationOutcome(kind=KIND_LLM, text="Echo"))
@@ -3424,7 +3423,6 @@ def test_telegram_reply_renders_outcomes_at_the_adapter_seam():
     assert flagged_rich.parse_mode == "HTML"
     assert flagged_rich.text == "<b>Echo</b>"
     assert flagged_rich.dictionary_miss is True
-    assert _telegram_text(TranslationOutcome(kind=KIND_LLM, text="x")) == "x"
 
 
 @pytest.mark.parametrize(
