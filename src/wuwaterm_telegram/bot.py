@@ -1496,7 +1496,7 @@ def run_bot(db_path: str | Path, token: str | None = None) -> None:
     app = create_application(token, db_path, config=config)
     # Absorb transient startup network failures without a process restart.
     # PTB propagates InvalidToken immediately even with bootstrap retries.
-    app.run_polling(bootstrap_retries=3)
+    app.run_polling(timeout=45, bootstrap_retries=3)
 
 
 async def term_command(

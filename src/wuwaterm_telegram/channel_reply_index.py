@@ -247,8 +247,8 @@ class ChannelReplyIndex:
             self._save_best_effort()
 
     def note_channel_update(self, at: str) -> None:
+        # Diagnostic only. The next state change or shutdown aflush snapshots it.
         self.last_channel_update = at
-        self._save_best_effort()
 
     def missed_post(self, key: object) -> dict | None:
         return self._missed_posts.get(key)

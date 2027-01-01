@@ -3860,6 +3860,63 @@ def test_sqlite_queue_int64_overflow_fails_closed_and_rolls_back_cleanly(tmp_pat
         queue.close()
 
 
+@pytest.mark.parametrize("first_read", ["stats", "is_unknown_cap_reached"])
+def test_queue_reads_only_take_write_lock_for_expiry(tmp_path, first_read):
+    now = 1000.0
+    queue = ChannelTaskQueue(
+        storage_path=tmp_path / "queue.db", clock=lambda: now,
+        ttl_seconds=60, unknown_max_size=1,
+    )
+    try:
+        statements = []
+        queue._conn.set_trace_callback(statements.append)
+        assert not queue.is_unknown_cap_reached()
+        assert not queue.stats().unknown_full
+        assert not any(sql.startswith("BEGIN") for sql in statements)
+
+        assert queue.mark_delivery_unknown(-2001, 1, reason="timeout")
+        statements.clear()
+        assert queue.is_unknown_cap_reached()
+        assert queue.stats().unknown_full
+        assert not any(sql.startswith("BEGIN") for sql in statements)
+
+        now += 60
+        getattr(queue, first_read)()
+        assert queue._conn.execute("SELECT COUNT(*) FROM delivery_records").fetchone()[0] == 0
+        assert not queue.is_unknown_cap_reached()
+        assert not queue.stats().unknown_full
+        assert statements.count("BEGIN IMMEDIATE") == 1
+    finally:
+        queue.close()
+
+
+def test_direct_completion_cancels_only_matching_pending_retries():
+    queue = ChannelTaskQueue()
+    try:
+        assert queue.begin_delivery(
+            chat_id=-2001, message_id=1, is_edit=False, update_id=1,
+            message_date_ts=None, expected_chunks=1, source="direct",
+        ).ok
+        statements = []
+        queue._conn.set_trace_callback(statements.append)
+        queue.finish_direct_delivery(-2001, 1)
+        assert not queue.cancel_pending(-2001, 1, update_id=1)
+        assert statements.count("BEGIN IMMEDIATE") == 1
+
+        for mid in (1, 2):
+            assert queue.enqueue(
+                chat_id=-2001, message_id=mid, chat_type="supergroup",
+                plain="retry", html=None, is_edit=True, update_id=2,
+                message_date_ts=None, length_limit=4096, reason="timeout",
+            )
+        assert not queue.cancel_pending(-2001, 1, update_id=1)
+        assert queue.cancel_pending(-2001, 1, update_id=2)
+        assert queue.get(-2001, 1) is None
+        assert queue.get(-2001, 2).plain == "retry"
+    finally:
+        queue.close()
+
+
 def test_sqlite_queue_deleting_delivering_wakes_blocked_pending_task():
     async def exercise() -> None:
         now = time.time()
