@@ -603,9 +603,13 @@ class ChannelTaskQueue:
         if db_path is None:
             self._conn = self._connect_and_configure(":memory:", is_new=True)
             return
-        legacy = self._legacy_json_path if (self._persist_tasks and self._legacy_json_path and self._legacy_json_path.exists()) else None
         parsed = None
         try:
+            legacy = (
+                self._legacy_json_path
+                if (self._persist_tasks and self._legacy_json_path and self._legacy_json_path.exists())
+                else None
+            )
             exists = db_path.exists()
             if exists and not db_path.stat().st_size:
                 raise sqlite3.DatabaseError("empty database")
@@ -628,9 +632,10 @@ class ChannelTaskQueue:
             if legacy is not None:
                 if conn.execute("SELECT 1 FROM queue_meta WHERE key=? AND value='1'", (_LEGACY_MIGRATED_META_KEY,)).fetchone():
                     self._archive_legacy_queue(legacy)
-                    return
-                if not (conn.execute("SELECT 1 FROM queue_tasks LIMIT 1").fetchone()
-                        or conn.execute("SELECT 1 FROM delivery_records LIMIT 1").fetchone()):
+                    if self._load_error is not None:
+                        return
+                elif not (conn.execute("SELECT 1 FROM queue_tasks LIMIT 1").fetchone()
+                          or conn.execute("SELECT 1 FROM delivery_records LIMIT 1").fetchone()):
                     parsed = parsed or self._read_and_validate_legacy_json(legacy)
                     if parsed is not None:
                         self._import_legacy_payload(parsed, legacy)
@@ -761,6 +766,15 @@ class ChannelTaskQueue:
                     LOGGER.warning("channel_queue action=recovery_supersede_blocked_by_unknown chat=%s message=%s",
                                    redact_id(cid), redact_id(mid))
             conn.execute("DELETE FROM queue_tasks WHERE slot='active' AND state='delivering'")
+            # Enforce max_size by each post's earliest active/supersede arrival before dropping superseded rows.
+            deltas["dropped_overflow"] += conn.execute(
+                "DELETE FROM queue_tasks WHERE (chat_id, message_id) NOT IN ("
+                "SELECT chat_id, message_id FROM queue_tasks GROUP BY chat_id, message_id "
+                "ORDER BY MIN(CASE slot WHEN 'active' THEN 0 ELSE 1 END), "
+                "COALESCE(MIN(CASE WHEN slot='active' THEN created_at END), MIN(created_at)), "
+                "COALESCE(MIN(CASE WHEN slot='active' THEN rowid END), MIN(rowid)) LIMIT ?)",
+                (self.max_size,),
+            ).rowcount
             # Resolve duplicate (active, supersede) pairs: keep newer supersede, drop stale/older one.
             conn.execute(
                 "DELETE FROM queue_tasks WHERE slot='supersede' AND EXISTS ("
@@ -773,11 +787,6 @@ class ChannelTaskQueue:
                 "SELECT 1 FROM queue_tasks s WHERE s.chat_id=queue_tasks.chat_id AND s.message_id=queue_tasks.message_id "
                 "AND s.slot='supersede')"
             )
-            deltas["dropped_overflow"] += conn.execute(
-                "DELETE FROM queue_tasks WHERE rowid NOT IN ("
-                "SELECT rowid FROM queue_tasks ORDER BY CASE slot WHEN 'active' THEN 0 ELSE 1 END, created_at ASC LIMIT ?)",
-                (self.max_size,),
-            ).rowcount
             conn.execute(
                 "UPDATE queue_tasks SET slot='active', state='pending', lease_id=NULL, updated_at=?, "
                 "next_attempt_at=MAX(?, next_attempt_at), expires_at=MIN(?, expires_at) "

@@ -2106,6 +2106,30 @@ def test_shutdown_cancels_stale_translation_during_new_delivery():
     asyncio.run(run())
 
 
+def test_changed_chunk_count_written_once(sample_db):
+    from wuwaterm_telegram.channel import _ensure_delivery_session
+
+    queue = ChannelTaskQueue()
+    context = _make_context(sample_db, queue=queue)
+    session = _ensure_delivery_session(
+        context, None, reply_index=context.application.bot_data[CHANNEL_REPLY_INDEX_KEY],
+        message=SimpleNamespace(message_id=6600), chat_id=-2001, chat_type="supergroup",
+        is_edit=False,
+    )
+    assert session._persist_before_send("send", 1, 1000) == ""
+    # Replanning 1 -> 2 -> 2 -> 1 must skip the unchanged write transaction
+    # without suppressing the final return to the original count.
+    statements = []
+    queue._conn.set_trace_callback(statements.append)
+    before = queue._conn.total_changes
+    for count in (2, 2, 1):
+        assert session._persist_before_send("send", count, 1001) == ""
+    assert statements.count("BEGIN IMMEDIATE") == 2
+    assert queue._conn.total_changes - before == 2
+    assert queue.get_delivery_record(-2001, 6600, now=1002).expected_chunks == 1
+    queue.close()
+
+
 def test_t2_shutdown_cancels_translating_and_grace_waits_delivering(tmp_path):
     from wuwaterm_telegram.channel_queue import DEFAULT_SHUTDOWN_DELIVERY_GRACE_SECONDS
 
@@ -3553,24 +3577,95 @@ def test_sqlite_queue_legacy_migration_marker_prevents_replay_after_rename_failu
         # Data was imported and committed, even though legacy JSON could not be renamed.
         assert q1.get(-2001, 7801) is not None
         assert legacy_json.exists()
-        # Complete the task so queue_tasks and delivery_records are now empty.
+        # Complete the migrated task, then leave new in-flight work before crashing.
         q1.complete(-2001, 7801, now=now[0] + 2.0)
-        assert q1.stats().pending == 0
+        q1.enqueue(
+            chat_id=-2001, message_id=7802, chat_type="supergroup", plain="inflight",
+            html=None, is_edit=False, update_id=2, message_date_ts=now[0],
+            length_limit=4096, reason="test", initial_delay_seconds=0.0,
+        )
+        leased = q1.lease_due(now=now[0] + 2.0)
+        assert leased is not None and leased.state == ChannelTaskState.TRANSLATING
+        started = q1.begin_delivery(
+            chat_id=-2001, message_id=7803, is_edit=False, update_id=3,
+            message_date_ts=now[0], expected_chunks=1, now=now[0] + 2.0,
+        )
+        assert started.ok
     finally:
         q1.close()
 
-    # Restore os.replace and restart: MUST NOT re-import legacy JSON; only archive it.
+    # Restore os.replace and restart: MUST NOT re-import legacy JSON, MUST archive it AND recover DB.
     monkeypatch.setattr(os, "replace", orig_replace)
     q2 = ChannelTaskQueue(
         post_max_age_seconds=86400.0, storage_path=db_path, clock=lambda: now[0] + 3.0
     )
     try:
         assert q2.get(-2001, 7801) is None
-        assert q2.stats().pending == 0
+        recovered_task = q2.get(-2001, 7802)
+        assert recovered_task is not None
+        assert recovered_task.state == ChannelTaskState.PENDING and recovered_task.lease_id is None
+        recovered_unknown = q2.get_delivery_unknown(-2001, 7803, now=now[0] + 3.0)
+        assert recovered_unknown is not None and recovered_unknown.reason == "crash_during_delivery"
         assert not legacy_json.exists()
         assert len(list(tmp_path.glob("channel_queue.json.migrated.*.bak"))) == 1
     finally:
         q2.close()
+
+
+def test_sqlite_queue_shrink_max_size_keeps_superseded_edit_of_earlier_active_post(tmp_path):
+    now = [9250.0]
+    db_path = tmp_path / "shrink.db"
+    q1 = ChannelTaskQueue(max_size=4, post_max_age_seconds=86400.0, storage_path=db_path, clock=lambda: now[0])
+    try:
+        q1.enqueue(
+            chat_id=-2001, message_id=7810, chat_type="supergroup", plain="A v1",
+            html=None, is_edit=False, update_id=1, message_date_ts=now[0],
+            length_limit=4096, reason="test", initial_delay_seconds=0.0,
+        )
+        leased = q1.lease_due(now=now[0])
+        assert leased is not None and leased.message_id == 7810
+        now[0] += 1.0
+        q1.enqueue(
+            chat_id=-2001, message_id=7811, chat_type="supergroup", plain="B v1",
+            html=None, is_edit=False, update_id=2, message_date_ts=now[0],
+            length_limit=4096, reason="test", initial_delay_seconds=0.0,
+        )
+        now[0] += 1.0
+        q1.enqueue(
+            chat_id=-2001, message_id=7810, chat_type="supergroup", plain="A v2",
+            html=None, is_edit=True, update_id=3, message_date_ts=now[0],
+            length_limit=4096, reason="edit", initial_delay_seconds=0.0,
+        )
+    finally:
+        q1.close()
+
+    q2 = ChannelTaskQueue(max_size=1, post_max_age_seconds=86400.0, storage_path=db_path, clock=lambda: now[0] + 1.0)
+    try:
+        kept = q2.get(-2001, 7810)
+        assert kept is not None and kept.plain == "A v2" and kept.update_id == 3 and kept.is_edit
+        assert kept.state == ChannelTaskState.PENDING
+        assert q2.get(-2001, 7811) is None
+        assert q2.stats().dropped_overflow == 1
+    finally:
+        q2.close()
+
+
+def test_sqlite_queue_legacy_exists_permission_error_locks_fail_closed(monkeypatch, tmp_path):
+    db_path = tmp_path / "perm.db"
+    orig_exists = Path.exists
+
+    def deny_legacy_json(self):
+        if self.name == "perm.json":
+            raise PermissionError("blocked")
+        return orig_exists(self)
+
+    monkeypatch.setattr(Path, "exists", deny_legacy_json)
+    q = ChannelTaskQueue(storage_path=db_path)
+    try:
+        assert q.is_persistence_corrupt()
+        assert q.persistence_error() == "persistence_insecure_permissions"
+    finally:
+        q.close()
 
 
 def test_sqlite_queue_int64_overflow_fails_closed_and_rolls_back_cleanly(tmp_path):

@@ -367,7 +367,7 @@ def _env_num(
         value = parser(raw)
     except ValueError:
         raise BotConfigError(f"{name} must be {label} between {minimum} and {maximum}") from None
-    if not math.isfinite(value) or not minimum <= value <= maximum:
+    if (isinstance(value, float) and not math.isfinite(value)) or not minimum <= value <= maximum:
         raise BotConfigError(f"{name} must be between {minimum} and {maximum}")
     return value
 
@@ -1042,21 +1042,23 @@ async def _stop_channel_queue_on_stop(application: Application) -> None:
 async def _close_backend_on_shutdown(application: Application) -> None:
     bot_data = getattr(application, "bot_data", None) or {}
     errors: list[BaseException] = []
-    for step in (
-        lambda: _stop_channel_delivery_and_queue(bot_data),
-        lambda: bot_data[CORE_BACKEND_KEY].aclose() if bot_data.get(CORE_BACKEND_KEY) is not None else None,
-    ):
-        try:
-            coro = step()
-            if coro is not None:
-                await coro
-        except Exception as exc:  # noqa: BLE001 - continue remaining cleanup
-            errors.append(exc)
-    if isinstance(queue := bot_data.get(CHANNEL_QUEUE_KEY), ChannelTaskQueue):
-        try:
-            queue.close()
-        except Exception as exc:  # noqa: BLE001 - report original error below
-            errors.append(exc)
+    try:
+        for step in (
+            lambda: _stop_channel_delivery_and_queue(bot_data),
+            lambda: bot_data[CORE_BACKEND_KEY].aclose() if bot_data.get(CORE_BACKEND_KEY) is not None else None,
+        ):
+            try:
+                coro = step()
+                if coro is not None:
+                    await coro
+            except Exception as exc:  # noqa: BLE001 - continue remaining cleanup
+                errors.append(exc)
+    finally:
+        if isinstance(queue := bot_data.get(CHANNEL_QUEUE_KEY), ChannelTaskQueue):
+            try:
+                queue.close()
+            except Exception as exc:  # noqa: BLE001 - report original error below
+                errors.append(exc)
     if errors:
         raise errors[0]
 

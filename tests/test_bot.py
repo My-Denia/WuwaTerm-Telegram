@@ -1956,7 +1956,8 @@ def test_automatic_channel_forward_matches_only_the_message_handler(sample_db):
     assert isinstance(matched[0], MessageHandler)
 
 
-def test_group_tr_member_gets_one_line_rejection_and_zero_llm(monkeypatch, sample_db):
+@pytest.mark.parametrize("handler", [term_command, sentence_command])
+def test_group_tr_member_gets_one_line_rejection_and_zero_llm(handler, monkeypatch, sample_db):
     calls = []
     enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: "should not run")
     update, message = fake_update(
@@ -1964,7 +1965,7 @@ def test_group_tr_member_gets_one_line_rejection_and_zero_llm(monkeypatch, sampl
     )
     context = fake_context(sample_db, ["今汐说声骸很强"], member_status="member")
 
-    asyncio.run(term_command(update, context))
+    asyncio.run(handler(update, context))
 
     assert message.replies == [(DEFAULT_GROUP_TR_REJECT_TEXT, 900)]
     assert message.replies[0][0] == "仅群管理员可用 /tr\nOnly group admins can use /tr"
@@ -2156,13 +2157,14 @@ def test_group_tr_member_lookup_failure_fails_closed_and_uncached(sample_db):
     assert context.bot.member_calls == [(-2001, 42), (-2001, 42)]
 
 
-def test_private_tr_stranger_gets_one_line_rejection_and_zero_llm(monkeypatch, sample_db):
+@pytest.mark.parametrize("handler", [term_command, sentence_command])
+def test_private_tr_stranger_gets_one_line_rejection_and_zero_llm(handler, monkeypatch, sample_db):
     calls = []
     enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: "should not run")
     update, message = fake_update(chat_id=2, chat_type="private", user_id=22)
     context = fake_context(sample_db, ["今汐说声骸很强"])
 
-    asyncio.run(term_command(update, context))
+    asyncio.run(handler(update, context))
 
     assert message.replies == [(DEFAULT_PRIVATE_TR_REJECT_TEXT, None)]
     assert calls == [] and context.bot.member_calls == []
@@ -2211,6 +2213,10 @@ def test_from_env_defaults_and_parsing(monkeypatch, caplog):
     assert cfg.rate_limit_per_minute == BotConfig().rate_limit_per_minute
     assert cfg.group_tr_reject_text == "管理员专用。" and cfg.private_tr_reject_text == "老板专用。"
     assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
+
+    monkeypatch.setenv("WUWATERM_RATE_LIMIT_PER_MINUTE", "9" * 310)
+    with pytest.raises(BotConfigError, match="WUWATERM_RATE_LIMIT_PER_MINUTE"):
+        BotConfig.from_env()
 
 
 def test_long_query_never_enters_fuzzy_table_scan(sample_db, monkeypatch):
@@ -3612,6 +3618,38 @@ def test_shutdown_continues_all_cleanup_steps_when_earlier_step_fails(
         asyncio.run(app.post_shutdown(app))
 
     assert events == ["queue.stop", "backend.aclose", "queue.close"]
+
+
+def test_shutdown_closes_queue_and_wipes_body_on_cancelled_error(monkeypatch, sample_db):
+    from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY, CORE_BACKEND_KEY
+
+    app = create_application(
+        "123:ABC",
+        sample_db,
+        config=BotConfig(core_mode="http", core_api_url="http://127.0.0.1:8788"),
+    )
+    queue = app.bot_data[CHANNEL_QUEUE_KEY]
+    backend = app.bot_data[CORE_BACKEND_KEY]
+    task = queue.enqueue(
+        chat_id=-2001, message_id=950, chat_type="supergroup", plain="secret body",
+        html=None, is_edit=False, update_id=1, message_date_ts=None,
+        length_limit=4096, reason="test",
+    )
+    assert task is not None
+
+    orig_backend_aclose = backend.aclose
+
+    async def cancelled_backend_aclose():
+        await orig_backend_aclose()
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(backend, "aclose", cancelled_backend_aclose)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(app.post_shutdown(app))
+
+    assert queue._conn is None
+    assert task.plain == ""
 
 
 def test_channel_queue_stop_is_idempotent_on_repeated_calls(tmp_path):
