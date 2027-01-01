@@ -1042,9 +1042,11 @@ async def _stop_channel_queue_on_stop(application: Application) -> None:
 async def _close_backend_on_shutdown(application: Application) -> None:
     bot_data = getattr(application, "bot_data", None) or {}
     errors: list[BaseException] = []
+    index = bot_data.get(CHANNEL_REPLY_INDEX_KEY)
     try:
         for step in (
             lambda: _stop_channel_delivery_and_queue(bot_data),
+            lambda: index.flush_diagnostics() if isinstance(index, ChannelReplyIndex) else None,
             lambda: bot_data[CORE_BACKEND_KEY].aclose() if bot_data.get(CORE_BACKEND_KEY) is not None else None,
         ):
             try:
