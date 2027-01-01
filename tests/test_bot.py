@@ -1381,7 +1381,7 @@ def test_create_application_wires_http_timeout(sample_db):
     assert translator.timeout_seconds == 12.5
 
 
-def test_reply_retries_once_after_flood_wait(caplog, sample_db):
+def test_reply_retries_once_after_flood_wait(caplog):
     update, message = fake_update(
         reply_raises=lambda _text, _kwargs, attempt: (
             RetryAfter(0) if attempt == 1 else None
@@ -1394,7 +1394,7 @@ def test_reply_retries_once_after_flood_wait(caplog, sample_db):
     assert "flood wait" in caplog.text
 
 
-def test_reply_flood_wait_gives_up_after_one_retry(sample_db):
+def test_reply_flood_wait_gives_up_after_one_retry():
     update, message = fake_update(
         reply_raises=lambda _text, _kwargs, _attempt: RetryAfter(0)
     )
@@ -4711,7 +4711,7 @@ def test_telegram_reply_renders_outcomes_at_the_adapter_seam():
     ],
 )
 def test_bad_request_is_html_parse_error_matches_telegram_variants(
-    monkeypatch, sample_db, error_message
+    monkeypatch, error_message
 ):
     from wuwaterm_telegram.bot import _bad_request_is_html_parse_error
 

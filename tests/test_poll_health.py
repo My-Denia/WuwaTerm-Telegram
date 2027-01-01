@@ -51,8 +51,24 @@ def test_ready_requires_live_sentinel_and_does_not_touch_state(monkeypatch, tmp_
             os.close(sentinel)
 
 
-@pytest.mark.parametrize("kind", ["old-boot", "dead-pid", "reused-pid", "stale", "future", "fd-reused", "unknown-field"])
-def test_bad_or_stale_process_identity_is_not_ready(monkeypatch, tmp_path, kind):
+def test_poll_is_ready_through_exactly_90_seconds(monkeypatch, tmp_path):
+    monkeypatch.setattr(poll_health, "HEALTH_DIR", tmp_path)
+    now_ns = 1_000_000_000
+    monkeypatch.setattr(time, "monotonic_ns", lambda: now_ns)
+    sentinel = _sentinel()
+    try:
+        poll_health.record_success(sentinel)
+        now_ns += 90_000_000_000
+        assert poll_health.health()["status"] == "ready"
+        now_ns += 1
+        with pytest.raises(ValueError):
+            poll_health.health()
+    finally:
+        os.close(sentinel)
+
+
+@pytest.mark.parametrize("kind", ["old-boot", "dead-pid", "reused-pid", "future", "fd-reused", "unknown-field"])
+def test_bad_process_identity_is_not_ready(monkeypatch, tmp_path, kind):
     monkeypatch.setattr(poll_health, "HEALTH_DIR", tmp_path)
     sentinel = _sentinel()
     try:
@@ -65,8 +81,6 @@ def test_bad_or_stale_process_identity_is_not_ready(monkeypatch, tmp_path, kind)
             record["pid"] = 99999999
         elif kind == "reused-pid":
             record["start_ticks"] += 1
-        elif kind == "stale":
-            record["success_monotonic_ns"] = time.monotonic_ns() - 91_000_000_000
         elif kind == "future":
             record["success_monotonic_ns"] = time.monotonic_ns() + 10_000_000_000
         elif kind == "fd-reused":

@@ -6,7 +6,6 @@ from wuwaterm_telegram.review_jobs import (
     WAITER_ALREADY,
     WAITER_FULL,
     WAITER_QUEUED,
-    ReviewJob,
     ReviewJobStore,
     StoreFullError,
 )
@@ -239,17 +238,21 @@ def test_waiters_are_deduplicated_capped_and_drained():
     assert small.waiter_limit == 0 and small.join_waiters(one, 2, None) == WAITER_FULL
 
 
-def test_the_job_and_the_store_keep_no_write_only_shortcut_state():
-    """MY-338 (4): the newest-result helper and the job's keyboard id are gone."""
-    assert not hasattr(ReviewJobStore, "latest_done")
-    assert "keyboard_message_id" not in ReviewJob.__dataclass_fields__
+def test_default_chat_limit_is_five_running_jobs_for_30_minutes():
+    clock = Clock()
+    store = ReviewJobStore(clock=clock)
+    jobs = [store.create(1, None, str(i), "a", "en") for i in range(5)]
+    clock.now += 1799
+    assert store.get(1, jobs[0].id) is jobs[0]
+    with pytest.raises(StoreFullError):
+        store.create(1, None, "sixth", "a", "en")
+    clock.now += 1
+    assert store.get(1, jobs[0].id) is None
+    store.create(1, None, "sixth", "a", "en")
 
 
-def test_my242_limits_and_user_id_none_never_collides():
+def test_user_id_none_never_collides():
     store = ReviewJobStore()
-    assert store._ttl == 1800.0
-    assert store._max == 5
-
     first = store.create(1, None, "甲", "a", "en")
     assert store.find_owner_duplicate(1, first.content_key, None) is None
     assert store.join_waiters(first, None, "u1") == WAITER_QUEUED

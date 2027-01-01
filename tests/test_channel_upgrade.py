@@ -754,25 +754,28 @@ def test_channel_queue_rejects_stale_update_id_and_retains_inflight_supersede(
         reason="timeout",
     )
     assert t20 is not None
-    # Older or equal update_id must not overwrite pending v20.
-    stale = queue.enqueue(
-        chat_id=-2001,
-        message_id=7100,
-        chat_type="supergroup",
-        plain="v19",
-        html=None,
-        is_edit=True,
-        update_id=19,
-        message_date_ts=now[0],
-        length_limit=4096,
-        reason="timeout",
-    )
-    assert stale is t20
-    assert t20.plain == "v20"
-    assert t20.update_id == 20
+    retry_at = t20.next_attempt_at
+    for update_id in (19, 20):
+        stale = queue.enqueue(
+            chat_id=-2001,
+            message_id=7100,
+            chat_type="supergroup",
+            plain=f"replayed v{update_id}",
+            html=None,
+            is_edit=True,
+            update_id=update_id,
+            message_date_ts=now[0],
+            length_limit=4096,
+            reason="timeout",
+            initial_delay_seconds=60.0,
+        )
+        assert stale is t20
+        assert t20.plain == "v20"
+        assert t20.update_id == 20
+        assert t20.next_attempt_at == retry_at
 
-    # Advance past backoff so v20 runs IN_FLIGHT; enqueue stale v19 and newer v21 mid-flight.
-    now[0] += 5.0
+    # Run v20 at its original retry time, then enqueue v19 and v21 mid-flight.
+    now[0] = retry_at
     seen_order: list[tuple[int | None, str]] = []
 
     async def runner(task):

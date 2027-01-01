@@ -4396,9 +4396,7 @@ def test_channel_takeover_edit_revoked_or_expired_sends_neither_and_records_both
     asyncio.run(run())
 
 
-def test_channel_deadline_converts_wall_clock_to_monotonic_and_picks_earliest(
-    sample_db,
-):
+def test_channel_deadline_converts_wall_clock_to_monotonic_and_picks_earliest():
     from wuwaterm_telegram.channel import _compute_channel_operation_timeout_seconds
 
     cfg = BotConfig(

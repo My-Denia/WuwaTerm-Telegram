@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -11,9 +12,7 @@ from wuwaterm.data_source import SourceProvenance
 from wuwaterm.db import create_database
 
 
-@pytest.fixture()
-def sample_data_dir(tmp_path: Path) -> Path:
-    root = tmp_path / "wutheringdata"
+def _write_sample_data(root: Path) -> None:
     (root / "ConfigDB").mkdir(parents=True)
     (root / "TextMap" / "zh-Hans").mkdir(parents=True)
     (root / "TextMap" / "en").mkdir(parents=True)
@@ -92,12 +91,14 @@ def sample_data_dir(tmp_path: Path) -> Path:
             json.dumps(mapping, ensure_ascii=False),
             encoding="utf-8",
         )
-    return root
 
 
-@pytest.fixture()
-def sample_db(tmp_path: Path, sample_data_dir: Path) -> Path:
-    db_path = tmp_path / "terms.db"
+@pytest.fixture(scope="session")
+def _sample_db_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    root = tmp_path_factory.mktemp("sample-db-template")
+    sample_data_dir = root / "wutheringdata"
+    _write_sample_data(sample_data_dir)
+    db_path = root / "terms.db"
     profile = get_source_profile("dimbreath_legacy")
     create_database(
         db_path,
@@ -112,6 +113,15 @@ def sample_db(tmp_path: Path, sample_data_dir: Path) -> Path:
             changelist="fixture-unavailable",
         ),
     )
+    db_path.chmod(0o400)
+    return db_path
+
+
+@pytest.fixture
+def sample_db(tmp_path: Path, _sample_db_template: Path) -> Path:
+    db_path = tmp_path / "terms.db"
+    shutil.copy2(_sample_db_template, db_path)
+    db_path.chmod(0o600)  # copy2 preserves the template's read-only mode.
     return db_path
 
 
