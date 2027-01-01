@@ -8,6 +8,7 @@ import json
 import httpx
 import pytest
 
+from wuwaterm_telegram.channel_queue import ChannelTaskQueue
 from wuwaterm_telegram.core_backend import (
     CAP_DICTIONARY_FALLBACK,
     CAP_DICTIONARY_IDENTITY,
@@ -359,7 +360,7 @@ def test_http_backend_wires_channel_commands_and_review_without_local_llm(
         CORE_BACKEND_KEY,
         RATE_LIMITER_KEY,
         REJECT_LIMITER_KEY,
-        AdminStatusCache,
+        admin_cache,
         BotConfig,
         ChannelReplyIndex,
         PerChatRateLimiter,
@@ -443,14 +444,14 @@ def test_http_backend_wires_channel_commands_and_review_without_local_llm(
         )
         try:
             config = BotConfig(owner_user_id=11, channel_llm_calls_per_minute=20)
-            settings = ChatSettings(sample_db.parent / "http_chat_settings.json")
+            settings = ChatSettings(ChannelTaskQueue())
             settings.allow(-2001)
             bot_data = {
                 CORE_BACKEND_KEY: backend,
                 CONFIG_KEY: config,
                 RATE_LIMITER_KEY: PerChatRateLimiter(limit=10),
                 REJECT_LIMITER_KEY: PerChatRateLimiter(limit=10),
-                ADMIN_CACHE_KEY: AdminStatusCache(),
+                ADMIN_CACHE_KEY: admin_cache(),
                 CHANNEL_REPLY_INDEX_KEY: ChannelReplyIndex(ttl_seconds=3600.0),
                 CHAT_SETTINGS_KEY: settings,
             }
@@ -534,7 +535,7 @@ def test_http_channel_post_over_200_chars_skips_terms_and_translates(
         CORE_BACKEND_KEY,
         RATE_LIMITER_KEY,
         REJECT_LIMITER_KEY,
-        AdminStatusCache,
+        admin_cache,
         BotConfig,
         ChannelReplyIndex,
         PerChatRateLimiter,
@@ -605,14 +606,14 @@ def test_http_channel_post_over_200_chars_skips_terms_and_translates(
         )
         try:
             config = BotConfig(owner_user_id=11, channel_llm_calls_per_minute=20)
-            settings = ChatSettings(sample_db.parent / "http_224_settings.json")
+            settings = ChatSettings(ChannelTaskQueue())
             settings.allow(-2001)
             bot_data = {
                 CORE_BACKEND_KEY: backend,
                 CONFIG_KEY: config,
                 RATE_LIMITER_KEY: PerChatRateLimiter(limit=10),
                 REJECT_LIMITER_KEY: PerChatRateLimiter(limit=10),
-                ADMIN_CACHE_KEY: AdminStatusCache(),
+                ADMIN_CACHE_KEY: admin_cache(),
                 CHANNEL_REPLY_INDEX_KEY: ChannelReplyIndex(ttl_seconds=3600.0),
                 CHAT_SETTINGS_KEY: settings,
             }
@@ -2119,7 +2120,7 @@ def test_http_interactive_dictionary_substitution_and_quota_notice(html):
         body = json.loads(request.content)
         assert body["fallback"] == "dictionary" and "protected" not in body
         if body["text"] == "今汐装备了声骸":
-            return httpx.Response(200, json={"kind": "dictionary_fallback", "text": "Jinhsi装备了Echo"})
+            return httpx.Response(200, json={"kind": "dictionary_fallback", "text": "Jinhsi装备了Echo", "direction": "en"})
         return httpx.Response(503, json={"error": {"code": "llm_budget_exhausted"}})
 
     async def exercise():
@@ -2212,3 +2213,54 @@ def test_lookup_terms_rejects_malformed_200_payload(response_kwargs):
             await backend.aclose()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda data: data.pop("knowledge_status"),
+    lambda data: data["dossiers"][0].pop("zh"),
+    lambda data: data["dossiers"][0].update(summary=False),
+    lambda data: data.update(unrecognized="private"),
+    lambda data: data["official"].update(unrecognized="private"),
+])
+def test_inspect_invalid_contract_is_not_rendered(mutate):
+    payload = _inspect_wire_payload()
+    mutate(payload)
+
+    async def exercise():
+        backend = _inspect_http_backend(payload)
+        try:
+            with pytest.raises(CoreBackendError) as error:
+                await backend.inspect_knowledge("声骸")
+            assert error.value.code == "invalid_response"
+            assert "private" not in str(error.value)
+        finally:
+            await backend.aclose()
+
+    asyncio.run(exercise())
+
+
+def test_probe_retries_transient_get_but_never_replays_a_post():
+    paths = []
+
+    def handle(request):
+        paths.append(request.url.path)
+        if len(paths) == 1:
+            raise httpx.ConnectTimeout("fixture")
+        if request.url.path == "/v1/meta":
+            return httpx.Response(200, json=_meta_payload())
+        if request.url.path == "/v1/capabilities":
+            return httpx.Response(200, json={"capabilities": [CAP_DOCUMENT]})
+        raise httpx.ReadTimeout("fixture")
+
+    async def exercise():
+        backend = HttpCoreBackend("https://core.invalid", transport=httpx.MockTransport(handle))
+        try:
+            await backend.probe_capabilities()
+            with pytest.raises(CoreBackendError) as error:
+                await backend.query_knowledge("声骸")
+            assert error.value.code == "timeout"
+        finally:
+            await backend.aclose()
+
+    asyncio.run(exercise())
+    assert paths == ["/v1/meta", "/v1/meta", "/v1/capabilities", "/v1/knowledge/query"]

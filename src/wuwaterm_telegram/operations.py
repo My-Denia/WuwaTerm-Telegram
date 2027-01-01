@@ -13,6 +13,7 @@ import re
 import stat
 import sys
 
+from .state_files import has_migration_archive
 from .state_paths import state_paths
 
 
@@ -157,7 +158,7 @@ def _can_access(path: Path, mode: int) -> bool:
     return os.access(path, mode, **options)
 
 
-def _preflight_target(kind: str, entry: Path, resolved: Path, lock: Path | None = None) -> None:
+def _preflight_target(entry: Path, resolved: Path) -> None:
     """Check metadata/access for the operations this state kind will perform."""
     try:
         info = resolved.stat()
@@ -166,9 +167,7 @@ def _preflight_target(kind: str, entry: Path, resolved: Path, lock: Path | None 
     if info is not None and (not stat.S_ISREG(info.st_mode) or not _can_access(resolved, os.R_OK)):
         raise OperationsError("existing state target is not readable")
 
-    # ChatSettings resolves its leaf in __init__; the reply index keeps its
-    # original leaf for os.replace while following that leaf for reading.
-    destination = resolved if kind == "chat-settings" else entry
+    destination = entry
     parent = destination.parent
     try:
         parent_info = parent.stat()
@@ -195,16 +194,6 @@ def _preflight_target(kind: str, entry: Path, resolved: Path, lock: Path | None 
             if entry_info is not None and uid not in (0, parent_info.st_uid, entry_info.st_uid):
                 raise OperationsError("sticky directory prevents replacing state entry")
 
-    if kind == "chat-settings":
-        assert lock is not None
-        try:
-            lock_info = lock.lstat()
-        except FileNotFoundError:
-            lock_info = None
-        if lock_info is not None and (not stat.S_ISREG(lock_info.st_mode)
-                                      or not _can_access(lock, os.R_OK | os.W_OK)):
-            raise OperationsError("state lock is not readable and writable")
-
 
 def state_plan(db_path: Path, mount_args: list[str]) -> dict[str, object]:
     mounts = _mounts(mount_args)
@@ -220,17 +209,13 @@ def state_plan(db_path: Path, mount_args: list[str]) -> dict[str, object]:
         )
         target = paths.effective
         legacy = paths.legacy
+        mapped_legacy = None
         if resolver:
             mapped = resolver.resolve(target)
-            destination = mapped.referent if kind == "chat-settings" else mapped.entry
+            destination = mapped.entry
             if destination.mount[2]:
                 raise OperationsError("target is mounted read-only")
-            lock = None
-            if kind == "chat-settings":
-                lock = resolver.entry(destination.container.with_name(destination.container.name + ".lock"))
-                if lock.mount[2]:
-                    raise OperationsError("target is mounted read-only")
-            _preflight_target(kind, mapped.entry.host, mapped.referent.host, lock.host if lock else None)
+            _preflight_target(mapped.entry.host, mapped.referent.host)
             host_target = destination.host
             mapped_legacy = (resolver.resolve(legacy).referent
                              if paths.migration_target is not None else None)
@@ -238,10 +223,10 @@ def state_plan(db_path: Path, mount_args: list[str]) -> dict[str, object]:
         else:
             host_target, host_legacy = target, legacy
         action = "none"
-        if paths.migration_target is not None and host_legacy.exists():
+        if paths.migration_target is not None and not has_migration_archive(host_target) and host_legacy.exists():
             if (mapped.referent.host.exists() if resolver else host_target.exists()):
                 action = "validate-existing"
-            elif ((mapped_legacy.container != mapped.referent.container) if resolver
+            elif ((mapped_legacy.container != mapped.referent.container) if mapped_legacy
                   else host_legacy.resolve(strict=False) != host_target.resolve(strict=False)):
                 if resolver and mapped.entry.host.is_symlink() and not mapped.referent.host.exists():
                     raise OperationsError("legacy state cannot be copied to a dangling target")
@@ -255,7 +240,20 @@ def state_plan(db_path: Path, mount_args: list[str]) -> dict[str, object]:
             "mapped_target": str(host_target) if mounts else None,
             "mapped_legacy": str(host_legacy) if mounts and paths.migration_target is not None else None,
         }
-    return {"database_path": str(db_path), "kinds": plans}
+    database = state_paths(
+        db_path, filename="channel_queue.db",
+        explicit_path=os.getenv("WUWATERM_CHANNEL_QUEUE_PATH", "").strip() or None,
+        state_dir=os.getenv("WUWATERM_STATE_DIR", "").strip() or None,
+        resolve=(lambda path: resolver.resolve(path).referent.container) if resolver else None,
+    ).effective
+    if database.suffix.lower() == ".json":
+        database = database.with_suffix(".db")
+    if resolver:
+        mapped_db = resolver.resolve(database).referent
+        if mapped_db.mount[2]:
+            raise OperationsError("target is mounted read-only")
+        _preflight_target(mapped_db.host, mapped_db.host)
+    return {"database_path": str(db_path), "state_database": str(database), "kinds": plans}
 
 
 def _max_age(value: str) -> int:

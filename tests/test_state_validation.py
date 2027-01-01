@@ -8,7 +8,9 @@ import sys
 
 import pytest
 
-from wuwaterm_telegram.settings import ChatSettings, ChatSettingsError
+from wuwaterm_telegram.channel_queue import ChannelTaskQueue
+from wuwaterm_telegram.settings import ChatSettings
+from wuwaterm_telegram.state_validation import LegacyReplies
 
 
 def _run_validator(*args: str | Path, cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -131,17 +133,17 @@ def test_invalid_usage_exits_two(tmp_path, args):
     assert result.returncode == 2
 
 
-def test_strict_validation_keeps_loose_load_and_refuse_overwrite(tmp_path):
+def test_strict_validation_blocks_partial_authorization_and_overwrite(tmp_path):
     path = tmp_path / "settings"
     original = b'{"public":{"-17":true,"01":true},"allowed":[-17,true]}'
     path.write_bytes(original)
 
     assert _run_validator(path, "chat-settings", cwd=tmp_path).returncode == 1
-    settings = ChatSettings(path)
-    assert settings.is_public(-17)
-    assert settings.is_allowed(-17)
+    settings = ChatSettings(ChannelTaskQueue(storage_path=tmp_path / "queue.db", legacy_settings=path))
+    assert not settings.is_public(-17)
+    assert not settings.is_allowed(-17)
     assert not settings.is_allowed(1)
-    with pytest.raises(ChatSettingsError):
+    with pytest.raises(OSError):
         settings.allow(-18)
     assert path.read_bytes() == original
 
@@ -186,3 +188,35 @@ sys.addaudithook(audit)
     assert result.returncode == 0, result.stderr
     assert result.stdout == result.stderr == ""
     assert _file_identity(path) == before
+
+
+VALID_PAYLOAD = {
+    "version": 1,
+    "entries": [
+        {
+            "chat_id": -2001,
+            "message_id": 4001,
+            "expires_at": 1100.0,
+            "reply_message_ids": [5001],
+        }
+    ],
+}
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda payload: payload.update(version=999),
+        lambda payload: payload["entries"][0].update(chat_id=True),
+        lambda payload: payload["entries"][0].update(message_id=1.5),
+        lambda payload: payload["entries"][0].update(expires_at=float("nan")),
+        lambda payload: payload["entries"][0].update(reply_message_ids=[False]),
+        lambda payload: payload["entries"][0].update(reply_message_ids=[]),
+    ],
+)
+def test_channel_reply_schema_rejects_ambiguous_types(mutate) -> None:
+    payload = json.loads(json.dumps(VALID_PAYLOAD))
+    mutate(payload)
+
+    with pytest.raises(ValueError):
+        LegacyReplies.model_validate_json(json.dumps(payload))

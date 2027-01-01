@@ -7,7 +7,6 @@ import pytest
 
 import wuwaterm_telegram.bot as bot
 from wuwaterm_telegram.runtime_keys import CHAT_SETTINGS_KEY
-from wuwaterm_telegram.settings import ChatSettingsError
 
 
 LEGACY = '{"public":{"-2001":true},"allowed":[-2001]}'
@@ -25,7 +24,7 @@ def test_corrupt_target_without_legacy_loads_closed_and_refuses_overwrite(monkey
     application = bot.create_application('123:LOCAL', sample_db, config=bot.BotConfig())
     settings = application.bot_data[CHAT_SETTINGS_KEY]
     assert not settings.is_allowed(-2001)
-    with pytest.raises(ChatSettingsError):
+    with pytest.raises(OSError):
         settings.allow(-2001)
     assert not settings.is_allowed(-2001)
     assert target.read_text() == '{broken'

@@ -294,7 +294,7 @@ def swappable_core_http_server(*, required_token: str | None = None):
                     self._send_json(
                         200,
                         {
-                            "kind": "dictionary",
+                            "kind": "exact",
                             "text": "Echo",
                             "direction": "en",
                             "dictionary_miss": False,
@@ -508,11 +508,10 @@ def test_pure_http_mode_full_pipeline_without_local_db(monkeypatch, tmp_path, ca
         settings = app.bot_data[CHAT_SETTINGS_KEY]
         reply_index = app.bot_data[CHANNEL_REPLY_INDEX_KEY]
         channel_queue = app.bot_data[CHANNEL_QUEUE_KEY]
-        assert settings.path == state_dir / "chat_settings.json"
-        assert reply_index.storage_path == state_dir / "channel_replies.json"
+        assert settings.queue is reply_index.queue is channel_queue
         assert channel_queue.storage_path == state_dir / "channel_queue.db"
         settings.allow(-2001)
-        assert (state_dir / "chat_settings.json").exists()
+        assert (state_dir / "channel_queue.db").exists()
 
         # 2. operations.health passes via Core API /v1/meta (+ /v1/capabilities + /v1/dictionary),
         #    with zero local terms.db and zero token leak.
@@ -891,11 +890,10 @@ def test_http_mode_state_paths_fallback_to_db_parent_without_db_file(monkeypatch
 
     app = create_application("123456:TESTTOKEN", missing_db)
     try:
-        assert app.bot_data[CHAT_SETTINGS_KEY].path == db_parent / "chat_settings.json"
-        assert app.bot_data[CHANNEL_REPLY_INDEX_KEY].storage_path == db_parent / "channel_replies.json"
+        assert app.bot_data[CHAT_SETTINGS_KEY].queue is app.bot_data[CHANNEL_REPLY_INDEX_KEY].queue
         assert app.bot_data[CHANNEL_QUEUE_KEY].storage_path == db_parent / "channel_queue.db"
         app.bot_data[CHAT_SETTINGS_KEY].allow(-4001)
-        assert (db_parent / "chat_settings.json").exists()
+        assert (db_parent / "channel_queue.db").exists()
         assert not missing_db.exists()
     finally:
         asyncio.run(app.post_shutdown(app))

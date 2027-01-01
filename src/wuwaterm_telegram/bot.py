@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import math
 import os
@@ -14,7 +13,7 @@ import traceback
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from enum import Enum
+from cachetools import TTLCache
 from pathlib import Path
 from typing import Any, Literal
 
@@ -48,7 +47,6 @@ from .channel_operations import (
     ChannelOperationRegistry,
 )
 from .channel_queue import (
-    ChannelQueueStats,
     ChannelTaskQueue,
     ChannelTaskState,
     DEFAULT_DELIVERY_UNKNOWN_MAX_SIZE,
@@ -58,7 +56,7 @@ from .channel_queue import (
     DEFAULT_SHUTDOWN_DELIVERY_GRACE_SECONDS,
 )
 from .channel_reply_index import ChannelReplyIndex
-from .channel_reply_schema import ChannelReplyPayloadError, parse_channel_reply_payload
+from .state_validation import LegacyReplies, LegacySettings
 from .channel_runtime import ChannelRuntime
 from .core_backend import (
     CoreBackendError,
@@ -101,8 +99,8 @@ from .runtime_keys import (
     RATE_LIMITER_KEY,
     REJECT_LIMITER_KEY,
 )
-from .state_files import sync_parent
-from .settings import ChatSettings, ChatSettingsDurabilityError, ChatSettingsError
+from .state_files import has_migration_archive, sync_parent
+from .settings import ChatSettings
 from .state_paths import state_paths
 from .telegram_html import (
     prepare_telegram_chunks,
@@ -207,10 +205,6 @@ SETTINGS_DENY_NOT_PERSISTED_NOTICE = (
     "设置已在当前进程中关闭，但未能持久化；重启后可能恢复，请稍后重试。\n"
     "The setting is disabled in this process but was not persisted; it may return after restart, so retry."
 )
-SETTINGS_DURABILITY_UNCERTAIN_NOTICE = (
-    "设置已应用，但无法确认存储持久性；请检查当前状态并重试确认。\n"
-    "The setting was applied, but storage durability is uncertain; check the current state and retry."
-)
 # Group authorization gate: shown once before the bot leaves a chat it was
 # added to that is not authorized.
 UNAUTHORIZED_GROUP_NOTICE = (
@@ -265,6 +259,7 @@ HELP_TEXT = (
     "/about — 词典来源、词条数与限额 / dictionary source, term count and limits\n"
     "/status — 运行状态，仅 bot 主人，其他人不回复（/status unknown 查看或处置未知投递，主人或本群管理员）/ runtime status, owner only "
     "(/status unknown inspects, resends, or discards unknown deliveries for owner/group admins)\n"
+    "/unknown_deliveries — 查看未知投递 / list unknown deliveries\n"
     "/public on|off|status — 是否允许全体群成员使用翻译命令，仅群管理员 / open the "
     "translate commands to all members, group admins only\n"
     "/grant — 授权本群（/grant list 查看名单），仅 bot 主人 / authorize this chat "
@@ -617,54 +612,8 @@ def _owner_user_id_from_env() -> int | None:
 
 
 
-class AdminStatusCache:
-    """Short-TTL cache of getChatMember admin verdicts per (chat, user)."""
-
-    def __init__(
-        self,
-        ttl_seconds: float = ADMIN_STATUS_CACHE_TTL_SECONDS,
-        *,
-        max_entries: int = ADMIN_CACHE_MAX_ENTRIES,
-    ):
-        if max_entries < 1:
-            raise ValueError("max_entries must be at least 1")
-        self.ttl_seconds = ttl_seconds
-        self.max_entries = max_entries
-        self._entries: dict[tuple[int, int], tuple[float, bool]] = {}
-
-    def get(self, chat_id: int, user_id: int, now: float | None = None) -> bool | None:
-        now = time.monotonic() if now is None else now
-        key = (chat_id, user_id)
-        entry = self._entries.get(key)
-        if entry is None:
-            return None
-        expires_at, verdict = entry
-        if now >= expires_at:
-            del self._entries[key]
-            return None
-        return verdict
-
-    def put(self, chat_id: int, user_id: int, verdict: bool, now: float | None = None) -> None:
-        now = time.monotonic() if now is None else now
-        self._entries = {
-            key: entry for key, entry in self._entries.items() if entry[0] > now
-        }
-        self._entries[(chat_id, user_id)] = (now + self.ttl_seconds, verdict)
-        overflow = len(self._entries) - self.max_entries
-        if overflow > 0:
-            oldest = sorted(
-                self._entries,
-                key=lambda key: (self._entries[key][0], key[0], key[1]),
-            )
-            for key in oldest[:overflow]:
-                self._entries.pop(key, None)
-
-    def entry_count(self, now: float | None = None) -> int:
-        now = time.monotonic() if now is None else now
-        self._entries = {
-            key: entry for key, entry in self._entries.items() if entry[0] > now
-        }
-        return len(self._entries)
+def admin_cache() -> TTLCache[tuple[int, int], bool]:
+    return TTLCache(maxsize=ADMIN_CACHE_MAX_ENTRIES, ttl=ADMIN_STATUS_CACHE_TTL_SECONDS)
 
 
 def is_group_chat(update: Update) -> bool:
@@ -1051,7 +1000,7 @@ async def _send_reply_chunk(
     retry_gate=None,
     reply_markup=None,
 ):
-    kwargs = {}
+    kwargs: dict[str, Any] = {}
     if parse_mode is not None:
         kwargs["parse_mode"] = parse_mode
     if reply_markup is not None:
@@ -1148,7 +1097,6 @@ def create_application(
     token: str,
     db_path: str | Path,
     config: BotConfig | None = None,
-    chat_settings: ChatSettings | None = None,
 ) -> Application:
     health_enabled = poll_health.enabled()
     config = config or BotConfig.from_env()
@@ -1156,14 +1104,6 @@ def create_application(
         _, core_url = resolve_core_mode(config.core_mode, config.core_api_url)
     except ValueError as exc:
         raise BotConfigError(str(exc)) from None
-    if chat_settings is None:
-        chat_settings = ChatSettings(_chat_settings_path_from_env(db_path))
-    LOGGER.info(
-        "chat settings path=%s allowed=%d public=%d",
-        chat_settings.path,
-        chat_settings.allowed_count(),
-        chat_settings.public_count(),
-    )
     if health_enabled:
         health_bot = PollHealthBot(token=token)
         updater = PollHealthUpdater(bot=health_bot, update_queue=asyncio.Queue())
@@ -1187,31 +1127,32 @@ def create_application(
     app.bot_data[CORE_BACKEND_KEY] = core_backend
     app.bot_data[RATE_LIMITER_KEY] = PerChatRateLimiter(config.rate_limit_per_minute)
     app.bot_data[REJECT_LIMITER_KEY] = PerChatRateLimiter(config.rate_limit_per_minute)
-    app.bot_data[ADMIN_CACHE_KEY] = AdminStatusCache()
-    app.bot_data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(
-        ttl_seconds=config.channel_max_age_seconds,
-        storage_path=_channel_reply_index_path(config, db_path),
-    )
+    app.bot_data[ADMIN_CACHE_KEY] = admin_cache()
     app.bot_data[CHANNEL_RUNTIME_KEY] = ChannelRuntime(
         max_active=config.llm_max_concurrency,
         max_pending=config.channel_max_pending,
         llm_calls_per_minute=config.channel_llm_calls_per_minute,
     )
     app.bot_data[CHANNEL_OPERATIONS_KEY] = ChannelOperationRegistry()
-    queue_storage_path = (
-        _channel_queue_path(config, db_path) if config.channel_queue_persist else None
-    )
-    app.bot_data[CHANNEL_QUEUE_KEY] = ChannelTaskQueue(
+    settings_path = _chat_settings_path_from_env(db_path)
+    replies_path = _channel_reply_index_path(config, db_path)
+    queue = ChannelTaskQueue(
         max_size=config.channel_queue_max_size,
         ttl_seconds=float(config.channel_queue_ttl_seconds),
         post_max_age_seconds=float(config.channel_max_age_seconds),
         max_attempts=config.channel_queue_max_attempts,
         unknown_max_size=config.channel_queue_unknown_max_size,
         shutdown_delivery_grace_seconds=config.channel_shutdown_delivery_grace_seconds,
-        storage_path=queue_storage_path,
-        reply_index=app.bot_data[CHANNEL_REPLY_INDEX_KEY],
+        storage_path=_channel_queue_path(config, db_path),
+        persist_tasks=config.channel_queue_persist,
+        legacy_settings=settings_path if os.getenv("WUWATERM_SETTINGS_PATH") or settings_path.exists() else None,
+        legacy_replies=replies_path if config.channel_reply_index_path or replies_path.exists() else None,
     )
-    app.bot_data[CHAT_SETTINGS_KEY] = chat_settings
+    app.bot_data[CHANNEL_QUEUE_KEY] = queue
+    app.bot_data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(
+        ttl_seconds=config.channel_max_age_seconds, queue=queue,
+    )
+    app.bot_data[CHAT_SETTINGS_KEY] = ChatSettings(queue)
     app.add_handler(CommandHandler(["tr", "term"], term_command, block=False))
     app.add_handler(CommandHandler(["sentence", "sent"], sentence_command, block=False))
     app.add_handler(CommandHandler("kb", kb_command, block=False))
@@ -1219,6 +1160,7 @@ def create_application(
     app.add_handler(CommandHandler(["help", "start"], help_command))
     app.add_handler(CommandHandler("about", about_command))
     app.add_handler(CommandHandler("status", status_command))
+    app.add_handler(CommandHandler("unknown_deliveries", _unknown_deliveries_command))
     app.add_handler(CommandHandler("public", public_command))
     app.add_handler(CommandHandler("grant", grant_command))
     app.add_handler(CommandHandler("revoke", revoke_command))
@@ -1347,16 +1289,6 @@ async def _close_backend_on_shutdown(application: Application) -> None:
             except Exception as exc:  # noqa: BLE001 - continue remaining cleanup
                 _record_error(exc)
     finally:
-        # Independent of the cleanup steps above: flush queued snapshots
-        # so replies remembered just before exit are durable; otherwise the
-        # offloaded save task can be cancelled during loop teardown and
-        # replayed posts would be retranslated on restart.
-        reply_index = bot_data.get(CHANNEL_REPLY_INDEX_KEY)
-        if isinstance(reply_index, ChannelReplyIndex):
-            try:
-                await reply_index.aflush()
-            except Exception as exc:  # noqa: BLE001 - report original error below
-                _record_error(exc)
         queue = bot_data.get(CHANNEL_QUEUE_KEY)
         if isinstance(queue, ChannelTaskQueue):
             try:
@@ -1415,7 +1347,13 @@ def _state_file_path(
         explicit_path=explicit_path,
         state_dir=os.getenv("WUWATERM_STATE_DIR", "").strip() or None,
     )
-    if paths.migration_target is not None:
+    if paths.migration_target is not None and paths.legacy != paths.effective:
+        if filename == "channel_queue.db":
+            if paths.legacy.exists() and not paths.effective.exists():
+                raise StateMigrationError("move the stopped queue database and its journals to the state directory")
+            return paths.effective
+        if has_migration_archive(paths.effective):
+            return paths.effective
         _migrate_legacy_state_file(paths.legacy, paths.migration_target, label=label)
     return paths.effective
 
@@ -1435,9 +1373,8 @@ def _migrate_legacy_state_file(legacy: Path, target: Path, *, label: str) -> Non
     )
     tmp_path = Path(tmp)
     try:
-        payload = legacy.read_bytes()
         with os.fdopen(fd, "wb") as file:
-            file.write(payload)
+            file.write(legacy.read_bytes())
             file.flush()
             os.fsync(file.fileno())
         _validate_state_file(tmp_path, label=label)
@@ -1458,24 +1395,10 @@ def _migrate_legacy_state_file(legacy: Path, target: Path, *, label: str) -> Non
 
 
 def _validate_state_file(path: Path, *, label: str) -> None:
-    if label == "chat settings":
-        try:
-            ChatSettings(path)._read_state(strict=True)
-        except ChatSettingsError as exc:
-            raise StateMigrationError(f"invalid {label} state file") from exc
-        return
     try:
-        with path.open(encoding="utf-8") as file:
-            payload = json.load(file)
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        raise StateMigrationError(f"invalid {label} state file") from exc
-    if label != "channel reply index":
-        if not isinstance(payload, dict):
-            raise StateMigrationError(f"invalid {label} state file")
-        return
-    try:
-        parse_channel_reply_payload(payload)
-    except ChannelReplyPayloadError as exc:
+        schema = LegacySettings if label == "chat settings" else LegacyReplies
+        schema.model_validate_json(path.read_bytes())
+    except (OSError, ValueError) as exc:
         raise StateMigrationError(f"invalid {label} state file") from exc
 
 
@@ -1872,7 +1795,7 @@ async def _translation_command(
         await reply_to_user(update, usage_notice)
         return
     config: BotConfig = context.application.bot_data[CONFIG_KEY]
-    core_backend = context.application.bot_data.get(CORE_BACKEND_KEY)
+    core_backend = context.application.bot_data[CORE_BACKEND_KEY]
     input_limit = _translation_input_limit(config, request, actor)
     progress = _LongTextProgress(update, context)
     try:
@@ -1936,6 +1859,7 @@ async def public_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     # always be able to close a busy/spammed public chat even when the per-chat
     # translation budget is exhausted.
     chat = update.effective_chat
+    assert chat is not None
     settings: ChatSettings = context.application.bot_data[CHAT_SETTINGS_KEY]
     arg = context.args[0].strip().lower() if context.args else ""
     if arg in {"on", "open", "enable"}:
@@ -1964,13 +1888,6 @@ async def _persist_public(
     try:
         settings.set_public(chat_id, value)
         return True
-    except ChatSettingsDurabilityError as exc:
-        LOGGER.warning(
-            "settings durability uncertain on /public error_type=%s",
-            safe_error_type(exc),
-        )
-        await reply_to_user(update, SETTINGS_DURABILITY_UNCERTAIN_NOTICE)
-        return False
     except OSError as exc:
         LOGGER.warning(
             "settings save failed on /public error_type=%s", safe_error_type(exc)
@@ -2043,35 +1960,17 @@ async def _leave_chat_quietly(
         )
 
 
-class _PersistenceOutcome(Enum):
-    PERSISTED = "persisted"
-    DURABILITY_UNCERTAIN = "durability-uncertain"
-    FAILED = "failed"
-
-
-def _try_persist(action, chat_id: int) -> _PersistenceOutcome:
-    """Run a settings mutation and classify its commit visibility.
-
-    A durability error means replace succeeded and the candidate is visible,
-    while a normal OSError means the mutation did not reach that guarantee.
-    """
+def _try_persist(action, chat_id: int) -> bool:
     try:
         action(chat_id)
-        return _PersistenceOutcome.PERSISTED
-    except ChatSettingsDurabilityError as exc:
-        LOGGER.warning(
-            "settings durability uncertain chat=%s error_type=%s",
-            redact_id(chat_id),
-            safe_error_type(exc),
-        )
-        return _PersistenceOutcome.DURABILITY_UNCERTAIN
+        return True
     except OSError as exc:
         LOGGER.warning(
             "settings write failed chat=%s error_type=%s",
             redact_id(chat_id),
             safe_error_type(exc),
         )
-        return _PersistenceOutcome.FAILED
+        return False
 
 
 async def my_chat_member_handler(
@@ -2095,7 +1994,7 @@ async def my_chat_member_handler(
         and adder.id == config.owner_user_id
     ):
         outcome = _try_persist(settings.allow, chat.id)
-        if outcome is _PersistenceOutcome.FAILED:
+        if not outcome:
             # Could not persist the authorization (disk full / read-only). Fail
             # closed: leave rather than stay in a chat we cannot remember
             # authorizing. The owner can re-add once the file is writable.
@@ -2105,20 +2004,6 @@ async def my_chat_member_handler(
             )
             await _leave_chat_quietly(context, chat.id)
             return
-        if outcome is _PersistenceOutcome.DURABILITY_UNCERTAIN:
-            LOGGER.warning(
-                "owner-add authorization visible but durability uncertain chat=%s",
-                redact_id(chat.id),
-            )
-            try:
-                await context.bot.send_message(
-                    chat.id, SETTINGS_DURABILITY_UNCERTAIN_NOTICE
-                )
-            except TelegramError as exc:
-                LOGGER.warning(
-                    "owner-add durability notice failed error_type=%s",
-                    safe_error_type(exc),
-                )
         LOGGER.info(
             "added by owner; chat authorized chat=%s type=%s",
             redact_id(chat.id),
@@ -2181,6 +2066,7 @@ async def grant_command(
     arg = context.args[0].strip().lower() if context.args else ""
     current_chat = is_group_chat(update) and not arg
     if current_chat:
+        assert update.effective_chat is not None
         target = update.effective_chat.id
     elif arg in {"", "list"}:
         await reply_to_user(update, _grant_list_text(settings.allowed_chats()))
@@ -2192,11 +2078,8 @@ async def grant_command(
             await reply_to_user(update, GRANT_USAGE)
             return
     outcome = _try_persist(settings.allow, target)
-    if outcome is _PersistenceOutcome.FAILED:
+    if not outcome:
         await reply_to_user(update, SETTINGS_SAVE_FAILED_NOTICE)
-        return
-    if outcome is _PersistenceOutcome.DURABILITY_UNCERTAIN:
-        await reply_to_user(update, SETTINGS_DURABILITY_UNCERTAIN_NOTICE)
         return
     await reply_to_user(update, _grant_success_text(target, current_chat=current_chat))
 
@@ -2217,15 +2100,11 @@ async def revoke_command(
     settings: ChatSettings = context.application.bot_data[CHAT_SETTINGS_KEY]
     arg = context.args[0].strip().lower() if context.args else ""
     if is_group_chat(update) and not arg:
+        assert update.effective_chat is not None
         cid = update.effective_chat.id
         outcome = _try_persist(settings.disallow, cid)
-        if outcome is _PersistenceOutcome.PERSISTED:
+        if outcome:
             note = f"已撤销本群授权并退出本群（chat_id={cid}）\nRevoked; leaving this chat (chat_id={cid})."
-        elif outcome is _PersistenceOutcome.DURABILITY_UNCERTAIN:
-            note = (
-                f"撤销已应用但持久性不确定，仍退出本群（chat_id={cid}）；请稍后重试确认。\n"
-                f"Revocation is visible but durability is uncertain; leaving anyway (chat_id={cid}) — retry later."
-            )
         else:
             note = (
                 f"未能保存撤销，仍退出本群（chat_id={cid}）；请稍后重试 /revoke。\n"
@@ -2250,13 +2129,8 @@ async def revoke_command(
         return
     outcome = _try_persist(settings.disallow, target)
     await _leave_chat_quietly(context, target)
-    if outcome is _PersistenceOutcome.PERSISTED:
+    if outcome:
         note = f"已撤销并退出 / Revoked and left chat_id={target}"
-    elif outcome is _PersistenceOutcome.DURABILITY_UNCERTAIN:
-        note = (
-            "撤销已应用但持久性不确定；已退出，请稍后重试确认 / "
-            f"Revocation is visible but durability is uncertain; left chat_id={target}, retry later."
-        )
     else:
         note = (
             "已退出但未能保存撤销，请稍后重试 / "
@@ -2304,7 +2178,7 @@ UNKNOWN_DELIVERY_USAGE = (
 
 
 async def _unknown_deliveries_command(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
+    update: Update, context: ContextTypes.DEFAULT_TYPE, *, args: list[str] | None = None,
 ) -> None:
     """Admin-gated inspection and explicit resend/discard of DELIVERY_UNKNOWN records."""
     message = update.effective_message
@@ -2332,7 +2206,7 @@ async def _unknown_deliveries_command(
         )
         return
 
-    sub_args = [arg.strip() for arg in (context.args or [])[1:] if arg.strip()]
+    sub_args = [arg.strip() for arg in args or [] if arg.strip()]
     action = sub_args[0].lower() if sub_args else "list"
     rest = sub_args[1:] if sub_args else []
 
@@ -2364,12 +2238,18 @@ async def _unknown_deliveries_command(
     if queue.is_persistence_corrupt():
         err_code = queue.persistence_error() or "persistence_corrupt"
         if is_owner:
+            if not queue.can_reset_corrupt_persistence():
+                await reply_to_user(
+                    update, "旧状态导入失败，投递已锁定。请检查旧文件后重启。 / "
+                    "Legacy state import failed. Check both files and restart. Delivery stays locked."
+                )
+                return
             await reply_to_user(
                 update,
                 f"频道队列持久化文件损坏（{err_code}），为防止重复投递已锁定所有频道投递且未覆盖原文件。"
-                "请先核查/备份持久化文件，确认后可发送 /status unknown reset-corrupt 备份并重置队列。\n"
+                "请先核查并备份。/status unknown reset-corrupt 会重置整个数据库，包括群授权和回复索引。\n"
                 f"Channel queue persistence is corrupt ({err_code}); all channel deliveries are fail-closed "
-                "and the original file was preserved. Inspect it, then run /status unknown reset-corrupt.",
+                "and the original file was preserved. Inspect it first. Reset also clears group grants and reply IDs.",
             )
         else:
             await reply_to_user(
@@ -2507,8 +2387,7 @@ async def _unknown_deliveries_command(
                 "目标群未授权，无法重发。\nTarget chat is not authorized.",
             )
             return
-        rec = queue.get_delivery_unknown(target_chat_id, target_msg_id)
-        if rec is None:
+        if not queue.has_delivery_unknown(target_chat_id, target_msg_id):
             await reply_to_user(
                 update,
                 f"未找到未知投递记录（msg={target_msg_id}），未发送。\n"
@@ -2564,7 +2443,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not message:
         return
     if context.args and context.args[0].strip().lower() == "unknown":
-        await _unknown_deliveries_command(update, context)
+        await _unknown_deliveries_command(update, context, args=context.args[1:])
         return
     config: BotConfig = context.application.bot_data[CONFIG_KEY]
     if not _is_owner(update, config):
@@ -2658,7 +2537,7 @@ def _status_text(
     short_commit = commit[:12] if re.fullmatch(r"[0-9a-f]{40}", commit) else commit
     channel_auto = "on" if config.channel_autotranslate else "off"
     tracked_channel_posts = reply_index.entry_count()
-    reply_index_persistence = "on" if reply_index.persistence_enabled() else "off"
+    reply_index_persistence = "on" if reply_index.queue.storage_path is not None else "off"
     channel_snapshot = channel_runtime.snapshot()
     channel_outcomes = ",".join(
         f"{key}={value}" for key, value in channel_snapshot.outcomes.items()
@@ -2675,15 +2554,14 @@ def _status_text(
         for reason, count in skipped.items()
         if reason not in ("llm_budget", "queue_full")
     )
-    qstats = channel_queue.stats() if channel_queue is not None else ChannelQueueStats(
-        pending=0, in_flight=0, completed=0, failed=0, expired=0, superseded=0,
-        dropped_overflow=0, persistence_enabled=False, unknown_cap=config.channel_queue_unknown_max_size,
-    )
+    queue = channel_queue or reply_index.queue
+    qstats = queue.stats()
     queue_persist = "on" if qstats.persistence_enabled else "off"
-    if not qstats.persistence_enabled:
-        queue_persist_health = "not configured"
-    elif qstats.persistence_corrupt:
+    if qstats.persistence_corrupt:
         queue_persist_health = f"corrupt ({qstats.persistence_error})"
+        reply_index_persistence = "locked"
+    elif queue.storage_path is None:
+        queue_persist_health = "not configured"
     else:
         queue_persist_health = "ok"
     unknown_reasons = (
@@ -2734,11 +2612,7 @@ def _status_text(
         f"Channel translation outcomes: {channel_outcomes}\n"
         f"Channel skip reasons: llm_budget={skipped_llm_budget} "
         f"queue_full={skipped_queue_full} other={skipped_other}\n"
-        f"Channel reply persistence: {reply_index_persistence}\n"
-        f"Channel reply load failures: {reply_index.load_failure_count()}\n"
-        f"Channel reply last load: {_reply_index_last_load_status(reply_index)}\n"
-        f"Channel reply save failures: {reply_index.save_failure_count()}\n"
-        f"Channel reply last save: {_reply_index_last_save_status(reply_index)}"
+        f"Channel reply persistence: {reply_index_persistence}"
     )
     storage_lines = (
         f"{queue_lines}\n"
@@ -2797,26 +2671,6 @@ def _missed_post_lines(reply_index: ChannelReplyIndex) -> str:
         + (f"\n其中有 {incomplete} 条未收到完整译文，请检查翻译服务和重试队列。" if incomplete else "")
         + (f"\nCore 不支持文档翻译，受影响的长文或带格式帖子：{missing}" if missing else "")
     )
-
-
-def _reply_index_last_load_status(reply_index: ChannelReplyIndex) -> str:
-    if not reply_index.persistence_enabled():
-        return "not configured"
-    last_load = reply_index.last_load_succeeded()
-    if last_load is None:
-        return "not attempted"
-    return "ok" if last_load else "failed"
-
-
-def _reply_index_last_save_status(reply_index: ChannelReplyIndex) -> str:
-    if not reply_index.persistence_enabled():
-        return "not configured"
-    last_save = reply_index.last_save_succeeded()
-    if last_save is None:
-        return "not attempted"
-    if last_save and reply_index.last_save_durable() is False:
-        return "durability uncertain"
-    return "ok" if last_save else "failed"
 
 
 def _telegram_text(outcome: TranslationOutcome) -> str:
@@ -3062,9 +2916,9 @@ async def _is_group_admin(
     user = update.effective_user
     if chat is None or user is None:
         return False
-    cache: AdminStatusCache = context.application.bot_data[ADMIN_CACHE_KEY]
+    cache: TTLCache[tuple[int, int], bool] = context.application.bot_data[ADMIN_CACHE_KEY]
     if use_cache:
-        cached = cache.get(chat.id, user.id)
+        cached = cache.get((chat.id, user.id))
         if cached is not None:
             return cached
     try:
@@ -3093,7 +2947,7 @@ async def _is_group_admin(
         LOGGER.warning("get_chat_member failed error_type=%s", safe_error_type(exc))
         return False
     verdict = getattr(member, "status", None) in ADMIN_ALLOWED_STATUSES
-    cache.put(chat.id, user.id, verdict)
+    cache[chat.id, user.id] = verdict
     return verdict
 
 

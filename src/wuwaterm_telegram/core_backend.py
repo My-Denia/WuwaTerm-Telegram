@@ -13,13 +13,15 @@ from typing import Any, Awaitable, Callable, Iterator, Literal, Mapping, TypeVar
 from urllib.parse import urlparse
 
 import httpx
+from cachetools import TTLCache
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, ValidationError
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_fixed
 
 from .document import Document
 from .limits import OperationExecutionBudget, current_execution_budget
 from .outcome import (
     BUDGET_EXHAUSTED_NOTICE,
     KIND_ERROR,
-    KIND_LLM,
     LLMTranslationError,
     TRANSLATION_ERROR_CODES,
     TRANSLATION_UNAVAILABLE_NOTICE,
@@ -154,59 +156,29 @@ def probe_http_core_health(
         if meta_resp.status_code != 200:
             code = _extract_error_code(meta_resp)
             raise CoreBackendError(code, f"core http health probe failed: {code}")
-        try:
-            meta_body = meta_resp.json()
-        except ValueError as exc:
-            raise CoreBackendError(
-                "invalid_response", "core http health probe returned invalid metadata"
-            ) from exc
-        if not isinstance(meta_body, Mapping):
-            raise CoreBackendError(
-                "invalid_response", "core http health probe returned invalid metadata"
-            )
-
-        caps: set[str] = set()
+        meta_body = _decode(meta_resp, _Meta)
         try:
             caps_resp = client.get("/v1/capabilities")
         except httpx.HTTPError:
             caps_resp = None
-        if caps_resp is not None and caps_resp.status_code in (404, 405):
-            raise CoreBackendError("invalid_response", "Core must provide /v1/capabilities")
-        if caps_resp is not None and caps_resp.status_code == 200:
-            try:
-                caps_body = caps_resp.json()
-            except ValueError:
-                caps_body = None
-            if isinstance(caps_body, Mapping):
-                raw_caps = caps_body.get("capabilities")
-                if isinstance(raw_caps, list):
-                    caps.update(
-                        item
-                        for item in raw_caps
-                        if isinstance(item, str) and CAPABILITY_TOKEN_RE.fullmatch(item)
-                    )
-
+        caps = _capabilities(caps_resp) or frozenset()
         dictionary_revision: str | None = None
         if CAP_DICTIONARY_IDENTITY in caps:
             try:
                 dict_resp = client.get("/v1/dictionary")
                 if dict_resp.status_code == 200:
-                    dict_body = dict_resp.json()
-                    if isinstance(dict_body, Mapping):
-                        rev = dict_body.get("revision")
-                        if isinstance(rev, str):
-                            dictionary_revision = rev
-            except (httpx.HTTPError, ValueError):
+                    dictionary_revision = _Identity.model_validate_json(dict_resp.content).revision
+            except (httpx.HTTPError, ValidationError):
                 pass
 
     return {
         "status": "ready",
         "core_mode": "http",
         "core_endpoint": redact_core_endpoint(normalized),
-        "service_version": str(meta_body.get("service_version", "unknown")),
-        "api_version": str(meta_body.get("api_version", "v1")),
-        "term_count": int(meta_body.get("term_count") or 0),
-        "llm_configured": bool(meta_body.get("llm_configured", False)),
+        "service_version": meta_body.service_version,
+        "api_version": meta_body.api_version,
+        "term_count": meta_body.term_count,
+        "llm_configured": meta_body.llm_configured,
         "capabilities": sorted(caps),
         "dictionary_revision": dictionary_revision,
     }
@@ -229,16 +201,67 @@ class CoreMeta:
     capabilities: frozenset[str] = field(default_factory=frozenset)
 
 
-@dataclass(frozen=True)
-class CoreTermMatch:
+class _Response(BaseModel):
+    """Core v1 responses. Never coerce malformed evidence or include it in errors."""
+
+    model_config = ConfigDict(strict=True, frozen=True, extra="forbid", allow_inf_nan=False,
+                              validate_by_name=True, hide_input_in_errors=True)
+
+
+class _Meta(_Response):
+    service_version: str
+    api_version: str
+    llm_configured: bool
+    term_count: NonNegativeInt = 0
+    schema_version: str | None = None
+    source_profile: str | None = None
+    source_commit: str | None = None
+    source_game_version: str | None = None
+    source_resource_version: str | None = None
+    source_changelist: str | None = None
+    request_id: str = ""
+
+
+class _Capabilities(_Response):
+    capabilities: list[str]
+    api_version: str = "v1"
+    request_id: str = ""
+
+
+class _Identity(_Response):
+    revision: str
+    schema_version: str | None = None
+    source_commit: str | None = None
+    source_game_version: str | None = None
+    term_count: NonNegativeInt = 0
+    request_id: str = ""
+
+
+def _capabilities(response: httpx.Response | None) -> frozenset[str] | None:
+    if response is None:
+        return None
+    if response.status_code in (404, 405):
+        raise CoreBackendError("invalid_response", "Core must provide /v1/capabilities")
+    if response.status_code != 200:
+        LOGGER.warning("core capabilities probe returned status=%s", response.status_code)
+        return None
+    try:
+        body = _Capabilities.model_validate_json(response.content)
+    except ValidationError:
+        LOGGER.warning("invalid core capabilities response")
+        return None
+    return frozenset(item for item in body.capabilities if CAPABILITY_TOKEN_RE.fullmatch(item))
+
+
+class CoreTermMatch(_Response):
     zh: str
     en: str
+    score: float = 0.0
     reason: str = ""
     category: str = ""
 
 
-@dataclass(frozen=True)
-class CoreLocalizedTerm:
+class CoreLocalizedTerm(_Response):
     """One cross-language dictionary entry with every official surface it has.
 
     ``ja``/``ko`` are None when the source does not localize that term.
@@ -250,31 +273,71 @@ class CoreLocalizedTerm:
     ja: str | None = None
     ko: str | None = None
     category: str = ""
-    match_kind: str = "exact"
+    match_kind: Literal["exact", "prefix", "contains"] = "exact"
 
 
-@dataclass(frozen=True)
-class CoreKnowledgeContext:
+class _Terms(_Response):
+    matches: list[CoreTermMatch]
+    query: str = ""
+    request_id: str = ""
+
+
+class _Localized(_Response):
+    matches: list[CoreLocalizedTerm]
+    source_lang: str
+    query: str
+    request_id: str
+
+
+class _Dictionary(_Response):
+    revision: str
+    schema_version: str | None
+    source_commit: str | None
+    source_game_version: str | None
+
+
+class _Official(CoreLocalizedTerm):
+    dictionary: _Dictionary | None = None
+
+
+class CoreKnowledgeContext(_Response):
     """One bounded bilingual context excerpt attached to a knowledge hit."""
 
-    kind: str
-    zh: str
-    en: str
+    kind: str = Field(validation_alias="context_kind")
+    zh: str = Field(validation_alias="zh_text")
+    en: str = Field(validation_alias="en_text")
+    source_file: str = ""
+    text_key: str = ""
     truncated: bool = False
 
 
-@dataclass(frozen=True)
-class CoreKnowledgeRelation:
+class CoreKnowledgeRelation(_Response):
     """One directed 1-hop relation attached to a knowledge hit."""
 
     relation_type: str
-    direction: str
-    zh: str
-    en: str
+    direction: Literal["outgoing", "incoming"]
+    zh: str = Field(validation_alias="related_zh")
+    en: str = Field(validation_alias="related_en")
+    source_file: str = ""
+    related_entity_id: str = ""
+    evidence_key: str = ""
 
 
-@dataclass(frozen=True)
-class CoreKnowledgeHit:
+class _Span(_Response):
+    start: int
+    end: int
+
+
+class _MatchReason(_Response):
+    primary_channel: str
+    channels: tuple[str, ...]
+    evidence_kind: Literal["surface", "gloss"]
+    matched_spans: tuple[_Span, ...]
+    graph_boosted: bool
+    anchor_entity_ids: tuple[str, ...]
+
+
+class CoreKnowledgeHit(_Response):
     """Read-only domain knowledge evidence; never a mandatory term lock."""
 
     zh: str
@@ -283,12 +346,37 @@ class CoreKnowledgeHit:
     trust_tier: str
     context_gloss: str
     source_file: str
+    entity_id: str = ""
+    source_id: str = ""
+    source_surface: str = ""
+    retrieval_channel: str = ""
+    lock_eligible: Literal[False] = False
+    score: float = 0
+    match_reason: _MatchReason | None = None
     contexts: tuple[CoreKnowledgeContext, ...] = ()
     relations: tuple[CoreKnowledgeRelation, ...] = ()
 
 
-@dataclass(frozen=True)
-class CoreKnowledgeResult:
+class _Provenance(_Response):
+    source_profile: str | None
+    source_commit: str | None
+    source_game_version: str | None
+    source_resource_version: str | None
+    source_changelist: str | None
+    terms_db_revision: str
+
+
+class _Knowledge(_Response):
+    hits: tuple[CoreKnowledgeHit, ...]
+    abstained: bool
+    request_id: str
+    knowledge_revision: str
+    mode_used: Literal["lexical"]
+    decision_reason: str
+    source_provenance: _Provenance
+
+
+class CoreKnowledgeResult(_Response):
     """Domain knowledge retrieval answer.
 
     ``available`` is False when the companion database is unavailable. An unavailable
@@ -300,8 +388,7 @@ class CoreKnowledgeResult:
     abstained: bool = False
 
 
-@dataclass(frozen=True)
-class CoreInspectDossierRelation:
+class CoreInspectDossierRelation(_Response):
     """One typed relation stored on one dossier card."""
 
     relation_type: str
@@ -310,59 +397,75 @@ class CoreInspectDossierRelation:
     label_en: str
 
 
-@dataclass(frozen=True)
-class CoreInspectDossier:
+class CoreInspectDossier(_Response):
     """One bounded entity dossier card from the companion knowledge base."""
 
     entity_type: str
     field_role: str
     zh: str
     en: str
+    card_id: str = ""
+    entity_id: str = ""
+    zh_hant: str = ""
+    pronoun: str = ""
     summary: str
     relations: tuple[CoreInspectDossierRelation, ...] = ()
 
 
-@dataclass(frozen=True)
-class CoreInspectSense:
+class CoreInspectSense(_Response):
     """One disambiguation sense of the inspected surface."""
 
     surface: str
     en_norm: str
     field_role: str
-    occurrence_count: int = 0
+    key_family: str = ""
+    occurrence_count: NonNegativeInt = 0
     is_multi_translation: bool = False
     is_multi_role: bool = False
 
 
-@dataclass(frozen=True)
-class CoreInspectPhrase:
+class CoreInspectPhrase(_Response):
     """One verified compound phrase pair."""
 
     phrase_zh: str
     phrase_en: str
-    support: int = 0
+    pmi: float = 0
+    dice: float = 0
+    support: NonNegativeInt = 0
 
 
-@dataclass(frozen=True)
-class CoreInspectRelation:
+class CoreInspectRelation(_Response):
     """One directed 1-hop relation of the inspected entity."""
 
     relation_type: str
     direction: str
+    related_entity_id: str = ""
+    source_file: str = ""
     related_zh: str
     related_en: str
 
 
-@dataclass(frozen=True)
-class CoreInspectExample:
+class _Dialogue(_Response):
+    state_key: str
+    speaker_zh: str | None = None
+    speaker_en: str | None = None
+    previous_zh: str | None = None
+    previous_en: str | None = None
+    following_zh: str | None = None
+    following_en: str | None = None
+
+
+class CoreInspectExample(_Response):
     """One official bilingual example sentence."""
 
     zh: str
     en: str
+    text_key: str = ""
+    match_kind: Literal["exact", "linked", "fts"] = "exact"
+    dialogue: _Dialogue | None = None
 
 
-@dataclass(frozen=True)
-class CoreKnowledgeInspect:
+class CoreKnowledgeInspect(_Response):
     """Zero-LLM contextual inspection answer for one surface.
 
     ``provenance`` is ``official_confirmed``, ``retrieval_candidate`` or
@@ -372,8 +475,8 @@ class CoreKnowledgeInspect:
     an unavailable base is never rendered as "not recorded".
     """
 
-    provenance: str | None
-    knowledge_status: str
+    provenance: Literal["official_confirmed", "retrieval_candidate", "unrecorded_model"] | None
+    knowledge_status: Literal["available", "corpus_free", "unavailable"]
     official: CoreLocalizedTerm | None = None
     dossiers: tuple[CoreInspectDossier, ...] = ()
     senses: tuple[CoreInspectSense, ...] = ()
@@ -382,6 +485,32 @@ class CoreKnowledgeInspect:
     examples: tuple[CoreInspectExample, ...] = ()
     examples_available: bool = False
     truncated: bool = False
+
+
+class _Inspect(CoreKnowledgeInspect):
+    official: _Official | None
+    dossiers: tuple[CoreInspectDossier, ...]
+    senses: tuple[CoreInspectSense, ...]
+    phrases: tuple[CoreInspectPhrase, ...]
+    relations: tuple[CoreInspectRelation, ...]
+    examples: tuple[CoreInspectExample, ...]
+    examples_available: bool
+    request_id: str = ""
+    surface: str = ""
+    provenance_reason: str = ""
+    knowledge_revision: str | None = None
+    truncated_reason: Literal["byte_limit"] | None = None
+
+
+class _Translation(_Response):
+    text: str
+    direction: Literal["en", "zh"]
+    kind: Literal["noop", "exact", "fuzzy", "llm", "dictionary_fallback"]
+    dictionary_miss: bool = False
+    request_id: str = ""
+    translated_segments: list[str] | None = None
+    protected_used: bool | None = None
+    prompt_references: None = None
 
 
 # Allowlist of upstream Core API error codes safe to propagate and log.
@@ -443,183 +572,14 @@ def _extract_error_code(response: httpx.Response) -> str:
     return "invalid_request"
 
 
-def _optional_surface(value: object) -> str | None:
-    """A localized surface, kept None when the source does not localize it."""
-    if not isinstance(value, str):
-        return None
-    return value or None
+_Model = TypeVar("_Model", bound=_Response)
 
 
-def _knowledge_hit_from_wire(item: Mapping[str, Any]) -> CoreKnowledgeHit:
-    """Map one ``/v1/knowledge/query`` hit from its published JSON shape."""
-    contexts = tuple(
-        CoreKnowledgeContext(
-            kind=str(entry.get("context_kind", "")),
-            zh=str(entry.get("zh_text", "")),
-            en=str(entry.get("en_text", "")),
-            truncated=bool(entry.get("truncated", False)),
-        )
-        for entry in item.get("contexts") or ()
-        if isinstance(entry, Mapping)
-    )
-    relations = tuple(
-        CoreKnowledgeRelation(
-            relation_type=str(entry.get("relation_type", "")),
-            direction=str(entry.get("direction", "")),
-            zh=str(entry.get("related_zh", "")),
-            en=str(entry.get("related_en", "")),
-        )
-        for entry in item.get("relations") or ()
-        if isinstance(entry, Mapping)
-    )
-    return CoreKnowledgeHit(
-        zh=str(item.get("zh", "")),
-        en=str(item.get("en", "")),
-        entity_type=str(item.get("entity_type", "")),
-        trust_tier=str(item.get("trust_tier", "")),
-        context_gloss=str(item.get("context_gloss", "")),
-        source_file=str(item.get("source_file", "")),
-        contexts=contexts,
-        relations=relations,
-    )
-
-
-class _WireInspectFields:
-    """Published JSON shape, with every field type checked explicitly.
-
-    A wrong type is a malformed response (``invalid_response``), never a
-    silently coerced string, number or flag: ``str({})`` or ``bool("false")``
-    would turn a broken server answer into a plausible-looking reply.
-    """
-
-    def __init__(self, data: Mapping[str, Any]) -> None:
-        self._data = data
-
-    def text(self, name: str, default: str = "") -> str:
-        value = self._data.get(name)
-        if value is None:
-            return default
-        if not isinstance(value, str):
-            raise CoreBackendError("invalid_response")
-        return value
-
-    def optional_text(self, name: str) -> str | None:
-        return _optional_surface(self.text(name))
-
-    def count(self, name: str) -> int:
-        value = self._data.get(name)
-        if value is None:
-            return 0
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise CoreBackendError("invalid_response")
-        return value
-
-    def flag(self, name: str) -> bool:
-        value = self._data.get(name)
-        if value is None:
-            return False
-        if not isinstance(value, bool):
-            raise CoreBackendError("invalid_response")
-        return value
-
-    def nested(self, name: str) -> "_WireInspectFields | None":
-        value = self._data.get(name)
-        if value is None:
-            return None
-        if not isinstance(value, Mapping):
-            raise CoreBackendError("invalid_response")
-        return _WireInspectFields(value)
-
-    def items(self, name: str) -> tuple["_WireInspectFields", ...]:
-        value = self._data.get(name)
-        if value is None:
-            return ()
-        if not isinstance(value, list):
-            raise CoreBackendError("invalid_response")
-        entries: list[_WireInspectFields] = []
-        for item in value:
-            if not isinstance(item, Mapping):
-                raise CoreBackendError("invalid_response")
-            entries.append(_WireInspectFields(item))
-        return tuple(entries)
-
-
-def _inspect_official(fields: _WireInspectFields) -> CoreLocalizedTerm | None:
-    zh = fields.text("zh")
-    en = fields.text("en")
-    if not (zh or en):
-        return None
-    return CoreLocalizedTerm(
-        zh=zh,
-        en=en,
-        ja=fields.optional_text("ja"),
-        ko=fields.optional_text("ko"),
-        category=fields.text("category"),
-    )
-
-
-def _inspect_from_wire(data: Mapping[str, Any]) -> CoreKnowledgeInspect:
-    """Map the published inspect response to Telegram display fields."""
-    source = _WireInspectFields(data)
-    official = source.nested("official")
-    return CoreKnowledgeInspect(
-        provenance=source.optional_text("provenance"),
-        knowledge_status=source.text("knowledge_status", "unavailable"),
-        official=_inspect_official(official) if official is not None else None,
-        dossiers=tuple(
-            CoreInspectDossier(
-                entity_type=entry.text("entity_type"),
-                field_role=entry.text("field_role"),
-                zh=entry.text("zh"),
-                en=entry.text("en"),
-                summary=entry.text("summary"),
-                relations=tuple(
-                    CoreInspectDossierRelation(
-                        relation_type=rel.text("relation_type"),
-                        target=rel.text("target"),
-                        label_zh=rel.text("label_zh"),
-                        label_en=rel.text("label_en"),
-                    )
-                    for rel in entry.items("relations")
-                ),
-            )
-            for entry in source.items("dossiers")
-        ),
-        senses=tuple(
-            CoreInspectSense(
-                surface=entry.text("surface"),
-                en_norm=entry.text("en_norm"),
-                field_role=entry.text("field_role"),
-                occurrence_count=entry.count("occurrence_count"),
-                is_multi_translation=entry.flag("is_multi_translation"),
-                is_multi_role=entry.flag("is_multi_role"),
-            )
-            for entry in source.items("senses")
-        ),
-        phrases=tuple(
-            CoreInspectPhrase(
-                phrase_zh=entry.text("phrase_zh"),
-                phrase_en=entry.text("phrase_en"),
-                support=entry.count("support"),
-            )
-            for entry in source.items("phrases")
-        ),
-        relations=tuple(
-            CoreInspectRelation(
-                relation_type=entry.text("relation_type"),
-                direction=entry.text("direction"),
-                related_zh=entry.text("related_zh"),
-                related_en=entry.text("related_en"),
-            )
-            for entry in source.items("relations")
-        ),
-        examples=tuple(
-            CoreInspectExample(zh=entry.text("zh"), en=entry.text("en"))
-            for entry in source.items("examples")
-        ),
-        examples_available=source.flag("examples_available"),
-        truncated=source.flag("truncated"),
-    )
+def _decode(response: httpx.Response, model: type[_Model]) -> _Model:
+    try:
+        return model.model_validate_json(response.content, by_alias=True, by_name=False)
+    except ValidationError:
+        raise CoreBackendError("invalid_response") from None
 
 
 _T = TypeVar("_T")
@@ -720,9 +680,8 @@ class HttpCoreBackend:
             event_hooks={"response": [self._note_retry_after]},
         )
         self._cached_meta: CoreMeta | None = None
-        self._cached_at: float | None = None
+        self._fresh: TTLCache[str, CoreMeta] = TTLCache(1, capability_ttl_seconds, timer=lambda: self._clock())
         self._last_probe_attempt_at: float | None = None
-        self._capabilities_probe_ok = False
         self._last_probe_failed = False
         self._inflight_probe: asyncio.Task[CoreMeta] | None = None
         self._inflight_probe_waiters: dict[asyncio.Task[CoreMeta], set[object]] = {}
@@ -824,14 +783,13 @@ class HttpCoreBackend:
                     if not shared_task.done():
                         await self._cancel_and_drain_probe(shared_task)
 
-    def _effective_cache_ttl(self) -> float:
-        if (
-            self._cached_meta is not None
-            and self._capabilities_probe_ok
-            and bool(self._cached_meta.capabilities)
-        ):
-            return self._capability_ttl_seconds
-        return min(self._capability_ttl_seconds, self._capability_retry_cooldown_seconds)
+    @retry(
+        retry=retry_if_exception_type((httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout)),
+        stop=stop_after_attempt(2), wait=wait_fixed(0.1), reraise=True,
+    )
+    async def _probe_get(self, path: str) -> httpx.Response:
+        # Only idempotent GETs inside the shared probe's outer time budget.
+        return await self._client.get(path, timeout=self._timeout_seconds)
 
     async def _run_probe_once(self, *, generation: int | None = None) -> CoreMeta:
         if generation is None:
@@ -844,7 +802,7 @@ class HttpCoreBackend:
         self._last_probe_attempt_at = now
         try:
             return await asyncio.wait_for(
-                self._run_probe_once_body(now),
+                self._run_probe_once_body(),
                 timeout=self._timeout_seconds,
             )
         except asyncio.CancelledError:
@@ -855,11 +813,9 @@ class HttpCoreBackend:
             self._last_probe_failed = True
             raise CoreBackendError("timeout") from None
 
-    async def _run_probe_once_body(self, now: float) -> CoreMeta:
+    async def _run_probe_once_body(self) -> CoreMeta:
         try:
-            meta_resp = await self._client.get(
-                "/v1/meta", timeout=self._timeout_seconds
-            )
+            meta_resp = await self._probe_get("/v1/meta")
         except httpx.TimeoutException as exc:
             self._last_probe_failed = True
             raise CoreBackendError("timeout") from exc
@@ -870,81 +826,48 @@ class HttpCoreBackend:
             self._last_probe_failed = True
             raise CoreBackendError(_extract_error_code(meta_resp))
         try:
-            meta_body = meta_resp.json()
-        except ValueError as exc:
-            self._last_probe_failed = True
-            raise CoreBackendError("llm_unavailable") from exc
-        if not isinstance(meta_body, Mapping):
-            self._last_probe_failed = True
-            raise CoreBackendError("llm_unavailable")
-
-        caps: set[str] = set()
-        caps_probe_ok = False
-        # Primary capability channel: GET /v1/capabilities.
-        # GET /v1/meta keeps its published exact-key contract for Web/Windows clients.
-        try:
-            caps_resp = await self._client.get(
-                "/v1/capabilities", timeout=self._timeout_seconds
-            )
-        except httpx.HTTPError:
-            caps_resp = None
-        if caps_resp is not None and caps_resp.status_code in (404, 405):
-            self._last_probe_failed = True
-            raise CoreBackendError("invalid_response", "Core must provide /v1/capabilities")
-        if caps_resp is not None and caps_resp.status_code == 200:
+            meta_body = _decode(meta_resp, _Meta)
             try:
-                caps_body = caps_resp.json()
-            except ValueError:
-                LOGGER.warning("core capabilities probe returned non-JSON 200; degrading safely")
-                caps_body = None
-            if isinstance(caps_body, Mapping):
-                raw_caps = caps_body.get("capabilities")
-                if isinstance(raw_caps, list):
-                    caps_probe_ok = True
-                    caps.update(
-                        item
-                        for item in raw_caps
-                        if isinstance(item, str) and CAPABILITY_TOKEN_RE.fullmatch(item)
-                    )
-        elif caps_resp is not None:
-            LOGGER.warning(
-                "core capabilities probe returned status=%s", caps_resp.status_code
-            )
-
-        if not caps_probe_ok and self._cached_meta is not None:
-            caps.update(self._cached_meta.capabilities)
+                response = await self._probe_get("/v1/capabilities")
+            except httpx.HTTPError:
+                response = None
+            caps = _capabilities(response)
+        except CoreBackendError:
+            self._last_probe_failed = True
+            raise
+        caps_probe_ok = caps is not None
+        if caps is None:
+            caps = self._cached_meta.capabilities if self._cached_meta else frozenset()
 
         dictionary_revision: str | None = None
         if CAP_DICTIONARY_IDENTITY in caps:
             try:
-                dict_resp = await self._client.get(
-                    "/v1/dictionary", timeout=self._timeout_seconds
-                )
+                dict_resp = await self._probe_get("/v1/dictionary")
                 if dict_resp.status_code == 200:
-                    dict_body = dict_resp.json()
-                    if isinstance(dict_body, Mapping):
-                        rev = dict_body.get("revision")
-                        if isinstance(rev, str):
-                            dictionary_revision = rev
-            except (httpx.HTTPError, ValueError):
+                    dictionary_revision = _Identity.model_validate_json(dict_resp.content).revision
+            except (httpx.HTTPError, ValidationError):
                 pass
 
         meta = CoreMeta(
             backend_kind="http",
-            service_version=str(meta_body.get("service_version", "unknown")),
-            api_version=str(meta_body.get("api_version", "v1")),
-            schema_version=meta_body.get("schema_version"),
-            source_profile=meta_body.get("source_profile"),
-            source_commit=meta_body.get("source_commit"),
-            source_game_version=meta_body.get("source_game_version"),
-            term_count=int(meta_body.get("term_count") or 0),
-            llm_configured=bool(meta_body.get("llm_configured", False)),
+            service_version=meta_body.service_version,
+            api_version=meta_body.api_version,
+            schema_version=meta_body.schema_version,
+            source_profile=meta_body.source_profile,
+            source_commit=meta_body.source_commit,
+            source_game_version=meta_body.source_game_version,
+            term_count=meta_body.term_count,
+            llm_configured=meta_body.llm_configured,
             dictionary_revision=dictionary_revision,
-            capabilities=frozenset(caps),
+            capabilities=caps,
         )
         self._cached_meta = meta
-        self._cached_at = now
-        self._capabilities_probe_ok = caps_probe_ok
+        ttl = self._capability_ttl_seconds
+        if not caps_probe_ok or not caps:
+            ttl = min(ttl, self._capability_retry_cooldown_seconds)
+        if self._fresh.ttl != ttl:
+            self._fresh = TTLCache(1, ttl, timer=lambda: self._clock())
+        self._fresh["meta"] = meta
         self._last_probe_failed = False
         return meta
 
@@ -956,14 +879,8 @@ class HttpCoreBackend:
     ) -> CoreMeta:
         budget = _resolve_execution_budget(execution_budget)
         _check_probe_budget(budget)
-        now = self._clock()
-        if (
-            not force
-            and self._cached_meta is not None
-            and self._cached_at is not None
-            and (now - self._cached_at) < self._effective_cache_ttl()
-        ):
-            return self._cached_meta
+        if not force and (fresh := self._fresh.get("meta")) is not None:
+            return fresh
 
         inflight = self._inflight_probe
         if inflight is not None and not inflight.done():
@@ -1038,23 +955,7 @@ class HttpCoreBackend:
             raise CoreBackendError("llm_unavailable") from exc
         if resp.status_code != 200:
             raise CoreBackendError(_extract_error_code(resp))
-        try:
-            body = resp.json()
-        except ValueError as exc:
-            raise CoreBackendError("invalid_response") from exc
-        matches = body.get("matches") if isinstance(body, Mapping) else None
-        if not isinstance(matches, list):
-            raise CoreBackendError("invalid_response")
-        return [
-            CoreTermMatch(
-                zh=str(item.get("zh", "")),
-                en=str(item.get("en", "")),
-                reason=str(item.get("reason", "")),
-                category=str(item.get("category", "")),
-            )
-            for item in matches
-            if isinstance(item, Mapping)
-        ]
+        return _decode(resp, _Terms).matches
 
     async def lookup_exact(
         self,
@@ -1110,7 +1011,7 @@ class HttpCoreBackend:
         query = query.strip()
         if not query or len(query) > HTTP_TERM_QUERY_MAX_CHARS:
             return []
-        params = {
+        params: dict[str, str | int] = {
             "q": query,
             "source_lang": source_lang,
             "limit": max(1, min(int(limit), HTTP_TERM_MATCH_LIMIT)),
@@ -1133,28 +1034,7 @@ class HttpCoreBackend:
             }:
                 return []
             raise CoreBackendError(code)
-        try:
-            body = resp.json()
-        except ValueError as exc:
-            raise CoreBackendError("invalid_response") from exc
-        raw_matches = body.get("matches") if isinstance(body, Mapping) else None
-        if not isinstance(raw_matches, list):
-            raise CoreBackendError("invalid_response")
-        terms: list[CoreLocalizedTerm] = []
-        for item in raw_matches:
-            if not isinstance(item, Mapping):
-                continue
-            terms.append(
-                CoreLocalizedTerm(
-                    zh=str(item.get("zh", "")),
-                    en=str(item.get("en", "")),
-                    ja=_optional_surface(item.get("ja")),
-                    ko=_optional_surface(item.get("ko")),
-                    category=str(item.get("category", "")),
-                    match_kind=str(item.get("match_kind", "exact")),
-                )
-            )
-        return terms
+        return _decode(resp, _Localized).matches
 
     async def query_knowledge(
         self, query: str, *, top_k: int = 3
@@ -1180,27 +1060,8 @@ class HttpCoreBackend:
             if code == "knowledge_unavailable":
                 return CoreKnowledgeResult(available=False)
             raise CoreBackendError(code)
-        try:
-            data = resp.json()
-        except ValueError as exc:
-            raise CoreBackendError("invalid_response") from exc
-        if not isinstance(data, Mapping):
-            raise CoreBackendError("invalid_response")
-        raw_hits = data.get("hits")
-        hits = (
-            tuple(
-                _knowledge_hit_from_wire(item)
-                for item in raw_hits
-                if isinstance(item, Mapping)
-            )
-            if isinstance(raw_hits, list)
-            else ()
-        )
-        return CoreKnowledgeResult(
-            available=True,
-            hits=hits,
-            abstained=bool(data.get("abstained", False)),
-        )
+        result = _decode(resp, _Knowledge)
+        return CoreKnowledgeResult(available=True, hits=result.hits, abstained=result.abstained)
 
     async def inspect_knowledge(
         self,
@@ -1250,13 +1111,7 @@ class HttpCoreBackend:
             if code in {"invalid_request", "input_too_long", "knowledge_unavailable"}:
                 return None
             raise CoreBackendError(code)
-        try:
-            data = resp.json()
-        except ValueError as exc:
-            raise CoreBackendError("invalid_response") from exc
-        if not isinstance(data, Mapping):
-            raise CoreBackendError("invalid_response")
-        return _inspect_from_wire(data)
+        return _decode(resp, _Inspect)
 
     async def llm_available(
         self,
@@ -1346,15 +1201,11 @@ class HttpCoreBackend:
                 error_code=code,
             )
         try:
-            data = resp.json()
-        except ValueError:
-            data = None
-        if not isinstance(data, Mapping):
-            data = {}
-        output = data.get("text")
-        direction = data.get("direction", "zh" if to_chinese else "en")
-        if (not isinstance(output, str) or (text.strip() and not output.strip())
-                or direction not in ("en", "zh") or body.get("to", direction) != direction):
+            result = _decode(resp, _Translation)
+        except CoreBackendError:
+            result = None
+        if (result is None or (text.strip() and not result.text.strip())
+                or body.get("to", result.direction) != result.direction):
             return TranslationOutcome(
                 kind=KIND_ERROR,
                 text=TRANSLATION_UNAVAILABLE_NOTICE,
@@ -1362,10 +1213,10 @@ class HttpCoreBackend:
                 error_code="invalid_response",
             )
         return TranslationOutcome(
-            kind=data.get("kind", KIND_LLM),
-            text=output,
-            to_chinese=(direction == "zh"),
-            dictionary_miss=bool(data.get("dictionary_miss", False)),
+            kind=result.kind,
+            text=result.text,
+            to_chinese=(result.direction == "zh"),
+            dictionary_miss=result.dictionary_miss,
             markup_used=False,
         )
 

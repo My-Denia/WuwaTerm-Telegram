@@ -64,6 +64,7 @@ def test_plan_matches_runtime_and_does_not_copy(monkeypatch, tmp_path, case):
     result = run_ops("state-plan", "--db", db)
     assert result.returncode == 0, result.stderr
     plan = json.loads(result.stdout)["kinds"]
+    assert Path(json.loads(result.stdout)["state_database"]) == bot._channel_queue_path(bot.BotConfig.from_env(), db)
     assert snapshot([db, old_settings, old_replies]) == before
     assert not list(state.iterdir())
     # Exercise the real runtime path and migration after proving the plan was read-only.
@@ -74,6 +75,30 @@ def test_plan_matches_runtime_and_does_not_copy(monkeypatch, tmp_path, case):
     expected = "copy-if-absent" if case in ("directory", "legacy-explicit", "target-explicit") else "none"
     assert plan["chat-settings"]["migration"] == expected
     assert plan["channel-replies"]["migration"] == expected
+
+
+@pytest.mark.parametrize("mounted", [False, True])
+def test_plan_skips_archived_inputs(tmp_path, monkeypatch, mounted):
+    data, state = tmp_path / "data", tmp_path / "state"
+    data.mkdir()
+    state.mkdir()
+    legacy = data / "chat_settings.json"
+    legacy.write_text('{"allowed":[17]}')
+    archive = state / "chat_settings.json.migrated.123.1.bak"
+    archive.write_text('{"allowed":[]}')
+    (data / "channel_replies.json").write_text('{"version":1,"entries":[]}')
+    before = snapshot([legacy, archive])
+    monkeypatch.setenv("WUWATERM_STATE_DIR", "/app/state" if mounted else str(state))
+    args = ["--mount", mount("/app/data", data, True), "--mount", mount("/app/state", state)] if mounted else []
+    db = Path("/app/data/terms.db") if mounted else data / "terms.db"
+    result = run_ops("state-plan", "--db", db, *args)
+    assert result.returncode == 0, result.stderr
+    plan = json.loads(result.stdout)["kinds"]
+    assert plan["chat-settings"]["migration"] == "none"
+    assert plan["channel-replies"]["migration"] == "copy-if-absent"
+    monkeypatch.setenv("WUWATERM_STATE_DIR", str(state))
+    assert bot._chat_settings_path_from_env(data / "terms.db") == state / legacy.name
+    assert list(state.iterdir()) == [archive] and snapshot([legacy, archive]) == before
 
 
 def test_existing_target_is_preserved(monkeypatch, tmp_path):
@@ -226,22 +251,17 @@ def test_revision_must_be_valid_and_is_a_claim(tmp_path):
     assert run_ops("identity", "--artifact-root", tmp_path).returncode == 1
 
 
-def test_mapped_settings_lock_cannot_point_outside_mount(monkeypatch, tmp_path):
-    data, state, outside = tmp_path / "data", tmp_path / "state", tmp_path / "outside"
+def test_state_plan_checks_the_shared_database_mount(monkeypatch, tmp_path):
+    data, state = tmp_path / "data", tmp_path / "state"
     data.mkdir()
     state.mkdir()
-    outside.mkdir()
-    other_lock = outside / "foreign-lock"
-    other_lock.write_text("existing", encoding="utf-8")
-    (state / "chat_settings.json.lock").symlink_to("../outside/foreign-lock")
-    monkeypatch.setenv("WUWATERM_SETTINGS_PATH", "/app/state/chat_settings.json")
-    monkeypatch.setenv("WUWATERM_CHANNEL_REPLY_INDEX_PATH", "/app/state/replies.json")
-    before = snapshot([other_lock])
+    monkeypatch.setenv("WUWATERM_STATE_DIR", "/app/state")
+    monkeypatch.setenv("WUWATERM_CHANNEL_QUEUE_PATH", "/app/data/queue.json")
     result = run_ops("state-plan", "--db", "/app/data/terms.db",
                      "--mount", mount("/app/data", data, True), "--mount", mount("/app/state", state))
     assert result.returncode == 1
-    assert "state lock is not readable and writable" in result.stderr
-    assert snapshot([other_lock]) == before
+    assert "target is mounted read-only" in result.stderr
+    assert not list(data.iterdir()) and not list(state.iterdir())
 
 
 # These cases use the current non-root UID and real file permissions. Runtime
@@ -257,18 +277,14 @@ _ACCESS_CASES = [
     ("parent-no-read", False, "channel"),
     ("parent-no-write", False, "settings"),
     ("parent-no-execute", False, "settings"),
-    ("settings-lock-write-only", False, "settings"),
-    ("settings-lock-read-only", False, "settings"),
     ("legacy-unreadable-target-preserved", True, "settings"),
     ("channel-legacy-unreadable-target-preserved", True, "channel"),
     ("read-only-source-copy", True, "settings"),
     ("missing-nested-wx-ancestor", True, "settings"),
-    ("channel-lock-directory", True, "channel"),
-    ("channel-lock-symlink", True, "channel"),
     ("channel-link-parent-unwritable", False, "channel"),
     ("channel-link-referent-parent-unwritable", True, "channel"),
-    ("settings-link-entry-parent-unwritable", True, "settings"),
-    ("settings-link-referent-parent-unwritable", False, "settings"),
+    ("settings-link-entry-parent-unwritable", False, "settings"),
+    ("settings-link-referent-parent-unwritable", True, "settings"),
     ("settings-parent-symlink-dotdot", False, "settings"),
     ("channel-parent-symlink-dotdot", False, "channel"),
 ]
@@ -294,12 +310,6 @@ def _prepare_access_case(root, case):
         original.write_text('{"public":{},"allowed":[]}', encoding="utf-8")
     if case == "channel-legacy-unreadable-target-preserved":
         (data / "channel_replies.json").write_text('{"version":1,"entries":[]}', encoding="utf-8")
-    if case in ("settings-lock-write-only", "settings-lock-read-only"):
-        (state / "chat_settings.json.lock").write_text("", encoding="utf-8")
-    if case == "channel-lock-directory":
-        (state / "channel_replies.json.lock").mkdir()
-    if case == "channel-lock-symlink":
-        (state / "channel_replies.json.lock").symlink_to("not-used")
     if case.startswith("channel-link-"):
         entry_dir, referent_dir = state / "entry", state / "referent"
         entry_dir.mkdir()
@@ -352,10 +362,6 @@ def _prepare_access_case(root, case):
         state.chmod(0o500)
     if case == "parent-no-execute":
         state.chmod(0o600)
-    if case == "settings-lock-write-only":
-        (state / "chat_settings.json.lock").chmod(0o200)
-    if case == "settings-lock-read-only":
-        (state / "chat_settings.json.lock").chmod(0o400)
     if case == "legacy-unreadable-target-preserved":
         original.chmod(0)
         settings.chmod(0o400)
@@ -413,19 +419,25 @@ def _runtime_access_result(data, state, config, kind, monkeypatch):
     else:
         monkeypatch.delenv("WUWATERM_SETTINGS_PATH", raising=False)
     try:
-        if kind == "settings":
-            location = bot._chat_settings_path_from_env(data / "terms.db")
-            ChatSettings(location).allow(17)
-        else:
-            cfg = bot.BotConfig(channel_reply_index_path=actual(config["channel"]))
-            location = bot._channel_reply_index_path(cfg, data / "terms.db")
-            index = ChannelReplyIndex(storage_path=location)
-            if index.last_load_succeeded() is False:
-                return False
-            index._write_payload({"version": 1, "entries": []})
+        cfg = bot.BotConfig(channel_reply_index_path=actual(config["channel"]))
+        db = data / "terms.db"
+        settings = bot._chat_settings_path_from_env(db)
+        replies = bot._channel_reply_index_path(cfg, db)
+        queue = bot.ChannelTaskQueue(
+            storage_path=bot._channel_queue_path(cfg, db),
+            legacy_settings=settings,
+            legacy_replies=replies,
+        )
+        if queue.is_persistence_corrupt():
+            return False
+        ChatSettings(queue).allow(17)
+        ChannelReplyIndex(queue=queue).remember(17, 1, 2)
+        queue.close()
+        # The database can stay writable even if archiving a default or custom
+        # input failed. Preflight covers completing that last step too.
+        return not (settings if kind == "settings" else replies).exists()
     except (OSError, RuntimeError, ValueError):
         return False
-    return True
 
 
 @pytest.mark.skipif(os.name != "posix" or not hasattr(os, "O_PATH") or os.geteuid() == 0,
@@ -519,11 +531,10 @@ def test_mapped_dangling_target_with_legacy_rejected_without_changes(monkeypatch
 
     data, state, legacy, target = fixtures[1]
     monkeypatch.setenv("WUWATERM_STATE_DIR", str(state))
-    if kind == "chat-settings":
-        returned = bot._chat_settings_path_from_env(data / "terms.db")
-        assert returned == target and returned.is_symlink() and not returned.exists()
-    else:
-        with pytest.raises(bot.StateMigrationError):
+    with pytest.raises(bot.StateMigrationError):
+        if kind == "chat-settings":
+            bot._chat_settings_path_from_env(data / "terms.db")
+        else:
             bot._channel_reply_index_path(bot.BotConfig(), data / "terms.db")
     assert target.is_symlink() and not target.exists()
     assert legacy.read_text(encoding="utf-8") == payload
@@ -531,8 +542,6 @@ def test_mapped_dangling_target_with_legacy_rejected_without_changes(monkeypatch
 
 @pytest.mark.parametrize("kind", ["chat-settings", "channel-replies"])
 def test_mapped_dangling_target_without_legacy_keeps_runtime_semantics(monkeypatch, tmp_path, kind):
-    from wuwaterm_telegram.channel_reply_index import ChannelReplyIndex
-    from wuwaterm_telegram.settings import ChatSettings
 
     data, state = tmp_path / "data", tmp_path / "state"
     data.mkdir()
@@ -548,10 +557,8 @@ def test_mapped_dangling_target_without_legacy_keeps_runtime_semantics(monkeypat
     assert json.loads(result.stdout)["kinds"][kind]["migration"] == "none"
     assert (target.lstat().st_ino, target.lstat().st_mtime_ns, sorted(p.name for p in state.iterdir())) == before
     monkeypatch.setenv("WUWATERM_STATE_DIR", str(state))
-    if kind == "chat-settings":
-        ChatSettings(bot._chat_settings_path_from_env(data / "terms.db")).allow(17)
-        assert target.is_symlink() and target.exists()
-    else:
-        location = bot._channel_reply_index_path(bot.BotConfig(), data / "terms.db")
-        ChannelReplyIndex(storage_path=location)._write_payload({"version": 1, "entries": []})
-        assert target.is_file() and not target.is_symlink()
+    app = bot.create_application("123:LOCAL", data / "terms.db")
+    app.bot_data[bot.CHAT_SETTINGS_KEY].allow(17)
+    app.bot_data[bot.CHANNEL_REPLY_INDEX_KEY].remember(17, 1, 2)
+    assert target.is_symlink() and not target.exists()
+    assert (state / "channel_queue.db").is_file()

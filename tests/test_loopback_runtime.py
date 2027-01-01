@@ -20,9 +20,9 @@ import pytest
 
 from wuwaterm_telegram.bot import BotConfig
 from wuwaterm_telegram.channel import channel_post_handler
-from wuwaterm_telegram.channel_reply_schema import parse_channel_reply_payload
+from wuwaterm_telegram.channel_queue import ChannelTaskQueue
+from wuwaterm_telegram.channel_reply_index import ChannelReplyIndex
 from wuwaterm_telegram.runtime_keys import CHANNEL_RUNTIME_KEY, CHAT_SETTINGS_KEY, CORE_BACKEND_KEY
-from wuwaterm_telegram.settings import ChatSettings
 
 from test_channel import channel_update, make_context
 
@@ -82,7 +82,7 @@ def loopback_service():
             with state.lock:
                 state.calls.append((method, body))
             if method == 'translations':
-                payload = {"kind": "dictionary", "text": "Jinhsi", "direction": "en"}
+                payload = {"kind": "exact", "text": "Jinhsi", "direction": "en"}
             elif method == 'completions':
                 with state.lock:
                     state.model_requests.append(body)
@@ -178,21 +178,21 @@ import shutil
 from pathlib import Path
 from telegram.ext import ApplicationBuilder
 from wuwaterm_telegram.core_backend import HttpCoreBackend
-from wuwaterm_telegram.channel_reply_index import ChannelReplyIndex
+from wuwaterm_telegram.channel_queue import ChannelTaskQueue
 import wuwaterm_telegram.bot as bot
 from wuwaterm_telegram.cli import main
 base, db, marker = sys.argv[1:]
-original_close, original_flush = HttpCoreBackend.aclose, ChannelReplyIndex.aflush
+original_close, original_flush = HttpCoreBackend.aclose, ChannelTaskQueue.close
 async def record_close(self):
     await original_close(self)
     with Path(marker).open('a') as file:
         file.write('aclose\\n')
-async def record_flush(self):
-    await original_flush(self)
+def record_flush(self):
+    original_flush(self)
     with Path(marker).open('a') as file:
-        file.write('aflush\\n')
+        file.write('queue.close\\n')
 HttpCoreBackend.aclose = record_close
-ChannelReplyIndex.aflush = record_flush
+ChannelTaskQueue.close = record_flush
 def loopback_builder():
     return ApplicationBuilder().base_url(base + '/bot').base_file_url(base + '/file/bot')
 probe = loopback_builder().token('123456:LOCAL_FIXTURE').build()
@@ -228,7 +228,7 @@ def test_real_sdk_polling_handlers_and_persistent_channel_restart(sample_db, tmp
     sample_db.chmod(0o444)
     state_dir = tmp_path / 'state'
     state_dir.mkdir()
-    ChatSettings(state_dir / 'chat_settings.json').allow(-2001)
+    (state_dir / "chat_settings.json").write_text('{"allowed":[-2001]}')
     with loopback_service() as (state, base):
         state.enqueue(*[_private_command(i + 1, name) for i, name in
                         enumerate(('tr', 'term', 'sentence', 'sent'))],
@@ -240,19 +240,18 @@ def test_real_sdk_polling_handlers_and_persistent_channel_restart(sample_db, tmp
         finally:
             _stop_bot(process)
         assert marker.read_text().splitlines() == [
-            'console' if shutil.which('wuwaterm-telegram') else 'main', 'aclose', 'aflush']
+            'console' if shutil.which('wuwaterm-telegram') else 'main', 'aclose', 'queue.close']
         calls, model_requests = state.snapshot()
         assert {'getMe', 'deleteWebhook', 'getUpdates', 'sendMessage'} <= {name for name, _ in calls}
         sent = [body for name, body in calls if name == 'sendMessage']
         assert sum(int(body['chat_id']) == 11 and body['text'] == 'Jinhsi' for body in sent) == 4
         assert sum(int(body['chat_id']) == -2001 and body['text'] == 'Jinhsi' for body in sent) == 1
         assert model_requests == []
-        index_path = state_dir / 'channel_replies.json'
-        parsed = parse_channel_reply_payload(json.loads(index_path.read_text()))
-        rows = parsed.entries
-        assert not parsed.malformed and len(rows) == 1
-        assert (rows[0].chat_id, rows[0].message_id) == (-2001, 300)
-        assert rows[0].reply_message_ids
+        queue = ChannelTaskQueue(storage_path=state_dir / "channel_queue.db")
+        index = ChannelReplyIndex(queue=queue)
+        assert index.entry_count() == 1
+        reply_id, = index.get_many(-2001, 300)
+        queue.close()
 
         # On restart, replay of the original must not send another message;
         # a later edit updates the persisted reply in place.
@@ -265,13 +264,13 @@ def test_real_sdk_polling_handlers_and_persistent_channel_restart(sample_db, tmp
         finally:
             _stop_bot(process)
         assert marker.read_text().splitlines() == [
-            'console' if shutil.which('wuwaterm-telegram') else 'main', 'aclose', 'aflush']
+            'console' if shutil.which('wuwaterm-telegram') else 'main', 'aclose', 'queue.close']
         calls, model_requests = state.snapshot()
         sent_after = [body for name, body in calls if name == 'sendMessage']
         edits = [body for name, body in calls if name == 'editMessageText']
         assert len(sent_after) == before
         assert len(edits) == 1 and edits[0]['text'] == 'Echo'
-        assert int(edits[0]['message_id']) == rows[0].reply_message_ids[0]
+        assert int(edits[0]['message_id']) == reply_id
         assert model_requests == []
         assert hashlib.sha256(sample_db.read_bytes()).hexdigest() == digest_before
 

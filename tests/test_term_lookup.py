@@ -217,7 +217,7 @@ def test_full_sections_are_escaped_and_budgeted_under_one_message():
             for i in range(5)
         )
         + tuple(
-            CoreLocalizedTerm(
+            CoreLocalizedTerm.model_construct(
                 zh=f"候选<{i}> & 残响",
                 en=f"Candidate <{i}> & Echoing",
                 category="term",
@@ -344,11 +344,11 @@ def test_inspect_official_entry_renders_title_four_languages_and_details():
                 is_multi_translation=True,
             ),
         ),
-        phrases=(CoreInspectPhrase("声骸强化", "Echo Enhancement", 3),),
+        phrases=(CoreInspectPhrase(phrase_zh="声骸强化", phrase_en="Echo Enhancement", support=3),),
         relations=(
-            CoreInspectRelation("member_of", "outgoing", "瑝珑", "Huanglong"),
+            CoreInspectRelation(relation_type="member_of", direction="outgoing", related_zh="瑝珑", related_en="Huanglong"),
         ),
-        examples=(CoreInspectExample("这片声骸很强。", "This Echo is strong."),),
+        examples=(CoreInspectExample(zh="这片声骸很强。", en="This Echo is strong."),),
         examples_available=True,
     )
 
@@ -459,13 +459,13 @@ def test_inspect_sections_are_escaped_and_budgeted_under_one_message():
             for _ in range(4)
         ),
         phrases=tuple(
-            CoreInspectPhrase(f"<p{i}>", f"<q{i}>", 1) for i in range(4)
+            CoreInspectPhrase(phrase_zh=f"<p{i}>", phrase_en=f"<q{i}>", support=1) for i in range(4)
         ),
         relations=tuple(
-            CoreInspectRelation("<r>", "incoming", "<z>", "<en>") for _ in range(6)
+            CoreInspectRelation(relation_type="<r>", direction="incoming", related_zh="<z>", related_en="<en>") for _ in range(6)
         ),
         examples=tuple(
-            CoreInspectExample(long_text, long_text) for _ in range(4)
+            CoreInspectExample(zh=long_text, en=long_text) for _ in range(4)
         ),
         examples_available=True,
         truncated=True,

@@ -59,6 +59,7 @@ def snapshot(base):
 
 
 def configure(monkeypatch, settings, channel):
+    monkeypatch.setenv("WUWATERM_CHANNEL_QUEUE_PATH", str(Path(settings).with_name("channel_queue.db")))
     monkeypatch.setenv(KINDS["settings"][0], settings)
     monkeypatch.setenv(KINDS["channel"][0], channel)
 
