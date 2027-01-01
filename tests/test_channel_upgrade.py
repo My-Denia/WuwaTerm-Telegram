@@ -2124,6 +2124,10 @@ def test_changed_chunk_count_written_once(sample_db):
         message=SimpleNamespace(message_id=6600), chat_id=-2001, chat_type="supergroup",
         is_edit=False,
     )
+    session.allow_explicit_resend = True
+    queue.mark_delivery_unknown(-2001, 6600, reason="prior_timeout", now=999)
+    prior = queue.get_delivery_unknown(-2001, 6600, now=999)
+    assert prior is not None
     assert session._persist_before_send("send", 1, 1000) == ""
     # Replanning 1 -> 2 -> 2 -> 1 must skip the unchanged write transaction
     # without suppressing the final return to the original count.
@@ -2135,6 +2139,8 @@ def test_changed_chunk_count_written_once(sample_db):
     assert statements.count("BEGIN IMMEDIATE") == 2
     assert queue._conn.total_changes - before == 2
     assert queue.get_delivery_record(-2001, 6600, now=1002).expected_chunks == 1
+    session.undo_delivery()
+    assert queue.get_delivery_unknown(-2001, 6600, now=1002) == prior
     queue.close()
 
 
@@ -4009,3 +4015,141 @@ def test_channel_delivery_interrupted_during_commit(tmp_path, sample_db, monkeyp
         assert reopened.get_delivery_record(-2001, 6600) is None
         expected = 7601 if interrupt == "cancel_after_send" else None
         assert ChannelReplyIndex(queue=reopened).get(-2001, 6600) == expected
+
+
+@pytest.mark.parametrize("case", ["direct", "queued", "resend", "edit", "stale_edit", "revoked_edit"])
+def test_unsent_delivery_restores_state(tmp_path, sample_db, monkeypatch, case):
+    from contextlib import closing
+    import threading
+
+    path = tmp_path / "delivery.db"
+    key = (-2001, 7001)
+
+    async def run(queue):
+        context = _make_context(sample_db, queue=queue)
+        context.application.bot = context.bot
+        data = context.application.bot_data
+        settings = data[CHAT_SETTINGS_KEY] = ChatSettings(queue)
+        settings.allow(key[0])
+        index = data[CHANNEL_REPLY_INDEX_KEY]
+        message = _FakeMessage(key[1], "今汐")
+        if case.endswith("edit"):
+            message.edit_date = message.date
+            index.remember(*key, 8001)
+        if case.endswith("edit") or case == "resend":
+            queue.mark_delivery_unknown(*key, reason="prior_timeout", is_edit=False, update_id=7)
+        prior = queue.get_delivery_unknown(*key)
+        loop = asyncio.get_running_loop()
+        started, release = asyncio.Event(), threading.Event()
+        begin = queue.begin_delivery
+
+        def paused(**kwargs):
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(3)
+            return begin(**kwargs)
+
+        monkeypatch.setattr(queue, "begin_delivery", paused)
+        if case == "queued":
+            queue.enqueue(chat_id=key[0], message_id=key[1], chat_type="supergroup", plain=message.text,
+                          html=None, is_edit=False, update_id=10, message_date_ts=message.date.timestamp(),
+                          length_limit=4096, reason="timeout", initial_delay_seconds=0)
+            call = queue.process_once(lambda task: execute_queued_channel_task(context.application, task))
+        elif case == "resend":
+            call = resend_unknown_channel_post(context, chat_id=key[0], chat_type="supergroup", target_message=message)
+        else:
+            update = SimpleNamespace(update_id=10, effective_message=message, effective_user=None,
+                                     effective_chat=SimpleNamespace(id=key[0], type="supergroup"))
+            call = channel_post_handler(update, context)
+        post = asyncio.create_task(call)
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            if case == "stale_edit":
+                index.begin_edit(*key, update_id=11)
+            elif case == "revoked_edit":
+                revoke = asyncio.create_task(settings.change(key[0], "allowed", False))
+            else:
+                post.cancel()
+            await asyncio.sleep(0)
+        finally:
+            release.set()
+        if case == "revoked_edit":
+            await asyncio.gather(post, revoke)
+        elif case == "stale_edit":
+            await post
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                await post
+        assert not (message.replies or context.bot.sent or context.bot.edits)
+        return prior
+
+    def check(queue):
+        assert queue.get_delivery_record(*key) == prior
+        if case == "queued":
+            task = queue.get(*key)
+            assert task.state == ChannelTaskState.PENDING and task.attempts == 0 and task.plain == "今汐"
+
+    with closing(ChannelTaskQueue(storage_path=path)) as queue:
+        prior = asyncio.run(run(queue))
+        check(queue)
+    with closing(ChannelTaskQueue(storage_path=path)) as reopened:
+        check(reopened)
+
+
+def test_repeated_cancel_drains_executor_before_lease_settlement():
+    async def run(queue):
+        _enqueue_version(queue, 1)
+        started, cleaning, release, finished = (asyncio.Event() for _ in range(4))
+
+        async def execute(task):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await release.wait()
+                finished.set()
+
+        worker = asyncio.create_task(queue.process_once(execute))
+        await started.wait()
+        worker.cancel()
+        await cleaning.wait()
+        worker.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+        assert finished.is_set()
+        assert queue.get(-2001, 6600).attempts == 0
+
+    asyncio.run(asyncio.wait_for(run(ChannelTaskQueue()), 3))
+
+
+def test_cancel_queued_send_after_api_entry_survives_restart(tmp_path, sample_db):
+    from contextlib import closing
+
+    async def run(queue):
+        context = _make_context(sample_db, queue=queue)
+        context.application.bot = context.bot
+        started = asyncio.Event()
+
+        async def send(**kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        context.bot.send_message = send
+        queue.enqueue(chat_id=-2001, message_id=7001, chat_type="supergroup", plain="今汐",
+                      html=None, is_edit=False, update_id=10, message_date_ts=time.time(),
+                      length_limit=4096, reason="timeout", initial_delay_seconds=0)
+        worker = asyncio.create_task(queue.process_once(lambda t: execute_queued_channel_task(context.application, t)))
+        await asyncio.wait_for(started.wait(), 3)
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+        assert queue.has_delivery_unknown(-2001, 7001)
+
+    path = tmp_path / "queue.db"
+    with closing(ChannelTaskQueue(storage_path=path)) as queue:
+        asyncio.run(run(queue))
+    with closing(ChannelTaskQueue(storage_path=path)) as reopened:
+        assert reopened.has_delivery_unknown(-2001, 7001)
+        assert reopened.lease_due() is None

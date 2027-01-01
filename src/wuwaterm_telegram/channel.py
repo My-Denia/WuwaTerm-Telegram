@@ -41,6 +41,7 @@ from .channel_operations import (
 from .channel_queue import (
     ChannelTask,
     ChannelTaskQueue,
+    DeliveryStartResult,
     TaskExecutionOutcome,
 )
 from .channel_reply_index import ChannelReplyIndex, OriginalPostClaim
@@ -392,13 +393,10 @@ class _DeliverySession:
     from_queue: bool = False
     allow_known_edit: bool = False
     allow_explicit_resend: bool = False
-    delivering_persisted: bool = False
+    start: DeliveryStartResult | None = None
     any_chunk_uncertain: bool = False
     any_api_attempted: bool = False
-    last_expected_chunks: int | None = None
     last_reject_reason: str = ""
-    prior_unknown_reason: str | None = None
-    prior_unknown_is_edit: bool = False
 
     @property
     def storage(self) -> ChannelTaskQueue:
@@ -418,29 +416,43 @@ class _DeliverySession:
             self.context, message=self.message, chat_id=self.chat_id, is_edit=self.is_edit, text=text, mode=mode,
         ):
             return self._refuse("gated")
-        if self.operation is not None:
-            phase_ok = (
-                self.op_registry.enter_delivering(self.operation)
-                if self.operation.phase == "translating"
-                else self.op_registry.is_delivering(self.operation)
-            )
-            if not phase_ok:
-                return self._refuse("aborted")
-        if self.queue is not None:
-            if refusal := await self.queue.run(self._persist_before_send, action, expected_chunks):
-                return self._refuse(refusal)
-            # Waiting for SQLite can outlive a grant, edit token or deadline.
-            if not await _passes_final_delivery_gate(
-                self.context, message=self.message, chat_id=self.chat_id, is_edit=self.is_edit, text=text, mode=mode,
-            ):
-                return self._refuse("gated")
-            if self.operation is not None and not self.op_registry.is_delivering(self.operation):
-                return self._refuse("aborted")
-        if (self.is_edit and not self.any_api_attempted and self.edit_work_token is not None
-                and not self.reply_index.is_latest_edit(self.chat_id, self.message.message_id, self.edit_work_token)):
+        if self._stale_edit():
             return self._refuse("stale_edit")
-        self.any_api_attempted = True
-        return True, "ok"
+        try:
+            if self.queue is not None:
+                if refusal := await self.queue.run(self._persist_before_send, action, expected_chunks):
+                    return self._refuse(refusal)
+                # The write can outlive a grant, edit token or deadline.
+                if not await _passes_final_delivery_gate(
+                    self.context, message=self.message, chat_id=self.chat_id, is_edit=self.is_edit, text=text, mode=mode,
+                ):
+                    return self._refuse("gated")
+                if self._stale_edit():
+                    return self._refuse("stale_edit")
+            if self.operation is not None:
+                phase_ok = (
+                    self.op_registry.enter_delivering(self.operation)
+                    if self.operation.phase == "translating"
+                    else self.op_registry.is_delivering(self.operation)
+                )
+                if not phase_ok:
+                    return self._refuse("aborted")
+            self.any_api_attempted = True
+            return True, "ok"
+        finally:
+            # run() drains a submitted write even on cancellation. Roll it
+            # back before releasing the edit lock or handing the lease back.
+            if not self.any_api_attempted and self.start is not None:
+                await self.storage.run(self.undo_delivery)
+
+    def _stale_edit(self) -> bool:
+        return (self.is_edit and not self.any_api_attempted and self.edit_work_token is not None
+                and not self.reply_index.is_latest_edit(self.chat_id, self.message.message_id, self.edit_work_token))
+
+    def undo_delivery(self) -> None:
+        assert self.start is not None
+        self.storage.undo_delivery(self.start)
+        self.start = None
 
     def _queue_record_fields(
         self, *, is_edit: bool, expected_chunks: int | None, lease_id: int | None, source: str, now: float,
@@ -462,15 +474,12 @@ class _DeliverySession:
             self.chat_id, msg_id, lease_id=self.lease_id, now=now
         ):
             return "lease_invalid"
-        if self.delivering_persisted:
-            if expected_chunks is None or expected_chunks == self.last_expected_chunks or action not in {"send", "edit"}:
+        if self.start is not None:
+            record = self.start.record
+            assert record is not None
+            if expected_chunks is None or expected_chunks == record.expected_chunks or action not in {"send", "edit"}:
                 return ""
-            if not self.queue.update_delivery_expected_chunks(self.chat_id, msg_id, expected_chunks, lease_id=self.lease_id, now=now):
-                return "persist_failed"
-            self.last_expected_chunks = expected_chunks
-            return ""
-        if (existing_unknown := self.queue.get_delivery_unknown(self.chat_id, msg_id, now=now)) is not None:
-            self.prior_unknown_reason, self.prior_unknown_is_edit = existing_unknown.reason, existing_unknown.is_edit
+            return "" if self.queue.update_delivery_expected_chunks(record, expected_chunks, now) else "persist_failed"
         start = self.queue.begin_delivery(
             chat_id=self.chat_id, message_id=msg_id,
             allow_known_edit=self.allow_known_edit, allow_explicit_resend=self.allow_explicit_resend,
@@ -481,51 +490,38 @@ class _DeliverySession:
         )
         if not start.ok:
             return start.reason
-        self.delivering_persisted, self.last_expected_chunks = True, expected_chunks
+        self.start = start
         return ""
-
-    def _record_unknown(self, reason: str, *, is_edit: bool, lease_id: int | None, source: str) -> None:
-        assert self.queue is not None and self.chat_id is not None
-        self.queue.mark_delivery_unknown(
-            self.chat_id, self.message.message_id, reason=reason,
-            **self._queue_record_fields(
-                is_edit=is_edit, expected_chunks=self.last_expected_chunks,
-                lease_id=lease_id, source=source, now=_channel_now(self.queue),
-            ),
-        )
 
     def mark_uncertain(self, reason: str) -> None:
         self.any_chunk_uncertain = True
         if self.queue is not None and self.chat_id is not None:
-            self._record_unknown(
-                reason or "delivery_unknown", is_edit=self.is_edit,
-                lease_id=self.lease_id, source="queue" if self.from_queue else "direct",
+            self.queue.mark_delivery_unknown(
+                self.chat_id, self.message.message_id, reason=reason or "delivery_unknown",
+                **self._queue_record_fields(
+                    is_edit=self.is_edit, expected_chunks=self.start.record.expected_chunks if self.start and self.start.record else None,
+                    lease_id=self.lease_id, source="queue" if self.from_queue else "direct", now=_channel_now(self.queue),
+                ),
             )
-
-    def _persisted_direct(self) -> bool:
-        return not self.from_queue and self.queue is not None and self.chat_id is not None and not self.any_chunk_uncertain and self.delivering_persisted
 
     def record_chunks(self, reply_ids: tuple[int, ...], total: int, *, complete: bool) -> None:
         if self.chat_id is None:
             return
-        confirm = complete and self.delivering_persisted and not self.any_chunk_uncertain
+        confirm = complete and self.start is not None and not self.any_chunk_uncertain
         self.reply_index.remember_many(
             self.chat_id, self.message.message_id, reply_ids, complete=complete,
             expected_chunks=total, delivery=(self.lease_id, self.update_id) if confirm else None,
         )
         if confirm:
-            self.delivering_persisted = False
+            self.start = None
 
-    def finish_clean(self, *, clear_unknown: bool = False) -> None:
-        if self._persisted_direct():
+    def finish_clean(self) -> None:
+        if not self.from_queue and self.start is not None and not self.any_chunk_uncertain:
             assert self.queue is not None and self.chat_id is not None
             self.queue.finish_direct_delivery(
-                self.chat_id, self.message.message_id, clear_unknown=clear_unknown, now=_channel_now(self.queue),
+                self.chat_id, self.message.message_id, now=_channel_now(self.queue),
             )
-
-    def restore_prior_unknown_if_not_delivered(self) -> None:
-        if self._persisted_direct() and self.prior_unknown_reason is not None:
-            self._record_unknown(self.prior_unknown_reason, is_edit=self.prior_unknown_is_edit, lease_id=None, source="direct")
+            self.start = None
 
 
 def flood_wait_seconds(exc: RetryAfter) -> float:
@@ -1381,18 +1377,17 @@ async def _settle_delivery(
         and state.update_id is not None
     ):
         state.begin_edit_token()
-    if outcome.kind == "delivered":
-        await session.storage.run(session.finish_clean, clear_unknown=state.allow_known_edit or state.explicit_resend)
-    elif outcome.kind == "uncertain_delivery":
+    if outcome.kind == "uncertain_delivery":
         if not session.any_chunk_uncertain and outcome.reason not in {
             "delivery_unknown_blocked",
             "partial_delivery",
         }:
             await session.storage.run(session.mark_uncertain, outcome.reason or "uncertain_delivery")
-    elif state.explicit_resend and session.prior_unknown_reason is not None:
-        await session.storage.run(session.restore_prior_unknown_if_not_delivered)
-    else:
-        await session.storage.run(session.finish_clean)
+    elif session.start is not None and not session.from_queue:
+        if outcome.kind != "delivered" and session.start.prior is not None:
+            await session.storage.run(session.undo_delivery)
+        else:
+            await session.storage.run(session.finish_clean)
 
     if outcome.reason in {"delivery_unknown_cap", "queue_persistence_corrupt"}:
         await _notify_owner_manual_intervention(state.context, state.config, outcome.reason)
@@ -1631,7 +1626,7 @@ async def _process_channel_post(update: Update | SimpleNamespace, context: _Chan
         return await (_deliver_dictionary(state, official) if official else _translate_and_deliver(state))
     except asyncio.CancelledError:
         session = state.delivery_session
-        if session is not None and session.delivering_persisted and not session.any_chunk_uncertain:
+        if session and session.any_api_attempted and session.start and not session.any_chunk_uncertain:
             await session.storage.run(session.mark_uncertain, "cancelled_during_delivery")
         raise
     finally:
@@ -1883,10 +1878,6 @@ async def _emit(
 
     try:
         outcome = await _emit_unchecked(session, existing_reply_id=existing_reply_id, text=text, parse_mode=parse_mode, mode=mode)
-    except asyncio.CancelledError:
-        if session.delivering_persisted and not session.any_chunk_uncertain:
-            await session.storage.run(session.mark_uncertain, "cancelled_during_delivery")
-        raise
     except OSError:
         await session.storage.run(session.mark_uncertain, "reply_persist_failed")
         return ChannelPostOutcome("uncertain_delivery", "reply_persist_failed")

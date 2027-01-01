@@ -22,7 +22,6 @@ from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from functools import partial
 import hashlib
 import json
 import logging
@@ -32,6 +31,7 @@ import sqlite3
 import stat
 import struct
 import sys
+import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable, Coroutine, TypeVar, cast
 
@@ -309,6 +309,7 @@ class DeliveryStartResult:
     ok: bool
     reason: str = ""
     record: DeliveryRecord | None = None
+    prior: DeliveryRecord | None = None
 
 
 @dataclass(frozen=True)
@@ -468,7 +469,7 @@ class ChannelTaskQueue:
         self._db_worker = (
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="channel-sqlite") if self.storage_path else None
         )
-        self._loop: asyncio.AbstractEventLoop | None = None
+        self._dispatch = threading.local()
         self._open_and_recover()
 
     # ------------------------------------------------------------------
@@ -485,8 +486,15 @@ class ChannelTaskQueue:
         if self._db_worker is None:
             return fn(*args, **kwargs)
         loop = asyncio.get_running_loop()
-        self._loop = loop
-        future = loop.run_in_executor(self._db_worker, partial(fn, *args, **kwargs))
+
+        def invoke():
+            self._dispatch.loop = loop
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                del self._dispatch.loop
+
+        future = loop.run_in_executor(self._db_worker, invoke)
         cancelled = False
         while not future.done():
             try:
@@ -518,13 +526,15 @@ class ChannelTaskQueue:
 
     def close(self) -> None:
         if self._db_worker is not None:
-            # Runtime close is itself the last FIFO operation on this worker.
-            self._db_worker.shutdown(wait=False)
+            # A FIFO close already follows earlier submissions and must not
+            # join itself. Synchronous callers must drain before closing SQLite.
+            self._db_worker.shutdown(wait=not hasattr(self._dispatch, "loop"))
         self._close_conn_only()
         for task in self._live_tasks.values():
             _wipe_task(task, task.state)
         self._live_tasks.clear()
         self._unpersisted_unknowns.clear()
+        self._db_worker = None
 
     def _close_conn_only(self) -> None:
         if self._conn is not None:
@@ -1115,7 +1125,7 @@ class ChannelTaskQueue:
             _upsert_delivery(conn, rec)
             if task_rowid is not None:
                 conn.execute("UPDATE queue_tasks SET state='delivering', plain='', html=NULL, updated_at=? WHERE rowid=?", (ts, task_rowid))
-            return DeliveryStartResult(True, "ok", rec)
+            return DeliveryStartResult(True, "ok", rec, existing)
 
         ok, result = self._write_tx(_tx, now=ts, prune=True)
         if not ok or result is None:
@@ -1138,24 +1148,49 @@ class ChannelTaskQueue:
                     redact_id(chat_id), redact_id(message_id), is_edit, source, expected_chunks)
         return result
 
-    def update_delivery_expected_chunks(
-        self, chat_id: int, message_id: int, expected_chunks: int,
-        *, lease_id: int | None = None, now: float | None = None,
-    ) -> bool:
-        if self._usable() is None:
-            return False
-        ts = self._now(now)
+    def undo_delivery(self, start: DeliveryStartResult) -> None:
+        """Undo this attempt only. A newer delivery or unknown always wins."""
+        record = start.record
+        assert record is not None
+        key = record.post_key
 
-        def _tx(conn: sqlite3.Connection) -> bool:
-            rec = _fetch_delivery(conn, chat_id, message_id)
-            if rec is None or rec.state != ChannelTaskState.DELIVERING or (lease_id is not None and rec.lease_id != lease_id):
+        def undo(conn: sqlite3.Connection):
+            if _fetch_delivery(conn, *key) != record:
+                return None
+            if start.prior is not None:
+                _upsert_delivery(conn, start.prior)
+            else:
+                conn.execute("DELETE FROM delivery_records WHERE chat_id=? AND message_id=?", key)
+            if record.lease_id is None:
+                return None
+            # begin_delivery erased the durable body. Restore it before the
+            # executor refunds the lease or promotes a buffered edit.
+            row = _fetch_task_row(conn, *key, lease_id=record.lease_id)
+            if row is None:
+                return None
+            task = self._live_tasks[row["rowid"]]
+            return conn.execute(
+                "UPDATE queue_tasks SET state='translating', plain=?, html=? WHERE rowid=? "
+                f"RETURNING rowid, {_TASK_COLUMNS}", (task.plain, task.html, row["rowid"]),
+            ).fetchone()
+
+        if (row := self.write_state(undo)) is not None:
+            self._hydrate_task(row)
+        self._signal_wakeup()
+
+    def update_delivery_expected_chunks(self, record: DeliveryRecord, expected_chunks: int, now: float) -> bool:
+        def update(conn: sqlite3.Connection) -> bool:
+            if _fetch_delivery(conn, *record.post_key) != record:
                 return False
-            if rec.expected_chunks != expected_chunks:
-                conn.execute("UPDATE delivery_records SET expected_chunks=?, updated_at=? WHERE chat_id=? AND message_id=?",
-                             (expected_chunks, ts, chat_id, message_id))
+            conn.execute("UPDATE delivery_records SET expected_chunks=?, updated_at=? WHERE chat_id=? AND message_id=?",
+                         (expected_chunks, now, *record.post_key))
             return True
 
-        return all(self._write_tx(_tx, now=ts))
+        if not all(self._write_tx(update, now=now)):
+            return False
+        # Keep the ownership check for a subsequent undo in sync with this commit.
+        record.expected_chunks, record.updated_at = expected_chunks, now
+        return True
 
     def mark_delivery_unknown(
         self, chat_id: int, message_id: int, *, reason: str, is_edit: bool | None = None,
@@ -1259,14 +1294,13 @@ class ChannelTaskQueue:
         self._signal_wakeup()
 
     def finish_direct_delivery(
-        self, chat_id: int, message_id: int, *, clear_unknown: bool = False, now: float | None = None
+        self, chat_id: int, message_id: int, *, now: float | None = None
     ) -> None:
         if self._usable() is None:
             return
-        clause = "" if clear_unknown else " AND state != 'delivery_unknown'"
         ok, deleted = self._write_tx(
             lambda c: c.execute(
-                f"DELETE FROM delivery_records WHERE chat_id=? AND message_id=? AND lease_id IS NULL{clause}",
+                "DELETE FROM delivery_records WHERE chat_id=? AND message_id=? AND lease_id IS NULL AND state='delivering'",
                 (chat_id, message_id),
             ).rowcount > 0, now=now,
         )
@@ -1616,13 +1650,12 @@ class ChannelTaskQueue:
     # Execution, event-driven scheduler & graceful shutdown
     # ------------------------------------------------------------------
 
-    def _task_is_delivering(self, task: ChannelTask, lease_id: int | None) -> tuple[bool, DeliveryRecord | None]:
+    def _task_is_delivering(self, task: ChannelTask, lease_id: int | None) -> bool:
         rec = self.get_delivery_record(task.chat_id, task.message_id)
-        in_del = task.state == ChannelTaskState.DELIVERING or (
+        return task.state == ChannelTaskState.DELIVERING or (
             rec is not None and rec.lease_id == lease_id
             and rec.state in {ChannelTaskState.DELIVERING, ChannelTaskState.DELIVERY_UNKNOWN}
         )
-        return in_del, rec
 
     def _mark_task_unknown(self, task: ChannelTask, *, lease_id: int | None, reason: str, now: float | None = None) -> bool:
         return self.mark_delivery_unknown(
@@ -1630,12 +1663,6 @@ class ChannelTaskQueue:
             message_date_ts=task.message_date_ts, lease_id=lease_id, source="queue",
             chat_type=task.chat_type, length_limit=task.length_limit, now=now,
         )
-
-    def _timeout_delivery(self, task: ChannelTask, lease_id: int | None) -> None:
-        # A final reply commit may have won while the grace timer fired.
-        delivering, rec = self._task_is_delivering(task, lease_id)
-        if delivering and rec and rec.state == ChannelTaskState.DELIVERING and rec.lease_id == lease_id:
-            self._mark_task_unknown(task, lease_id=lease_id, reason="shutdown_timeout")
 
     async def process_once(self, executor: TaskExecutor, *, now: float | None = None) -> bool:
         """Process at most one due task; returns True if a task was executed."""
@@ -1660,12 +1687,15 @@ class ChannelTaskQueue:
         exec_task = asyncio.create_task(executor(task))
         self._active_exec_task, self._active_exec_item = exec_task, (task, lease_id)
         try:
-            outcome = await exec_task
+            outcome = await asyncio.shield(exec_task)
         except asyncio.CancelledError:
-            if not exec_task.done():
+            if not exec_task.done() and not exec_task.cancelling():
                 exec_task.cancel()
-                with suppress(BaseException):
-                    await exec_task
+            while not exec_task.done():
+                with suppress(asyncio.CancelledError, Exception):
+                    await asyncio.shield(exec_task)
+            if not exec_task.cancelled():
+                exec_task.exception()
             await self.run(self._cancel_lease, task, lease_id, now)
             raise
         except Exception as exc:  # noqa: BLE001 - worker must never crash loop
@@ -1680,9 +1710,8 @@ class ChannelTaskQueue:
 
     def _cancel_lease(self, task: ChannelTask, lease_id: int | None, now: float | None) -> None:
         ts = self._now(now)
-        in_del, rec = self._task_is_delivering(task, lease_id)
-        if in_del:
-            reason = rec.reason if (rec and rec.state == ChannelTaskState.DELIVERY_UNKNOWN) else "cancelled_during_delivery"
+        if self._task_is_delivering(task, lease_id):
+            reason = "shutdown_timeout" if self._stop_requested else "cancelled_during_delivery"
             self._mark_task_unknown(task, lease_id=lease_id, reason=reason, now=ts)
         elif self._conn is not None and (row := _fetch_task_row(self._conn, task.chat_id, task.message_id, lease_id=lease_id)):
             if _fetch_task_row(self._conn, *task.post_key, slot="supersede") is not None:
@@ -1702,7 +1731,7 @@ class ChannelTaskQueue:
 
     def _fail_lease(self, task: ChannelTask, lease_id: int | None, now: float | None, reason: str) -> None:
         ts = self._now(now)
-        if self._task_is_delivering(task, lease_id)[0]:
+        if self._task_is_delivering(task, lease_id):
             self._mark_task_unknown(task, lease_id=lease_id, reason=reason, now=ts)
         elif self._conn is not None and _fetch_task_row(self._conn, task.chat_id, task.message_id, lease_id=lease_id):
             self.fail_or_requeue(task.chat_id, task.message_id, reason=reason, retryable=True, now=now, lease_id=lease_id)
@@ -1711,8 +1740,11 @@ class ChannelTaskQueue:
         self, task: ChannelTask, lease_id: int | None, now: float | None, outcome: TaskExecutionOutcome,
     ) -> None:
         rec = self.get_delivery_record(task.chat_id, task.message_id, now=now)
-        if outcome.status == "delivery_unknown" or (rec is not None and rec.state == ChannelTaskState.DELIVERY_UNKNOWN):
-            self._mark_task_unknown(task, lease_id=lease_id, reason=outcome.reason or (rec.reason if rec else "delivery_unknown"), now=now)
+        if rec is not None and rec.state == ChannelTaskState.DELIVERY_UNKNOWN:
+            # The sender already recorded uncertainty and retired its lease.
+            return
+        if outcome.status == "delivery_unknown":
+            self._mark_task_unknown(task, lease_id=lease_id, reason=outcome.reason or "delivery_unknown", now=now)
         elif self._conn is None or _fetch_task_row(self._conn, task.chat_id, task.message_id, lease_id=lease_id) is None:
             if self.get(task.chat_id, task.message_id) is None:
                 self._promote_supersede(task.post_key, now=self._now(now))
@@ -1730,7 +1762,6 @@ class ChannelTaskQueue:
     def start(self, executor: TaskExecutor, *, poll_interval_seconds: float = DEFAULT_QUEUE_POLL_INTERVAL_SECONDS) -> None:
         self._stop_requested = self._stopped = False
         loop = asyncio.get_running_loop()
-        self._loop = loop
         if self._worker_task is None or self._worker_task.done():
             self._worker_task = loop.create_task(self._run_worker(executor), name="wuwaterm-channel-queue-worker")
         if self._sweeper_task is None or self._sweeper_task.done():
@@ -1750,24 +1781,13 @@ class ChannelTaskQueue:
             await _cancel_task(sweeper_task)
             if worker_task is not None and not worker_task.done():
                 exec_task, exec_item = self._active_exec_task, self._active_exec_item
-                if exec_task is not None and not exec_task.done() and exec_item is not None:
-                    active_task, active_lease = exec_item
-                    if (await self.run(self._task_is_delivering, active_task, active_lease))[0]:
-                        try:
-                            await asyncio.wait_for(asyncio.shield(worker_task), timeout=self.shutdown_delivery_grace_seconds)
-                        except asyncio.TimeoutError:
-                            await self.run(self._timeout_delivery, active_task, active_lease)
-                            if not exec_task.done():
-                                exec_task.cancel()
-                            await _cancel_task(worker_task)
-                    else:
-                        exec_task.cancel()
-                        await _cancel_task(worker_task)
-                else:
-                    await _cancel_task(worker_task)
+                if (exec_task is not None and not exec_task.done() and exec_item is not None
+                        and await self.run(self._task_is_delivering, *exec_item)):
+                    with suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(asyncio.shield(worker_task), timeout=self.shutdown_delivery_grace_seconds)
+                await _cancel_task(worker_task)
             if self._load_error is None:
                 await self.run(self.prune_expired)
-            self._loop = None
             self._stopped = True
 
     async def _wait_event(self, event: asyncio.Event, wait_seconds: float | None) -> None:
@@ -1869,8 +1889,8 @@ class ChannelTaskQueue:
         )
 
     def on_loop(self, fn, *args) -> None:
-        if self._loop is not None and self._loop.is_running():
-            self._loop.call_soon_threadsafe(fn, *args)
+        if (loop := getattr(self._dispatch, "loop", None)) is not None:
+            loop.call_soon_threadsafe(fn, *args)
         else:
             fn(*args)
 
