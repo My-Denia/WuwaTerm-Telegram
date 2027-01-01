@@ -2150,18 +2150,8 @@ def _missed_post_lines(reply_index: ChannelReplyIndex) -> str:
     )
 
 
-def _telegram_text(outcome: TranslationOutcome) -> str:
-    """Telegram wording for a protocol-neutral outcome.
-
-    The reply is the translation alone: a dictionary miss is an internal
-    signal (it offers the ``/kb`` lookup button) and never a technical tail on
-    text the user wants to read or forward.
-    """
-    return outcome.text
-
-
 def _telegram_reply(outcome: TranslationOutcome) -> TranslationReply:
-    text = _telegram_text(outcome)
+    text = outcome.text
     review_target: str | None = None
     review_direction: str | None = None
     if outcome.kind == KIND_LLM and outcome.text.strip():
@@ -2169,23 +2159,15 @@ def _telegram_reply(outcome: TranslationOutcome) -> TranslationReply:
             strip_telegram_html(outcome.text) if outcome.markup_used else outcome.text
         ).strip()
         review_direction = outcome.direction
+    parse_mode = None
     if outcome.markup_used:
         if validate_telegram_html(text):
-            return TranslationReply(
-                text,
-                "HTML",
-                review_target=review_target,
-                review_direction=review_direction,
-                dictionary_miss=outcome.dictionary_miss,
-            )
-        return TranslationReply(
-            strip_telegram_html(text),
-            review_target=review_target,
-            review_direction=review_direction,
-            dictionary_miss=outcome.dictionary_miss,
-        )
+            parse_mode = "HTML"
+        else:
+            text = strip_telegram_html(text)
     return TranslationReply(
         text,
+        parse_mode,
         review_target=review_target,
         review_direction=review_direction,
         dictionary_miss=outcome.dictionary_miss,

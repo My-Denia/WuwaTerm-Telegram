@@ -182,6 +182,14 @@ def test_split_telegram_html_preserves_paragraphs_and_balances_tags():
     assert any('<a href="https://example.com">' in c for c in chunks)
 
 
+def test_atomic_overflow_reopens_only_tags_active_at_the_line_break():
+    html = "<b>12345\n<i>abcd&#128512;</i></b>"
+    assert split_telegram_html(html, limit=10, unit_counter=telegram_text_units) == [
+        "<b>12345\n</b>",
+        "<b><i>abcd&#128512;</i></b>",
+    ]
+
+
 def test_split_telegram_html_balances_single_long_bold_block():
     html = "<b>" + ("Hello world! " * 20) + "</b>"
     chunks = split_telegram_html(html, limit=60, unit_counter=telegram_text_units)

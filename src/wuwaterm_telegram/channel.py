@@ -75,15 +75,12 @@ from .runtime_keys import (
 )
 from .settings import ChatSettings
 from .telegram_html import (
+    normalize_and_validate_telegram_html,
     normalize_telegram_html,
     prepare_telegram_chunks,
     strip_telegram_html,
     telegram_html_has_tags,
-    validate_telegram_html,
-)
-from .telegram_text import (
-    TELEGRAM_TEXT_MESSAGE_LIMIT,
-    telegram_text_units,
+    telegram_html_visible_text,
 )
 if TYPE_CHECKING:
     from .bot import BotConfig
@@ -1516,8 +1513,8 @@ def _check_translation(
 ) -> tuple[str, str | None, str, OutputCheckResult]:
     """Normalize HTML output and run the deterministic output checks."""
     if parse_mode == "HTML":
-        translated = normalize_telegram_html(translated)
-        if not validate_telegram_html(translated):
+        translated, valid = normalize_and_validate_telegram_html(translated)
+        if not valid:
             state.event("llm", "invalid_html")
             translated = strip_telegram_html(translated)
             parse_mode = None
@@ -1540,11 +1537,8 @@ async def _deliver_translation(
     """Deliver one translated post, degrading HTML to plain when Telegram rejects it."""
     if parse_mode != "HTML":
         return await _deliver(state, text=translated, parse_mode=None, mode=mode)
-    plain_translated = strip_telegram_html(translated)
-    if (
-        telegram_text_units(plain_translated) > TELEGRAM_TEXT_MESSAGE_LIMIT
-        and not telegram_html_has_tags(translated)
-    ):
+    plain_translated, fits = telegram_html_visible_text(translated)
+    if not fits and not telegram_html_has_tags(translated):
         return await _deliver(state, text=plain_translated, parse_mode=None, mode=mode)
     try:
         return await _deliver(state, text=translated, parse_mode="HTML", mode=mode)
