@@ -322,12 +322,12 @@ class DeliveryRecord:
     recorded_at: float
     updated_at: float
     expires_at: float
-    reason: str = ""
-    expected_chunks: int | None = None
-    lease_id: int | None = None
-    source: str = "queue"  # "queue" | "direct"
-    chat_type: str = "supergroup"
-    length_limit: int = 4096
+    reason: str
+    expected_chunks: int | None
+    lease_id: int | None
+    source: str  # "queue" | "direct"
+    chat_type: str
+    length_limit: int
 
     @property
     def post_key(self) -> tuple[int, int]:
@@ -832,11 +832,8 @@ class ChannelTaskQueue:
 
     def reset_corrupt_persistence(self, *, backup: bool = True) -> tuple[bool, str]:
         """Owner-explicit recovery: archive corrupt files (including -wal/-shm), then reset."""
-        if self._load_error is None:
+        if self._load_error is None or self.storage_path is None:
             return False, "not_corrupt"
-        if self.storage_path is None:
-            self._load_error = None
-            return True, "reset"
 
         prev_error, prev_source = self._load_error, self._corrupt_source
         self._close_conn_only()
@@ -1654,21 +1651,21 @@ class ChannelTaskQueue:
     def fail_or_requeue(
         self, chat_id: int, message_id: int, *, reason: str, retryable: bool = True,
         now: float | None = None, lease_id: int | None = None, min_delay_seconds: float = 0.0,
-    ) -> ChannelTaskState:
+    ) -> None:
         """Retry with exponential backoff or move to terminal failed/expired/unknown state."""
         if self._load_error is not None or self._conn is None:
-            return ChannelTaskState.FAILED
+            return
         now = self._clock() if now is None else now
         mem_unk = self._unpersisted_unknowns.get((chat_id, message_id))
         if mem_unk is not None and mem_unk.expires_at > now:
-            return ChannelTaskState.DELIVERY_UNKNOWN
+            return
         wiped: list[tuple[int, ChannelTaskState]] = []
         requeued: sqlite3.Row | None = None
         wake = False
         attempts = 0
         delay = 0.0
 
-        def _tx(conn: sqlite3.Connection) -> ChannelTaskState:
+        def _tx(conn: sqlite3.Connection) -> None:
             nonlocal requeued, wake, attempts, delay
             rec = _fetch_delivery(conn, chat_id, message_id)
             trow = _fetch_task_row(conn, chat_id, message_id, lease_id=lease_id)
@@ -1676,10 +1673,10 @@ class ChannelTaskQueue:
                 if trow is not None:
                     conn.execute("DELETE FROM queue_tasks WHERE rowid=?", (trow["rowid"],))
                     wiped.append((trow["rowid"], ChannelTaskState.DELIVERY_UNKNOWN))
-                return ChannelTaskState.DELIVERY_UNKNOWN
+                return
 
             if lease_id is not None and trow is None:
-                return ChannelTaskState.FAILED
+                return
             wake = bool(conn.execute(
                 "DELETE FROM delivery_records WHERE chat_id=? AND message_id=? AND state='delivering' "
                 "AND (? IS NULL OR lease_id IS NULL OR lease_id=?)", (chat_id, message_id, lease_id, lease_id),
@@ -1694,10 +1691,10 @@ class ChannelTaskQueue:
                     wiped.append((trow["rowid"], ChannelTaskState.COMPLETED))
                 promoted, _ = self._promote_supersede_in_tx(conn, (chat_id, message_id), now=now, wiped=wiped)
                 wake |= promoted
-                return ChannelTaskState.PENDING if promoted else ChannelTaskState.EXPIRED
+                return
 
             if trow is None:
-                return ChannelTaskState.FAILED
+                return
             rowid, attempts, expires_at = trow["rowid"], trow["attempts"], trow["expires_at"]
             can_retry = retryable and attempts < self.max_attempts
             delay = max(self.backoff_delay(attempts), min_delay_seconds) if can_retry else 0.0
@@ -1710,16 +1707,15 @@ class ChannelTaskQueue:
                     f"last_reason=?, updated_at=?, next_attempt_at=? WHERE rowid=? RETURNING rowid, {_TASK_COLUMNS}",
                     (plain, html, reason, now, now + delay, rowid),
                 ).fetchone()
-                return ChannelTaskState.PENDING
+                return
 
             terminal = ChannelTaskState.EXPIRED if now + delay >= expires_at else ChannelTaskState.FAILED
             conn.execute("DELETE FROM queue_tasks WHERE rowid=?", (rowid,))
             wiped.append((rowid, terminal))
-            return terminal
 
-        ok, result = self._write_tx(_tx, now=now)
-        if not ok or result is None:
-            return ChannelTaskState.FAILED
+        ok, _ = self._write_tx(_tx, now=now)
+        if not ok:
+            return
         for rid, state in wiped:
             if state in {ChannelTaskState.EXPIRED, ChannelTaskState.FAILED}:
                 self._counts[state.value] += 1
@@ -1737,7 +1733,6 @@ class ChannelTaskQueue:
             )
         if wake or requeued is not None:
             self._signal_wakeup()
-        return result
 
     # ------------------------------------------------------------------
     # Execution, event-driven scheduler & graceful shutdown

@@ -2327,8 +2327,6 @@ async def _emit_unchecked(
         )
         if reject:
             return reject
-    if session.chat_id is not None and reply_ids:
-        session.reply_index.mark_complete(session.chat_id, session.message.message_id)
     return "success"
 
 

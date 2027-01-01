@@ -157,11 +157,6 @@ class ChannelReplyIndex:
         self._trim_entries(now)
         self._save_best_effort()
 
-    def mark_complete(self, chat_id: int, message_id: int) -> None:
-        """Mark a tracked multi-chunk delivery as completely delivered."""
-        if self._incomplete_deliveries.pop((chat_id, message_id), None) is not None:
-            self._save_best_effort()
-
     def is_partial_delivery(
         self, chat_id: int, message_id: int, now: float | None = None
     ) -> bool:
