@@ -20,6 +20,8 @@ def main() -> int:
     installed = bool(args and args[0] == '--installed')
     if installed:
         args = args[1:]
+    if not args or args == ['-q']:
+        args = ['-q', '--durations=20']
     state = root / '.scratch' / 'tests' / 'runner'
     home = state / 'home'
     temp = state / 'tmp'
@@ -37,7 +39,7 @@ def main() -> int:
         'TMPDIR': str(temp),
     }
     config = ['-c', os.devnull] if installed else []
-    return subprocess.run([sys.executable, '-m', 'pytest', *config, *(args or ['-q'])],
+    return subprocess.run([sys.executable, '-m', 'pytest', *config, *args],
                           cwd=root, env=env, check=False).returncode
 
 

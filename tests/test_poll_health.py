@@ -156,6 +156,20 @@ def test_unwritable_directory_fails_closed(monkeypatch, tmp_path):
         os.close(sentinel)
 
 
+def test_same_poller_refreshes_its_health_record(monkeypatch, tmp_path):
+    monkeypatch.setattr(poll_health, "HEALTH_DIR", tmp_path)
+    now_ns = 1_000_000_000
+    monkeypatch.setattr(time, "monotonic_ns", lambda: now_ns)
+    sentinel = _sentinel()
+    try:
+        poll_health.record_success(sentinel)
+        now_ns += 30_000_000_000
+        poll_health.record_success(sentinel)
+        assert poll_health.health() == {"status": "ready", "pid": os.getpid(), "age_seconds": 0}
+    finally:
+        os.close(sentinel)
+
+
 def test_existing_live_poller_record_not_stolen(monkeypatch, tmp_path):
     monkeypatch.setattr(poll_health, "HEALTH_DIR", tmp_path)
     first, second = _sentinel(), _sentinel()
