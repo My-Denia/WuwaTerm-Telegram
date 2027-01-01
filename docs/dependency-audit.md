@@ -3,14 +3,14 @@
 `.github/workflows/dependency-audit.yml` fails a run when the dependency set the
 bot container installs carries a critical or high advisory.
 
-`uv.lock` and its exported `requirements.lock` pin the PyPI runtime dependency
-graph with SHA-256 hashes. `deploy/Dockerfile` installs `requirements.lock` with
+`uv.lock` pins the PyPI runtime dependency graph with SHA-256 hashes.
+`deploy/Dockerfile` exports it with pinned uv and installs the generated requirements with
 `--no-deps` and `--require-hashes` and then the project's own wheel. The audited
 object is that pinned runtime set.
 
 ## What it audits
 
-The job installs `requirements.lock` the same way, runs `pip check` and freezes
+The job generates and installs the requirements the same way, runs `pip check` and freezes
 the environment. The project itself is not part of the set; at the time of
 writing the set is eight pinned packages. The test-only Core pin in
 `tests/requirements-core.txt` is not installed into the image and is not audited.
@@ -26,7 +26,7 @@ own environment, so its own dependencies never join the set being audited.
 
 - A critical or high advisory. The fix is to raise the floor in
   `pyproject.toml` (or `[tool.uv] constraint-dependencies` for a transitive
-  dependency), re-lock `uv.lock` and `requirements.lock`, and record why the
+  dependency), re-lock `uv.lock`, and record why the
   advisory does not apply. Editing the gate to go green is not one.
 - A severity that cannot be read. `pip-audit` names advisories but not their
   severity, so the gate reads GitHub's label from the OSV record
@@ -45,7 +45,7 @@ and do not fail the run.
 ## When it runs
 
 Every push to `main`; a pull request that changes one of the resolver or gate
-inputs (`pyproject.toml`, `requirements.lock`,
+inputs (`pyproject.toml`, `uv.lock`,
 `scripts/check_dependency_advisories.py`,
 `tests/test_dependency_advisories.py`, or the workflow itself); the weekly
 schedule, Tuesdays 03:41 UTC; and manual dispatch. Advisories are published
@@ -80,7 +80,13 @@ runner's `$RUNNER_TEMP` and `$PIP_AUDIT_STATUS`.
 set -euo pipefail
 
 python -m venv .audit-runtime
-.audit-runtime/bin/python -m pip install --disable-pip-version-check --no-deps --require-hashes -r requirements.lock
+python -m venv .audit-tool
+.audit-tool/bin/python -m pip install --disable-pip-version-check uv==0.11.3
+.audit-tool/bin/uv lock --check
+requirements=$(mktemp)
+.audit-tool/bin/uv export --locked --format requirements-txt --no-emit-project --output-file "$requirements"
+.audit-runtime/bin/python -m pip install --disable-pip-version-check --no-deps --require-hashes -r "$requirements"
+rm -f "$requirements"
 .audit-runtime/bin/python -m pip check
 .audit-runtime/bin/python -m pip freeze > runtime-set.txt
 count=$(grep -c '==' runtime-set.txt || true)
@@ -88,7 +94,6 @@ echo "resolved ${count} pinned packages"
 test "$count" -ge 4
 grep -q '^python-telegram-bot==' runtime-set.txt
 
-python -m venv .audit-tool
 .audit-tool/bin/python -m pip install --disable-pip-version-check 'pip-audit==2.10.1'
 status=0
 .audit-tool/bin/python -m pip_audit -r runtime-set.txt \

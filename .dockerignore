@@ -1,7 +1,7 @@
 # Only what deploy/Dockerfile reads, so .env and state/ never enter the build context.
 *
 !pyproject.toml
-!requirements.lock
+!uv.lock
 !README.md
 !LICENSE
 !PROVENANCE.md

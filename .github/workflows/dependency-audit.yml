@@ -2,7 +2,7 @@ name: Dependency audit
 
 # Advisory gate for the locked dependency set the image actually installs.
 #
-# `uv.lock` and its exported `requirements.lock` pin the PyPI runtime graph, and
+# `uv.lock` pins the PyPI runtime graph. The export is generated with uv, and
 # `deploy/Dockerfile` installs exactly that with `--no-deps` and
 # `--require-hashes`. This workflow installs the same set, freezes the result and
 # audits that pinned list with `--no-deps`.
@@ -28,7 +28,7 @@ on:
     # this workflow at all.
     paths:
       - pyproject.toml
-      - requirements.lock
+      - uv.lock
       - scripts/check_dependency_advisories.py
       - tests/test_dependency_advisories.py
       - .github/workflows/dependency-audit.yml
@@ -49,7 +49,7 @@ jobs:
   dependency-audit:
     name: resolved runtime dependencies (critical/high)
     runs-on: ubuntu-latest
-    # Fewer than ten resolved packages, one PyPI resolution and one
+    # One locked runtime environment and one
     # audit: this finishes in about a minute. Fifteen is the runaway ceiling.
     timeout-minutes: 15
     steps:
@@ -60,8 +60,11 @@ jobs:
       - name: Resolve and install the deployment set
         run: |
           set -euo pipefail
+          python -m pip install --disable-pip-version-check uv==0.11.3
+          uv lock --check
+          uv export --locked --format requirements-txt --no-emit-project > "$RUNNER_TEMP/requirements.lock"
           python -m venv "$RUNNER_TEMP/runtime-env"
-          "$RUNNER_TEMP/runtime-env/bin/python" -m pip install --disable-pip-version-check --no-deps --require-hashes -r requirements.lock
+          "$RUNNER_TEMP/runtime-env/bin/python" -m pip install --disable-pip-version-check --no-deps --require-hashes -r "$RUNNER_TEMP/requirements.lock"
           "$RUNNER_TEMP/runtime-env/bin/python" -m pip check
           "$RUNNER_TEMP/runtime-env/bin/python" -m pip freeze > runtime-set.txt
           cat runtime-set.txt

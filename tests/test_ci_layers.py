@@ -35,7 +35,7 @@ def test_the_adapter_and_its_tests_run_the_suite() -> None:
 
 
 def test_packaging_inputs_build_the_package() -> None:
-    for path in ("pyproject.toml", "uv.lock", "requirements.lock", "MANIFEST.in", ".dockerignore",
+    for path in ("pyproject.toml", "uv.lock", "MANIFEST.in", ".dockerignore",
                  "tests/requirements-core.txt", "deploy/Dockerfile", "scripts/ci_route.py",
                  ".github/workflows/ci.yml"):
         route, reason = ci_route.decide([path], "pull_request")
