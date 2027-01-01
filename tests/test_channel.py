@@ -3124,6 +3124,25 @@ def test_channel_reply_index_save_offloaded_still_persists(tmp_path):
     asyncio.run(run())
 
 
+def test_channel_update_timestamp_rides_on_reply_and_shutdown_snapshots(tmp_path):
+    path = tmp_path / "channel_replies.json"
+    index = ChannelReplyIndex(storage_path=path)
+    first, second, third = (f"2026-01-01T00:00:0{i}+00:00" for i in range(3))
+    index.note_channel_update(first)
+    index.note_channel_update(second)
+    assert index.last_channel_update == second
+    assert not path.exists()
+
+    index.remember_many(-2001, 4001, (5001,))
+    assert ChannelReplyIndex(storage_path=path).last_channel_update == second
+    index.note_channel_update(third)
+    assert ChannelReplyIndex(storage_path=path).last_channel_update == second
+    asyncio.run(index.aflush())
+    reloaded = ChannelReplyIndex(storage_path=path)
+    assert reloaded.last_channel_update == third
+    assert reloaded.get_many(-2001, 4001) == (5001,)
+
+
 def test_channel_reply_index_aflush_drains_queued_snapshot(tmp_path):
     async def run() -> None:
         path = tmp_path / "channel_replies.json"

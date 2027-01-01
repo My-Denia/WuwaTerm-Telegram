@@ -65,6 +65,12 @@ class ChannelTaskState(str, Enum):
     EXPIRED = "expired"
 
 
+_ORPHAN_SUPERSEDES = (
+    "SELECT s.chat_id, s.message_id FROM queue_tasks s WHERE s.slot='supersede' "
+    "AND NOT EXISTS (SELECT 1 FROM queue_tasks a WHERE a.chat_id=s.chat_id "
+    "AND a.message_id=s.message_id AND a.slot='active')"
+)
+
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS queue_tasks (
     chat_id INTEGER NOT NULL,
@@ -881,6 +887,17 @@ class ChannelTaskQueue:
     # Transaction & handle helpers
     # ------------------------------------------------------------------
 
+    def _needs_write(self, query: str, params: tuple) -> bool:
+        # Even an otherwise empty transaction retries failed unknown records.
+        if self._unpersisted_unknowns:
+            return True
+        assert self._conn is not None
+        try:
+            return self._conn.execute(query, params).fetchone() is not None
+        except (sqlite3.Error, OSError, OverflowError):
+            # Let the normal transaction retry and account for persistence errors.
+            return True
+
     def _write_tx(
         self, fn: Callable[[sqlite3.Connection], _T], *, now: float | None = None
     ) -> tuple[bool, _T | None]:
@@ -1393,10 +1410,15 @@ class ChannelTaskQueue:
     def cancel_pending(self, chat_id: int, message_id: int, *, update_id: int | None = None) -> bool:
         if self._load_error is not None or self._conn is None:
             return False
+        match = (
+            "FROM queue_tasks WHERE chat_id=? AND message_id=? AND state='pending' "
+            "AND (? IS NULL OR update_id IS NULL OR update_id<=?)"
+        )
+        params = (chat_id, message_id, update_id, update_id)
+        if not self._needs_write(f"SELECT 1 {match} LIMIT 1", params):
+            return False
         ok, rows = self._write_tx(lambda c: c.execute(
-            "DELETE FROM queue_tasks WHERE chat_id=? AND message_id=? AND state='pending' "
-            "AND (? IS NULL OR update_id IS NULL OR update_id<=?) RETURNING rowid",
-            (chat_id, message_id, update_id, update_id),
+            f"DELETE {match} RETURNING rowid", params,
         ).fetchall())
         if not ok or not rows:
             return False
@@ -1444,9 +1466,7 @@ class ChannelTaskQueue:
             expired_count += 1
 
         for cid, mid in conn.execute(
-            "SELECT s.chat_id, s.message_id FROM queue_tasks s WHERE s.slot='supersede' "
-            "AND NOT EXISTS (SELECT 1 FROM queue_tasks a WHERE a.chat_id=s.chat_id "
-            "AND a.message_id=s.message_id AND a.slot='active')"
+            _ORPHAN_SUPERSEDES
         ).fetchall():
             if self._promote_supersede_in_tx(conn, (cid, mid), now=now, wiped=wiped)[1]:
                 expired_count += 1
@@ -1481,7 +1501,15 @@ class ChannelTaskQueue:
     def prune_expired(self, *, now: float | None = None) -> int:
         if self._load_error is not None or self._conn is None:
             return 0
-        _, _, expired = self._write_pruned(self._clock() if now is None else now, lambda _: None)
+        now = self._clock() if now is None else now
+        if not self._needs_write(
+            "SELECT 1 FROM queue_tasks WHERE expires_at <= ? "
+            "UNION ALL SELECT 1 FROM delivery_records WHERE state='delivery_unknown' AND expires_at <= ? "
+            f"UNION ALL SELECT 1 FROM ({_ORPHAN_SUPERSEDES}) LIMIT 1",
+            (now, now),
+        ):
+            return 0
+        _, _, expired = self._write_pruned(now, lambda _: None)
         return expired
 
     def _promote_supersede_in_tx(

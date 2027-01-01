@@ -484,7 +484,12 @@ def test_pure_http_mode_full_pipeline_without_local_db(monkeypatch, tmp_path, ca
         polled_apps: list = []
         from telegram.ext import Application
 
-        def poll(self, *, bootstrap_retries):
+        from wuwaterm_telegram.poll_health import DEFAULT_MAX_AGE
+
+        def poll(self, *, timeout, bootstrap_retries):
+            assert timeout == 30
+            # PTB adds five seconds to the first poll before a read timeout.
+            assert 2 * timeout + 5 < DEFAULT_MAX_AGE
             assert 0 < bootstrap_retries <= 5
             polled_apps.append(self)
 
