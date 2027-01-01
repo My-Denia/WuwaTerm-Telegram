@@ -357,50 +357,27 @@ class PollHealthUpdater(Updater):
             self._close_health_fd()
 
 
-def _env_int(
-    name: str,
-    default: int,
-    *,
-    minimum: int,
-    maximum: int,
-) -> int:
+def _env_num(
+    name: str, default: int | float, parser, *, minimum: int | float, maximum: int | float, label: str
+):
     raw = os.getenv(name)
     if raw is None or not raw.strip():
         return default
     try:
-        value = int(raw)
+        value = parser(raw)
     except ValueError:
-        raise BotConfigError(
-            f"{name} must be an integer between {minimum} and {maximum}"
-        ) from None
-    if not minimum <= value <= maximum:
-        raise BotConfigError(
-            f"{name} must be between {minimum} and {maximum}"
-        )
-    return value
-
-
-def _env_float(
-    name: str,
-    default: float,
-    *,
-    minimum: float,
-    maximum: float,
-) -> float:
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        value = float(raw)
-    except ValueError:
-        raise BotConfigError(
-            f"{name} must be a number between {minimum} and {maximum}"
-        ) from None
+        raise BotConfigError(f"{name} must be {label} between {minimum} and {maximum}") from None
     if not math.isfinite(value) or not minimum <= value <= maximum:
-        raise BotConfigError(
-            f"{name} must be between {minimum} and {maximum}"
-        )
+        raise BotConfigError(f"{name} must be between {minimum} and {maximum}")
     return value
+
+
+def _env_int(name: str, default: int, *, minimum: int, maximum: int) -> int:
+    return int(_env_num(name, default, int, minimum=minimum, maximum=maximum, label="an integer"))
+
+
+def _env_float(name: str, default: float, *, minimum: float, maximum: float) -> float:
+    return float(_env_num(name, default, float, minimum=minimum, maximum=maximum, label="a number"))
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -412,9 +389,11 @@ def _env_bool(name: str, default: bool) -> bool:
         return True
     if normalized in _FALSY_ENV_VALUES:
         return False
-    raise BotConfigError(
-        f"{name} must be a boolean token such as true or false"
-    )
+    raise BotConfigError(f"{name} must be a boolean token such as true or false")
+
+
+def _env_opt_str(name: str) -> str | None:
+    return os.getenv(name, "").strip() or None
 
 
 @dataclass(frozen=True)
@@ -439,9 +418,7 @@ class BotConfig:
     channel_queue_ttl_seconds: int = int(DEFAULT_QUEUE_TTL_SECONDS)
     channel_queue_max_attempts: int = DEFAULT_QUEUE_MAX_ATTEMPTS
     channel_queue_unknown_max_size: int = DEFAULT_DELIVERY_UNKNOWN_MAX_SIZE
-    channel_shutdown_delivery_grace_seconds: float = (
-        DEFAULT_SHUTDOWN_DELIVERY_GRACE_SECONDS
-    )
+    channel_shutdown_delivery_grace_seconds: float = DEFAULT_SHUTDOWN_DELIVERY_GRACE_SECONDS
     channel_queue_persist: bool = False
     channel_queue_path: str | None = None
     core_mode: CoreModeSetting = DEFAULT_CORE_MODE
@@ -452,144 +429,40 @@ class BotConfig:
 
     @classmethod
     def from_env(cls) -> "BotConfig":
-        raw_core_mode = os.getenv("WUWATERM_CORE_MODE", "").strip() or DEFAULT_CORE_MODE
-        raw_core_api_url = os.getenv("WUWATERM_CORE_API_URL", "").strip() or None
+        raw_core_mode = _env_opt_str("WUWATERM_CORE_MODE") or DEFAULT_CORE_MODE
         try:
-            core_mode, core_api_url = resolve_core_mode(
-                raw_core_mode, raw_core_api_url
-            )
+            core_mode, core_api_url = resolve_core_mode(raw_core_mode, _env_opt_str("WUWATERM_CORE_API_URL"))
         except ValueError as exc:
             raise BotConfigError(str(exc)) from None
         return cls(
-            rate_limit_per_minute=_env_int(
-                "WUWATERM_RATE_LIMIT_PER_MINUTE",
-                10,
-                minimum=1,
-                maximum=10000,
-            ),
-            group_tr_reject_text=os.getenv(
-                "WUWATERM_GROUP_TR_REJECT_TEXT", DEFAULT_GROUP_TR_REJECT_TEXT
-            ),
-            private_tr_reject_text=os.getenv(
-                "WUWATERM_PRIVATE_TR_REJECT_TEXT", DEFAULT_PRIVATE_TR_REJECT_TEXT
-            ),
-            tr_reject_silent=_env_bool(
-                "WUWATERM_TR_REJECT_SILENT",
-                False,
-            ),
+            rate_limit_per_minute=_env_int("WUWATERM_RATE_LIMIT_PER_MINUTE", 10, minimum=1, maximum=10000),
+            group_tr_reject_text=os.getenv("WUWATERM_GROUP_TR_REJECT_TEXT", DEFAULT_GROUP_TR_REJECT_TEXT),
+            private_tr_reject_text=os.getenv("WUWATERM_PRIVATE_TR_REJECT_TEXT", DEFAULT_PRIVATE_TR_REJECT_TEXT),
+            tr_reject_silent=_env_bool("WUWATERM_TR_REJECT_SILENT", False),
             owner_user_id=_owner_user_id_from_env(),
-            channel_autotranslate=_env_bool(
-                "WUWATERM_CHANNEL_AUTOTRANSLATE",
-                True,
-            ),
-            channel_min_cjk=_env_int(
-                "WUWATERM_CHANNEL_MIN_CJK",
-                1,
-                minimum=1,
-                maximum=4096,
-            ),
-            channel_min_latin=_env_int(
-                "WUWATERM_CHANNEL_MIN_LATIN",
-                2,
-                minimum=1,
-                maximum=4096,
-            ),
-            channel_text_limit=_env_int(
-                "WUWATERM_CHANNEL_TEXT_LIMIT",
-                4096,
-                minimum=1,
-                maximum=4096,
-            ),
-            channel_caption_limit=_env_int(
-                "WUWATERM_CHANNEL_CAPTION_LIMIT",
-                1024,
-                minimum=1,
-                maximum=1024,
-            ),
-            channel_max_age_seconds=_env_int(
-                "WUWATERM_CHANNEL_MAX_AGE_SECONDS",
-                DEFAULT_CHANNEL_MAX_AGE_SECONDS,
-                minimum=1,
-                maximum=2592000,
-            ),
-            channel_operation_max_seconds=_env_float(
-                "WUWATERM_CHANNEL_OPERATION_MAX_SECONDS",
-                DEFAULT_CHANNEL_OPERATION_MAX_SECONDS,
-                minimum=1.0,
-                maximum=3600.0,
-            ),
-            channel_max_pending=_env_int(
-                "WUWATERM_CHANNEL_MAX_PENDING",
-                16,
-                minimum=0,
-                maximum=1024,
-            ),
-            channel_llm_calls_per_minute=_env_int(
-                "WUWATERM_CHANNEL_LLM_CALLS_PER_MINUTE",
-                60,
-                minimum=1,
-                maximum=10000,
-            ),
-            channel_reply_index_path=(
-                os.getenv("WUWATERM_CHANNEL_REPLY_INDEX_PATH", "").strip() or None
-            ),
-            channel_samples_path=(
-                os.getenv("WUWATERM_CHANNEL_SAMPLES_PATH", "").strip() or None
-            ),
-            channel_queue_max_size=_env_int(
-                "WUWATERM_CHANNEL_QUEUE_MAX_SIZE",
-                DEFAULT_QUEUE_MAX_SIZE,
-                minimum=1,
-                maximum=4096,
-            ),
-            channel_queue_ttl_seconds=_env_int(
-                "WUWATERM_CHANNEL_QUEUE_TTL_SECONDS",
-                int(DEFAULT_QUEUE_TTL_SECONDS),
-                minimum=10,
-                maximum=86400,
-            ),
-            channel_queue_max_attempts=_env_int(
-                "WUWATERM_CHANNEL_QUEUE_MAX_ATTEMPTS",
-                DEFAULT_QUEUE_MAX_ATTEMPTS,
-                minimum=1,
-                maximum=20,
-            ),
-            channel_queue_unknown_max_size=_env_int(
-                "WUWATERM_CHANNEL_QUEUE_UNKNOWN_MAX_SIZE",
-                DEFAULT_DELIVERY_UNKNOWN_MAX_SIZE,
-                minimum=1,
-                maximum=4096,
-            ),
-            channel_shutdown_delivery_grace_seconds=_env_float(
-                "WUWATERM_CHANNEL_SHUTDOWN_DELIVERY_GRACE_SECONDS",
-                DEFAULT_SHUTDOWN_DELIVERY_GRACE_SECONDS,
-                minimum=0.1,
-                maximum=9.0,
-            ),
-            channel_queue_persist=_env_bool(
-                "WUWATERM_CHANNEL_QUEUE_PERSIST",
-                False,
-            ),
-            channel_queue_path=(
-                os.getenv("WUWATERM_CHANNEL_QUEUE_PATH", "").strip() or None
-            ),
+            channel_autotranslate=_env_bool("WUWATERM_CHANNEL_AUTOTRANSLATE", True),
+            channel_min_cjk=_env_int("WUWATERM_CHANNEL_MIN_CJK", 1, minimum=1, maximum=4096),
+            channel_min_latin=_env_int("WUWATERM_CHANNEL_MIN_LATIN", 2, minimum=1, maximum=4096),
+            channel_text_limit=_env_int("WUWATERM_CHANNEL_TEXT_LIMIT", 4096, minimum=1, maximum=4096),
+            channel_caption_limit=_env_int("WUWATERM_CHANNEL_CAPTION_LIMIT", 1024, minimum=1, maximum=1024),
+            channel_max_age_seconds=_env_int("WUWATERM_CHANNEL_MAX_AGE_SECONDS", DEFAULT_CHANNEL_MAX_AGE_SECONDS, minimum=1, maximum=2592000),
+            channel_operation_max_seconds=_env_float("WUWATERM_CHANNEL_OPERATION_MAX_SECONDS", DEFAULT_CHANNEL_OPERATION_MAX_SECONDS, minimum=1.0, maximum=3600.0),
+            channel_max_pending=_env_int("WUWATERM_CHANNEL_MAX_PENDING", 16, minimum=0, maximum=1024),
+            channel_llm_calls_per_minute=_env_int("WUWATERM_CHANNEL_LLM_CALLS_PER_MINUTE", 60, minimum=1, maximum=10000),
+            channel_reply_index_path=_env_opt_str("WUWATERM_CHANNEL_REPLY_INDEX_PATH"),
+            channel_samples_path=_env_opt_str("WUWATERM_CHANNEL_SAMPLES_PATH"),
+            channel_queue_max_size=_env_int("WUWATERM_CHANNEL_QUEUE_MAX_SIZE", DEFAULT_QUEUE_MAX_SIZE, minimum=1, maximum=4096),
+            channel_queue_ttl_seconds=_env_int("WUWATERM_CHANNEL_QUEUE_TTL_SECONDS", int(DEFAULT_QUEUE_TTL_SECONDS), minimum=10, maximum=86400),
+            channel_queue_max_attempts=_env_int("WUWATERM_CHANNEL_QUEUE_MAX_ATTEMPTS", DEFAULT_QUEUE_MAX_ATTEMPTS, minimum=1, maximum=20),
+            channel_queue_unknown_max_size=_env_int("WUWATERM_CHANNEL_QUEUE_UNKNOWN_MAX_SIZE", DEFAULT_DELIVERY_UNKNOWN_MAX_SIZE, minimum=1, maximum=4096),
+            channel_shutdown_delivery_grace_seconds=_env_float("WUWATERM_CHANNEL_SHUTDOWN_DELIVERY_GRACE_SECONDS", DEFAULT_SHUTDOWN_DELIVERY_GRACE_SECONDS, minimum=0.1, maximum=9.0),
+            channel_queue_persist=_env_bool("WUWATERM_CHANNEL_QUEUE_PERSIST", False),
+            channel_queue_path=_env_opt_str("WUWATERM_CHANNEL_QUEUE_PATH"),
             core_mode=core_mode,
             core_api_url=core_api_url,
-            core_api_token=(
-                os.getenv("WUWATERM_CORE_API_TOKEN", "").strip() or None
-            ),
-            core_api_timeout_seconds=_env_float(
-                "WUWATERM_CORE_API_TIMEOUT_SECONDS",
-                DEFAULT_CORE_HTTP_TIMEOUT_SECONDS,
-                minimum=0.5,
-                maximum=300.0,
-            ),
-            llm_max_concurrency=_env_int(
-                "WUWATERM_LLM_MAX_CONCURRENCY",
-                DEFAULT_LLM_MAX_CONCURRENCY,
-                minimum=1,
-                maximum=64,
-            ),
+            core_api_token=_env_opt_str("WUWATERM_CORE_API_TOKEN"),
+            core_api_timeout_seconds=_env_float("WUWATERM_CORE_API_TIMEOUT_SECONDS", DEFAULT_CORE_HTTP_TIMEOUT_SECONDS, minimum=0.5, maximum=300.0),
+            llm_max_concurrency=_env_int("WUWATERM_LLM_MAX_CONCURRENCY", DEFAULT_LLM_MAX_CONCURRENCY, minimum=1, maximum=64),
         )
 
 
@@ -811,68 +684,40 @@ async def reply_to_user(
     reply_markup=None,
     quote: bool = True,
 ) -> list:
-    """Send ``text`` as one or more replies; return the sent messages.
-
-    ``reply_markup`` (an inline keyboard) is attached to the last chunk only.
-    ``quote=False`` skips the reply-quote in groups (follow-up parts of one
-    answer).
-    """
+    """Send ``text`` as one or more replies; return the sent messages."""
     sent_messages: list = []
     message = update.effective_message
     if not message:
         return sent_messages
-    chat = update.effective_chat
-    chat_type = chat.type if chat else "unknown"
+    chat_type = update.effective_chat.type if update.effective_chat else "unknown"
     chunks, delivery_parse_mode = prepare_telegram_chunks(text, parse_mode)
-    first_reply_to_message_id = (
-        message.message_id if quote and is_group_chat(update) else None
-    )
+    first_reply_id = message.message_id if quote and is_group_chat(update) else None
     for index, chunk in enumerate(chunks):
-        reply_to_message_id = first_reply_to_message_id if index == 0 else None
-        chunk_markup = reply_markup if index == len(chunks) - 1 else None
+        reply_id = first_reply_id if index == 0 else None
+        markup = reply_markup if index == len(chunks) - 1 else None
         try:
-            sent_message, sent_text = await _send_reply_chunk_with_html_fallback(
-                message,
-                chunk,
-                reply_to_message_id=reply_to_message_id,
-                parse_mode=delivery_parse_mode,
-                retry_gate=retry_gate,
-                reply_markup=chunk_markup,
+            sent, sent_text = await _send_reply_chunk_with_html_fallback(
+                message, chunk, reply_to_message_id=reply_id,
+                parse_mode=delivery_parse_mode, retry_gate=retry_gate, reply_markup=markup,
             )
         except BadRequest as exc:
-            if (
-                reply_to_message_id is None
-                or not _bad_request_is_missing_reply_target(exc)
-            ):
+            if reply_id is None or not _bad_request_is_missing_reply_target(exc):
                 raise
             LOGGER.warning(
-                "bot_reply fallback: reply target missing chat_type=%s "
-                "incoming_message=%s error_type=%s",
-                chat_type,
-                redact_id(message.message_id),
-                safe_error_type(exc),
+                "bot_reply fallback: reply target missing chat_type=%s incoming_message=%s error_type=%s",
+                chat_type, redact_id(message.message_id), safe_error_type(exc),
             )
-            reply_to_message_id = None
-            sent_message, sent_text = await _send_reply_chunk_with_html_fallback(
-                message,
-                chunk,
-                reply_to_message_id=None,
-                parse_mode=delivery_parse_mode,
-                retry_gate=retry_gate,
-                reply_markup=chunk_markup,
+            reply_id = None
+            sent, sent_text = await _send_reply_chunk_with_html_fallback(
+                message, chunk, reply_to_message_id=None,
+                parse_mode=delivery_parse_mode, retry_gate=retry_gate, reply_markup=markup,
             )
-        sent_messages.append(sent_message)
+        sent_messages.append(sent)
         LOGGER.info(
             "bot_reply chat_type=%s incoming_message=%s reply_message=%s "
             "reply_to_message=%s chunk=%s/%s parse_mode=%s text_len=%s",
-            chat_type,
-            redact_id(message.message_id),
-            redact_id(getattr(sent_message, "message_id", None)),
-            redact_id(reply_to_message_id),
-            index + 1,
-            len(chunks),
-            delivery_parse_mode,
-            safe_text_len(sent_text),
+            chat_type, redact_id(message.message_id), redact_id(getattr(sent, "message_id", None)),
+            redact_id(reply_id), index + 1, len(chunks), delivery_parse_mode, safe_text_len(sent_text),
         )
     return sent_messages
 
@@ -880,20 +725,14 @@ async def reply_to_user(
 async def _result_gate(
     update: Update, context: ContextTypes.DEFAULT_TYPE, *, log_label: str
 ) -> bool:
-    """Delivery gate for a command's finished result.
-
-    A refusal stays silent. A check that could not run says so, because nothing
-    redelivers a command update and nobody was actually refused.
-    """
+    """Delivery gate for a command's finished result."""
     allowed = await _passes_delivery_gate(update, context)
     if allowed:
         return True
     LOGGER.info(
         "%s reply skipped: %s chat=%s incoming_message=%s",
         log_label,
-        "admin check unavailable"
-        if allowed is None
-        else "authorization changed before delivery",
+        "admin check unavailable" if allowed is None else "authorization changed before delivery",
         redact_id(chat_id_for(update)),
         redact_id(getattr(update.effective_message, "message_id", None)),
     )
@@ -903,39 +742,21 @@ async def _result_gate(
 
 
 async def _reply_result(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    text: str,
-    *,
-    parse_mode: str | None = None,
-    reply_markup=None,
+    update: Update, context: ContextTypes.DEFAULT_TYPE, text: str,
+    *, parse_mode: str | None = None, reply_markup=None,
 ) -> list:
-    """Deliver a command's gated result, or say that it may not have arrived.
-
-    The notice never repeats the result: after a network failure Telegram may
-    already have it. A refusal during a retry wait stays silent.
-    """
-    # A flood-wait or a retry can outlive a /revoke or /public off.
+    """Deliver a command's gated result, or say that it may not have arrived."""
     gate = DeliveryGate(update, context)
     try:
-        return await reply_to_user(
-            update,
-            text,
-            parse_mode=parse_mode,
-            retry_gate=gate,
-            reply_markup=reply_markup,
-        )
+        return await reply_to_user(update, text, parse_mode=parse_mode, retry_gate=gate, reply_markup=reply_markup)
     except TelegramError as exc:
         if isinstance(exc, RetryAfter) and gate.allowed is not False:
-            # The result already had its retry. Respect Telegram's second
-            # deadline before sending only a notice, never the result again.
             delay = flood_wait_seconds(exc)
             if delay <= FLOOD_RETRY_MAX_SLEEP_SECONDS:
                 await asyncio.sleep(delay)
                 if await gate():
                     await _say_result_lost(update, context, FLOOD_NOTICE)
             raise
-        # A BadRequest is Telegram's answer, not a lost send.
         lost = isinstance(exc, NetworkError) and not isinstance(exc, BadRequest)
         if gate.allowed is None or (gate.allowed and lost):
             await _say_result_lost(update, context)
@@ -948,8 +769,7 @@ async def _say_result_lost(
     """One best-effort notice, in a chat that is still allowed."""
     if is_group_chat(update):
         chat = update.effective_chat
-        settings: ChatSettings = context.application.bot_data[CHAT_SETTINGS_KEY]
-        if chat is None or not settings.is_allowed(chat.id):
+        if chat is None or not context.application.bot_data[CHAT_SETTINGS_KEY].is_allowed(chat.id):
             return
     try:
         await reply_to_user(update, notice)
@@ -958,66 +778,41 @@ async def _say_result_lost(
 
 
 async def _send_reply_chunk_with_html_fallback(
-    message,
-    text: str,
-    *,
-    reply_to_message_id: int | None,
-    parse_mode: str | None,
-    retry_gate=None,
-    reply_markup=None,
+    message, text: str, *, reply_to_message_id: int | None,
+    parse_mode: str | None, retry_gate=None, reply_markup=None,
 ):
     try:
-        sent_message = await _send_reply_chunk(
-            message,
-            text,
-            reply_to_message_id=reply_to_message_id,
-            parse_mode=parse_mode,
-            retry_gate=retry_gate,
-            reply_markup=reply_markup,
+        sent = await _send_reply_chunk(
+            message, text, reply_to_message_id=reply_to_message_id,
+            parse_mode=parse_mode, retry_gate=retry_gate, reply_markup=reply_markup,
         )
-        return sent_message, text
+        return sent, text
     except BadRequest as exc:
         if parse_mode is None or not _bad_request_is_html_parse_error(exc):
             raise
         plain = strip_telegram_html(text)
-        sent_message = await _send_reply_chunk(
-            message,
-            plain,
-            reply_to_message_id=reply_to_message_id,
-            parse_mode=None,
-            retry_gate=retry_gate,
-            reply_markup=reply_markup,
+        sent = await _send_reply_chunk(
+            message, plain, reply_to_message_id=reply_to_message_id,
+            parse_mode=None, retry_gate=retry_gate, reply_markup=reply_markup,
         )
-        return sent_message, plain
+        return sent, plain
 
 
 async def _send_reply_chunk(
-    message,
-    text: str,
-    *,
-    reply_to_message_id: int | None,
-    parse_mode: str | None,
-    retry_gate=None,
-    reply_markup=None,
+    message, text: str, *, reply_to_message_id: int | None,
+    parse_mode: str | None, retry_gate=None, reply_markup=None,
 ):
-    kwargs: dict[str, Any] = {}
+    kwargs: dict[str, Any] = (
+        {"do_quote": False} if reply_to_message_id is None else {"reply_to_message_id": reply_to_message_id}
+    )
     if parse_mode is not None:
         kwargs["parse_mode"] = parse_mode
     if reply_markup is not None:
         kwargs["reply_markup"] = reply_markup
-    if reply_to_message_id is None:
-        kwargs["do_quote"] = False
-    else:
-        kwargs["reply_to_message_id"] = reply_to_message_id
-
     def send():
         return message.reply_text(text, **kwargs)
 
-    # A gated send carries a result and gets one pre-send retry; a notice
-    # (no gate) is said once.
-    if retry_gate is None:
-        return await send_with_flood_retry(send)
-    return await send_with_presend_retry(send, retry_gate=retry_gate)
+    return await (send_with_flood_retry(send) if retry_gate is None else send_with_presend_retry(send, retry_gate=retry_gate))
 
 
 def _bad_request_is_missing_reply_target(exc: BadRequest) -> bool:
@@ -1216,88 +1011,54 @@ async def _stop_channel_delivery_and_queue(bot_data: dict) -> None:
     op_registry = bot_data.get(CHANNEL_OPERATIONS_KEY)
     queue = bot_data.get(CHANNEL_QUEUE_KEY)
     config = bot_data.get(CONFIG_KEY)
-    grace = float(
-        getattr(
-            queue,
-            "shutdown_delivery_grace_seconds",
-            getattr(
-                config,
-                "channel_shutdown_delivery_grace_seconds",
-                DEFAULT_SHUTDOWN_DELIVERY_GRACE_SECONDS,
-            ),
-        )
-    )
+    grace = float(getattr(queue, "shutdown_delivery_grace_seconds",
+                          getattr(config, "channel_shutdown_delivery_grace_seconds", DEFAULT_SHUTDOWN_DELIVERY_GRACE_SECONDS)))
     deadline = time.monotonic() + grace
-
     if isinstance(op_registry, ChannelOperationRegistry):
         op_registry.abort_translating(reason="shutdown")
-
     if isinstance(queue, ChannelTaskQueue):
         await queue.stop()
-
     if isinstance(op_registry, ChannelOperationRegistry):
-        delivering_ops = op_registry.get_delivering()
-        if delivering_ops:
-            for op in delivering_ops:
-                remaining = deadline - time.monotonic()
-                if remaining > 0:
-                    await op_registry.wait_released(op, timeout=remaining)
-            still_delivering = op_registry.get_delivering()
-            if still_delivering and isinstance(queue, ChannelTaskQueue):
-                for op in still_delivering:
-                    rec = queue.get_delivery_record(op.post_key[0], op.post_key[1])
-                    if rec is not None and rec.state == ChannelTaskState.DELIVERING:
-                        queue.mark_delivery_unknown(
-                            op.post_key[0],
-                            op.post_key[1],
-                            reason="shutdown_timeout",
-                            is_edit=rec.is_edit,
-                            update_id=rec.update_id,
-                            message_date_ts=rec.message_date_ts,
-                            expected_chunks=rec.expected_chunks,
-                            lease_id=rec.lease_id,
-                            source=rec.source,
-                            chat_type=rec.chat_type,
-                            length_limit=rec.length_limit,
-                        )
+        for op in op_registry.get_delivering():
+            if (remaining := deadline - time.monotonic()) > 0:
+                await op_registry.wait_released(op, timeout=remaining)
+        if isinstance(queue, ChannelTaskQueue):
+            for op in op_registry.get_delivering():
+                rec = queue.get_delivery_record(*op.post_key)
+                if rec is not None and rec.state == ChannelTaskState.DELIVERING:
+                    queue.mark_delivery_unknown(
+                        *op.post_key, reason="shutdown_timeout", is_edit=rec.is_edit,
+                        update_id=rec.update_id, message_date_ts=rec.message_date_ts,
+                        expected_chunks=rec.expected_chunks, lease_id=rec.lease_id,
+                        source=rec.source, chat_type=rec.chat_type, length_limit=rec.length_limit,
+                    )
 
 
 async def _stop_channel_queue_on_stop(application: Application) -> None:
     """Stop the background channel retry queue before PTB tears down Bot HTTP."""
-    bot_data = getattr(application, "bot_data", None) or {}
-    await _stop_channel_delivery_and_queue(bot_data)
+    await _stop_channel_delivery_and_queue(getattr(application, "bot_data", None) or {})
 
 
 async def _close_backend_on_shutdown(application: Application) -> None:
     bot_data = getattr(application, "bot_data", None) or {}
-    first_error: BaseException | None = None
-
-    def _record_error(exc: BaseException) -> None:
-        nonlocal first_error
-        if first_error is None:
-            first_error = exc
-
-    try:
+    errors: list[BaseException] = []
+    for step in (
+        lambda: _stop_channel_delivery_and_queue(bot_data),
+        lambda: bot_data[CORE_BACKEND_KEY].aclose() if bot_data.get(CORE_BACKEND_KEY) is not None else None,
+    ):
         try:
-            await _stop_channel_delivery_and_queue(bot_data)
+            coro = step()
+            if coro is not None:
+                await coro
         except Exception as exc:  # noqa: BLE001 - continue remaining cleanup
-            _record_error(exc)
-        backend = bot_data.get(CORE_BACKEND_KEY)
-        if backend is not None:
-            try:
-                await backend.aclose()
-            except Exception as exc:  # noqa: BLE001 - continue remaining cleanup
-                _record_error(exc)
-    finally:
-        queue = bot_data.get(CHANNEL_QUEUE_KEY)
-        if isinstance(queue, ChannelTaskQueue):
-            try:
-                queue.close()
-            except Exception as exc:  # noqa: BLE001 - report original error below
-                _record_error(exc)
-
-    if first_error is not None:
-        raise first_error
+            errors.append(exc)
+    if isinstance(queue := bot_data.get(CHANNEL_QUEUE_KEY), ChannelTaskQueue):
+        try:
+            queue.close()
+        except Exception as exc:  # noqa: BLE001 - report original error below
+            errors.append(exc)
+    if errors:
+        raise errors[0]
 
 
 def _channel_queue_path(config: BotConfig, db_path: str | Path) -> Path:
@@ -1509,11 +1270,7 @@ async def kb_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 async def _send_kb_lookup(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    query: str,
-    *,
-    context_excerpt: str | None = None,
+    update: Update, context: ContextTypes.DEFAULT_TYPE, query: str, *, context_excerpt: str | None = None,
 ) -> None:
     """Query the backend bounded and answer with one escaped HTML reply."""
     query = " ".join(query.split())
@@ -1527,115 +1284,61 @@ async def _send_kb_lookup(
     if backend is None:
         await reply_to_user(update, KB_LOOKUP_UNAVAILABLE_NOTICE)
         return
+
+    async def _try(label: str, coro, default):
+        try:
+            return await coro, False
+        except CoreBackendError as exc:
+            LOGGER.info("kb %s lookup failed code=%s", label, exc.code)
+            return default, True
+
     text: str | None = None
     parse_mode: str | None = None
     terms_checked = len(query) <= HTTP_TERM_QUERY_MAX_CHARS
-    # The inspect answer already established that no knowledge base is
-    # available: keep the dictionary fallback and do not ask again.
     knowledge_unavailable = False
     if terms_checked:
-        inspect = None
-        inspect_kwargs: dict[str, Any] = {"limit": 2}
+        kwargs: dict[str, Any] = {"limit": 2}
         if context_excerpt:
-            inspect_kwargs["context_excerpt"] = context_excerpt[
-                :_KB_CONTEXT_EXCERPT_MAX_CHARS
-            ]
-        try:
-            inspect = await backend.inspect_knowledge(query, **inspect_kwargs)
-        except CoreBackendError as exc:
-            # An inspect failure is not a lookup failure: the dictionary
-            # endpoints below still answer exactly as they did before.
-            LOGGER.info("kb inspect lookup failed code=%s", exc.code)
+            kwargs["context_excerpt"] = context_excerpt[:_KB_CONTEXT_EXCERPT_MAX_CHARS]
+        inspect, _ = await _try("inspect", backend.inspect_knowledge(query, **kwargs), None)
         if inspect is not None:
-            empty_unavailable = (
+            if (
                 inspect.official is None
                 and inspect.knowledge_status == "unavailable"
-                and not (
-                    inspect.dossiers
-                    or inspect.senses
-                    or inspect.phrases
-                    or inspect.relations
-                    or inspect.examples
-                )
-            )
-            if empty_unavailable:
-                # The inspect reply would say only that the base is missing,
-                # hiding the dictionary's prefix and fuzzy candidates.
+                and not (inspect.dossiers or inspect.senses or inspect.phrases or inspect.relations or inspect.examples)
+            ):
                 knowledge_unavailable = True
             else:
                 candidates: tuple[CoreLocalizedTerm | CoreTermMatch, ...] = ()
                 if not _inspect_has_evidence(inspect):
-                    # One bounded candidate lookup when inspect returned no
-                    # official term or knowledge evidence; never promoted to
-                    # official confirmation.
                     source_lang = detect_source_lang(query)
-                    try:
-                        if source_lang in {"ja", "ko"}:
-                            candidates = tuple(
-                                (
-                                    await backend.lookup_localized_terms(
-                                        query,
-                                        source_lang=source_lang,
-                                        match="candidates",
-                                        limit=MAX_INSPECT_CANDIDATES,
-                                    )
-                                )[:MAX_INSPECT_CANDIDATES]
-                            )
-                        else:
-                            candidates = tuple(
-                                (await backend.lookup_terms(query))[
-                                    :MAX_INSPECT_CANDIDATES
-                                ]
-                            )
-                    except CoreBackendError as exc:
-                        LOGGER.info(
-                            "kb inspect candidate lookup failed code=%s", exc.code
-                        )
-                text, parse_mode = format_inspect_reply(
-                    query, inspect, candidates=candidates
-                )
+                    cand_coro = (
+                        backend.lookup_localized_terms(query, source_lang=source_lang, match="candidates", limit=MAX_INSPECT_CANDIDATES)
+                        if source_lang in {"ja", "ko"} else backend.lookup_terms(query)
+                    )
+                    raw_cands, _ = await _try("inspect candidate", cand_coro, ())
+                    candidates = tuple(raw_cands[:MAX_INSPECT_CANDIDATES])
+                text, parse_mode = format_inspect_reply(query, inspect, candidates=candidates)
+
     if text is None:
-        localized = ()
-        terms = ()
+        localized: Any = ()
+        terms: Any = ()
         terms_failed = False
         if terms_checked:
-            try:
-                localized = await backend.lookup_localized_terms(
-                    query, source_lang=detect_source_lang(query)
-                )
-            except CoreBackendError as exc:
-                # Localized surfaces are an enhancement; zh/en lookup still runs.
-                LOGGER.info("kb localized lookup failed code=%s", exc.code)
-                localized = ()
-            try:
-                terms = await backend.lookup_terms(query)
-            except CoreBackendError as exc:
-                LOGGER.info("kb term lookup failed code=%s", exc.code)
-                terms_failed = True
-        knowledge: CoreKnowledgeResult | None
-        if knowledge_unavailable:
-            knowledge = CoreKnowledgeResult(available=False)
-        else:
-            try:
-                knowledge = await backend.query_knowledge(query, top_k=3)
-            except CoreBackendError as exc:
-                LOGGER.info("kb knowledge lookup failed code=%s", exc.code)
-                knowledge = None
+            localized, _ = await _try("localized", backend.lookup_localized_terms(query, source_lang=detect_source_lang(query)), ())
+            terms, terms_failed = await _try("term", backend.lookup_terms(query), ())
+        knowledge: CoreKnowledgeResult | None = (
+            CoreKnowledgeResult(available=False)
+            if knowledge_unavailable
+            else (await _try("knowledge", backend.query_knowledge(query, top_k=3), None))[0]
+        )
         if knowledge is None and (terms_failed or not terms_checked):
-            # Nothing was checked that could justify a result, so say the
-            # lookup failed rather than implying the term is absent.
             text = KB_LOOKUP_UNAVAILABLE_NOTICE
         else:
             text, parse_mode = format_kb_reply(
-                query,
-                localized=localized,
-                terms=terms,
-                knowledge=knowledge,
-                terms_checked=terms_checked,
-                terms_failed=terms_failed,
+                query, localized=localized, terms=terms, knowledge=knowledge,
+                terms_checked=terms_checked, terms_failed=terms_failed,
             )
-    # A slow backend can outlive a /revoke or /public off: re-check before
-    # delivering anything.
     if await _result_gate(update, context, log_label="kb"):
         await _reply_result(update, context, text, parse_mode=parse_mode)
 
@@ -1644,28 +1347,11 @@ _LONG_TEXT_PROGRESS_MIN_INTERVAL_SECONDS = 1.5
 
 
 class _LongTextProgress:
-    """Best-effort in-place progress for a multi-segment interactive translation.
+    """Best-effort in-place progress for a multi-segment interactive translation."""
 
-    One placeholder is sent on the first segment and edited at most once per
-    interval. Every Telegram call is optional: a flood wait, a failed edit or a
-    revoked authorization drops that update and never touches the translation
-    itself. Core reports the unit count and each start. ``finish`` removes the
-    placeholder so no "translating" message outlives the answer; one segment
-    sends nothing at all.
-    """
-
-    def __init__(
-        self,
-        update: Update,
-        context: ContextTypes.DEFAULT_TYPE,
-        *,
-        clock=time.monotonic,
-    ) -> None:
-        self._update = update
-        self._context = context
-        self._clock = clock
-        self._total = 0
-        self._started = 0
+    def __init__(self, update: Update, context: ContextTypes.DEFAULT_TYPE, *, clock=time.monotonic) -> None:
+        self._update, self._context, self._clock = update, context, clock
+        self._total = self._started = 0
         self._message_id: int | None = None
         self._last_update_at: float | None = None
 
@@ -1675,98 +1361,47 @@ class _LongTextProgress:
     @property
     def _enabled(self) -> bool:
         chat = self._update.effective_chat
-        return (
-            self._total >= 2
-            and chat is not None
-            and chat.type in {"private", "group", "supergroup"}
-        )
+        return self._total >= 2 and chat is not None and chat.type in {"private", "group", "supergroup"}
 
     def _text(self, index: int) -> str:
         return f"正在翻译长文（{index}/{self._total} 段）…"
 
+    async def _call(self, label: str, coro):
+        try:
+            return await coro
+        except TelegramError as exc:
+            LOGGER.info("long-text progress %s skipped error_type=%s", label, safe_error_type(exc))
+            return None
+
     async def before_llm_call(self) -> None:
         """Per-segment guard: send once, then edit within the throttle."""
-        if not self._enabled:
+        if not self._enabled or (chat_id := chat_id_for(self._update)) is None:
             return
         self._started += 1
         index = min(self._started, self._total)
-        if self._message_id is None:
-            await self._send(index)
-            return
-        now = self._clock()
-        if (
-            self._last_update_at is not None
-            and now - self._last_update_at
-            < _LONG_TEXT_PROGRESS_MIN_INTERVAL_SECONDS
-        ):
-            return
-        await self._edit(index)
-
-    async def _send(self, index: int) -> None:
-        chat_id = chat_id_for(self._update)
-        if chat_id is None:
+        if self._message_id is not None:
+            if self._last_update_at is not None and self._clock() - self._last_update_at < _LONG_TEXT_PROGRESS_MIN_INTERVAL_SECONDS:
+                return
+            if not await _passes_delivery_gate(self._update, self._context):
+                return
+            self._last_update_at = self._clock()
+            await self._call("edit", self._context.bot.edit_message_text(chat_id=chat_id, message_id=self._message_id, text=self._text(index)))
             return
         if not await _passes_delivery_gate(self._update, self._context):
             return
         self._last_update_at = self._clock()
-        try:
-            sent = await self._context.bot.send_message(
-                chat_id=chat_id, text=self._text(index)
-            )
-        except TelegramError as exc:
-            LOGGER.info(
-                "long-text progress send skipped error_type=%s",
-                safe_error_type(exc),
-            )
-            return
+        sent = await self._call("send", self._context.bot.send_message(chat_id=chat_id, text=self._text(index)))
         self._message_id = getattr(sent, "message_id", None)
-
-    async def _edit(self, index: int) -> None:
-        message_id = self._message_id
-        chat_id = chat_id_for(self._update)
-        if message_id is None or chat_id is None:
-            return
-        if not await _passes_delivery_gate(self._update, self._context):
-            return
-        self._last_update_at = self._clock()
-        try:
-            await self._context.bot.edit_message_text(
-                chat_id=chat_id,
-                message_id=message_id,
-                text=self._text(index),
-            )
-        except TelegramError as exc:
-            LOGGER.info(
-                "long-text progress edit skipped error_type=%s",
-                safe_error_type(exc),
-            )
 
     async def finish(self, *, failed: bool = False) -> None:
         """Delete the placeholder; a failed delete is replaced, never left."""
         message_id, self._message_id = self._message_id, None
-        chat_id = chat_id_for(self._update)
-        if message_id is None or chat_id is None:
+        if message_id is None or (chat_id := chat_id_for(self._update)) is None:
             return
-        try:
-            await self._context.bot.delete_message(
-                chat_id=chat_id, message_id=message_id
-            )
-            return
-        except TelegramError as exc:
-            LOGGER.info(
-                "long-text progress delete skipped error_type=%s",
-                safe_error_type(exc),
-            )
-        try:
-            await self._context.bot.edit_message_text(
-                chat_id=chat_id,
-                message_id=message_id,
-                text="（翻译中断）" if failed else "（翻译完成）",
-            )
-        except TelegramError as exc:
-            LOGGER.info(
-                "long-text progress final edit skipped error_type=%s",
-                safe_error_type(exc),
+        if await self._call("delete", self._context.bot.delete_message(chat_id=chat_id, message_id=message_id)) is None:
+            await self._call(
+                "final edit",
+                self._context.bot.edit_message_text(chat_id=chat_id, message_id=message_id, text="（翻译中断）" if failed else "（翻译完成）"),
             )
 
 
@@ -2150,23 +1785,22 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await reply_to_user(update, HELP_TEXT)
 
 
-async def about_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Read-only diagnostics: data source, pinned commit, term count, limits.
+async def _probe_remote_meta(context: ContextTypes.DEFAULT_TYPE) -> CoreMeta | None:
+    backend = context.application.bot_data.get(CORE_BACKEND_KEY)
+    if not isinstance(backend, HttpCoreBackend):
+        return None
+    try:
+        return await backend.probe_capabilities()
+    except CoreBackendError:
+        return backend.cached_meta
 
-    No auth gate (anyone may ask), no throttle, zero LLM calls.
-    """
-    message = update.effective_message
-    if not message:
+
+async def about_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Read-only diagnostics: data source, pinned commit, term count, limits."""
+    if not update.effective_message:
         return
     config: BotConfig = context.application.bot_data[CONFIG_KEY]
-    remote_meta: CoreMeta | None = None
-    core_backend = context.application.bot_data.get(CORE_BACKEND_KEY)
-    if isinstance(core_backend, HttpCoreBackend):
-        try:
-            remote_meta = await core_backend.probe_capabilities()
-        except CoreBackendError:
-            remote_meta = core_backend.cached_meta
-    await reply_to_user(update, _about_text(config, remote_meta=remote_meta))
+    await reply_to_user(update, _about_text(config, remote_meta=await _probe_remote_meta(context)))
 
 
 UNKNOWN_DELIVERY_USAGE = (
@@ -2189,74 +1823,50 @@ async def _unknown_deliveries_command(
     is_owner = _is_owner(update, config)
     chat = update.effective_chat
     current_chat_id = chat.id if chat is not None else None
-    if not is_owner:
-        if not is_group_chat(update) or current_chat_id is None:
-            return
-        if not settings.is_allowed(current_chat_id):
-            return
-        # Fresh admin verification (no cache): revoked admins must be rejected.
-        if not await _is_group_admin(update, context, use_cache=False):
-            return
+    if not is_owner and (
+        not is_group_chat(update) or current_chat_id is None
+        or not settings.is_allowed(current_chat_id)
+        or not await _is_group_admin(update, context, use_cache=False)
+    ):
+        return
 
     queue = context.application.bot_data.get(CHANNEL_QUEUE_KEY)
     if not isinstance(queue, ChannelTaskQueue):
-        await reply_to_user(
-            update,
-            "当前没有未知投递记录 / No unknown delivery records.",
-        )
+        await reply_to_user(update, "当前没有未知投递记录 / No unknown delivery records.")
         return
 
-    sub_args = [arg.strip() for arg in args or [] if arg.strip()]
+    sub_args = [a.strip() for a in (args or []) if a.strip()]
     action = sub_args[0].lower() if sub_args else "list"
-    rest = sub_args[1:] if sub_args else []
+    rest = sub_args[1:]
 
     if action == "reset-corrupt":
         if not is_owner:
             return
         ok, status = queue.reset_corrupt_persistence(backup=True)
-        if not ok:
-            if status == "not_corrupt":
-                await reply_to_user(
-                    update,
-                    "队列持久化文件当前正常，无需重置。\n"
-                    "Queue persistence is healthy; no reset needed.",
-                )
-            else:
-                await reply_to_user(
-                    update,
-                    f"重置损坏的持久化文件失败（{status}），原文件已保留且投递仍处于锁定状态。\n"
-                    f"Failed to reset corrupt persistence ({status}); original file kept and delivery stays locked.",
-                )
-            return
-        await reply_to_user(
-            update,
-            "已备份原损坏队列文件并重置队列，频道投递锁定已解除。\n"
-            "Corrupt queue file backed up and queue reset; channel delivery lock cleared.",
-        )
+        if ok:
+            msg = "已备份原损坏队列文件并重置队列，频道投递锁定已解除。\nCorrupt queue file backed up and queue reset; channel delivery lock cleared."
+        elif status == "not_corrupt":
+            msg = "队列持久化文件当前正常，无需重置。\nQueue persistence is healthy; no reset needed."
+        else:
+            msg = (f"重置损坏的持久化文件失败（{status}），原文件已保留且投递仍处于锁定状态。\n"
+                   f"Failed to reset corrupt persistence ({status}); original file kept and delivery stays locked.")
+        await reply_to_user(update, msg)
         return
 
     if queue.is_persistence_corrupt():
         err_code = queue.persistence_error() or "persistence_corrupt"
-        if is_owner:
-            if not queue.can_reset_corrupt_persistence():
-                await reply_to_user(
-                    update, "旧状态导入失败，投递已锁定。请检查旧文件后重启。 / "
-                    "Legacy state import failed. Check both files and restart. Delivery stays locked."
-                )
-                return
-            await reply_to_user(
-                update,
-                f"频道队列持久化文件损坏（{err_code}），为防止重复投递已锁定所有频道投递且未覆盖原文件。"
-                "请先核查并备份。/status unknown reset-corrupt 会重置整个数据库，包括群授权和回复索引。\n"
-                f"Channel queue persistence is corrupt ({err_code}); all channel deliveries are fail-closed "
-                "and the original file was preserved. Inspect it first. Reset also clears group grants and reply IDs.",
-            )
+        if not is_owner:
+            msg = ("频道队列持久化状态异常，已暂停频道自动投递，请联系 bot 主人核查。\n"
+                   "Channel queue persistence is locked due to a storage error; contact the bot owner.")
+        elif not queue.can_reset_corrupt_persistence():
+            msg = ("旧状态导入失败，投递已锁定。请检查旧文件后重启。 / "
+                   "Legacy state import failed. Check both files and restart. Delivery stays locked.")
         else:
-            await reply_to_user(
-                update,
-                "频道队列持久化状态异常，已暂停频道自动投递，请联系 bot 主人核查。\n"
-                "Channel queue persistence is locked due to a storage error; contact the bot owner.",
-            )
+            msg = (f"频道队列持久化文件损坏（{err_code}），为防止重复投递已锁定所有频道投递且未覆盖原文件。"
+                   "请先核查并备份。/status unknown reset-corrupt 会重置整个数据库，包括群授权和回复索引。\n"
+                   f"Channel queue persistence is corrupt ({err_code}); all channel deliveries are fail-closed "
+                   "and the original file was preserved. Inspect it first. Reset also clears group grants and reply IDs.")
+        await reply_to_user(update, msg)
         return
 
     if action == "list":
@@ -2270,177 +1880,125 @@ async def _unknown_deliveries_command(
                 except ValueError:
                     await reply_to_user(update, UNKNOWN_DELIVERY_USAGE)
                     return
-        records = queue.list_delivery_unknown(chat_id=scope_chat_id)
-        qstats = queue.stats()
+        records, qstats = queue.list_delivery_unknown(chat_id=scope_chat_id), queue.stats()
         if not records:
-            if is_owner:
-                await reply_to_user(
-                    update,
-                    f"当前没有未知投递记录（总计 {qstats.delivery_unknown}/{qstats.unknown_cap}）。\n"
-                    f"No unknown delivery records (total {qstats.delivery_unknown}/{qstats.unknown_cap}).",
-                )
-            else:
-                await reply_to_user(
-                    update,
-                    "当前本群没有未知投递记录。\n"
-                    "No unknown delivery records for this chat.",
-                )
+            msg = (
+                f"当前没有未知投递记录（总计 {qstats.delivery_unknown}/{qstats.unknown_cap}）。\n"
+                f"No unknown delivery records (total {qstats.delivery_unknown}/{qstats.unknown_cap})."
+                if is_owner else "当前本群没有未知投递记录。\nNo unknown delivery records for this chat."
+            )
+            await reply_to_user(update, msg)
             return
         now = queue._clock()
-        if is_owner:
-            header = f"未知投递记录 · {len(records)}（总计 {qstats.delivery_unknown}/{qstats.unknown_cap}）"
-        else:
-            header = f"本群未知投递记录 · {len(records)}"
-        lines = [
-            header,
-            "Unknown deliveries (body never stored):",
-        ]
-        for index, rec in enumerate(records[:20], start=1):
-            remaining = max(0, int(rec.expires_at - now))
-            kind = "edit" if rec.is_edit else "post"
-            if is_owner and scope_chat_id is None:
-                lines.append(
-                    f"{index}. chat={rec.chat_id} msg={rec.message_id} "
-                    f"kind={kind} reason={rec.reason} ttl={remaining}s"
-                )
-            else:
-                lines.append(
-                    f"{index}. msg={rec.message_id} "
-                    f"kind={kind} reason={rec.reason} ttl={remaining}s"
-                )
+        header = (f"未知投递记录 · {len(records)}（总计 {qstats.delivery_unknown}/{qstats.unknown_cap}）"
+                  if is_owner else f"本群未知投递记录 · {len(records)}")
+        lines = [header, "Unknown deliveries (body never stored):"]
+        for i, rec in enumerate(records[:20], start=1):
+            chat_prefix = f"chat={rec.chat_id} " if (is_owner and scope_chat_id is None) else ""
+            lines.append(
+                f"{i}. {chat_prefix}msg={rec.message_id} kind={'edit' if rec.is_edit else 'post'} "
+                f"reason={rec.reason} ttl={max(0, int(rec.expires_at - now))}s"
+            )
         if len(records) > 20:
             lines.append(f"... 共 {len(records)} 条 / {len(records)} total")
-        lines.append("")
-        lines.append(UNKNOWN_DELIVERY_USAGE)
+        lines.extend(["", UNKNOWN_DELIVERY_USAGE])
         await reply_to_user(update, "\n".join(lines))
         return
 
     replied = getattr(message, "reply_to_message", None)
-
-    def _resolve_target() -> tuple[int | None, int | None, str | None]:
-        if len(rest) == 0:
-            if replied is not None and current_chat_id is not None:
-                return current_chat_id, getattr(replied, "message_id", None), None
-            return None, None, UNKNOWN_DELIVERY_USAGE
-        if len(rest) == 1:
-            if not is_group_chat(update) or current_chat_id is None:
-                return None, None, UNKNOWN_DELIVERY_USAGE
-            try:
-                return current_chat_id, int(rest[0]), None
-            except ValueError:
-                return None, None, UNKNOWN_DELIVERY_USAGE
-        if len(rest) == 2:
-            try:
-                req_chat_id = int(rest[0])
-                req_msg_id = int(rest[1])
-            except ValueError:
-                return None, None, UNKNOWN_DELIVERY_USAGE
-            if not is_owner and req_chat_id != current_chat_id:
-                return None, None, "无权操作其他群的未知投递记录 / Cannot manage another chat."
-            return req_chat_id, req_msg_id, None
-        return None, None, UNKNOWN_DELIVERY_USAGE
+    target_chat_id, target_msg_id, err = _resolve_unknown_target(
+        rest, replied=replied, is_group=is_group_chat(update), current_chat_id=current_chat_id, is_owner=is_owner,
+    )
+    if action not in {"discard", "resend"}:
+        await reply_to_user(update, UNKNOWN_DELIVERY_USAGE)
+        return
+    if err is not None or target_chat_id is None or target_msg_id is None:
+        await reply_to_user(update, err or UNKNOWN_DELIVERY_USAGE)
+        return
 
     if action == "discard":
-        target_chat_id, target_msg_id, err = _resolve_target()
-        if err is not None or target_chat_id is None or target_msg_id is None:
-            await reply_to_user(update, err or UNKNOWN_DELIVERY_USAGE)
-            return
         ok, status = queue.discard_delivery_unknown(target_chat_id, target_msg_id)
         if not ok:
-            if status == "persist_failed":
-                await reply_to_user(
-                    update,
-                    "丢弃失败：持久化写入失败，状态未更改。\n"
-                    "Discard failed: persistence write failed (state unchanged).",
-                )
-            else:
-                await reply_to_user(
-                    update,
-                    f"未找到未知投递记录（msg={target_msg_id}）。\n"
-                    f"Unknown delivery record not found (msg={target_msg_id}).",
-                )
-            return
-        if is_owner:
+            msg = (
+                "丢弃失败：持久化写入失败，状态未更改。\nDiscard failed: persistence write failed (state unchanged)."
+                if status == "persist_failed"
+                else f"未找到未知投递记录（msg={target_msg_id}）。\nUnknown delivery record not found (msg={target_msg_id})."
+            )
+        elif is_owner:
             qstats = queue.stats()
-            await reply_to_user(
-                update,
-                f"已显式丢弃未知投递记录（msg={target_msg_id}），当前剩余 {qstats.delivery_unknown}/{qstats.unknown_cap}。\n"
-                f"Discarded unknown delivery record (msg={target_msg_id}); remaining {qstats.delivery_unknown}/{qstats.unknown_cap}.",
-            )
+            msg = (f"已显式丢弃未知投递记录（msg={target_msg_id}），当前剩余 {qstats.delivery_unknown}/{qstats.unknown_cap}。\n"
+                   f"Discarded unknown delivery record (msg={target_msg_id}); remaining {qstats.delivery_unknown}/{qstats.unknown_cap}.")
         else:
-            chat_remaining = len(queue.list_delivery_unknown(chat_id=current_chat_id))
-            await reply_to_user(
-                update,
-                f"已显式丢弃本群未知投递记录（msg={target_msg_id}），本群剩余 {chat_remaining} 条。\n"
-                f"Discarded unknown delivery record (msg={target_msg_id}); {chat_remaining} remaining in this chat.",
-            )
+            rem = len(queue.list_delivery_unknown(chat_id=current_chat_id))
+            msg = (f"已显式丢弃本群未知投递记录（msg={target_msg_id}），本群剩余 {rem} 条。\n"
+                   f"Discarded unknown delivery record (msg={target_msg_id}); {rem} remaining in this chat.")
+        await reply_to_user(update, msg)
         return
 
-    if action == "resend":
-        target_chat_id, target_msg_id, err = _resolve_target()
-        if err is not None or target_chat_id is None or target_msg_id is None:
-            await reply_to_user(update, err or UNKNOWN_DELIVERY_USAGE)
-            return
-        if not settings.is_allowed(target_chat_id):
-            await reply_to_user(
-                update,
-                "目标群未授权，无法重发。\nTarget chat is not authorized.",
-            )
-            return
-        if not queue.has_delivery_unknown(target_chat_id, target_msg_id):
-            await reply_to_user(
-                update,
-                f"未找到未知投递记录（msg={target_msg_id}），未发送。\n"
-                f"Unknown delivery record not found (msg={target_msg_id}); nothing sent.",
-            )
-            return
-        if (
-            not is_group_chat(update)
-            or current_chat_id != target_chat_id
-            or replied is None
-            or getattr(replied, "message_id", None) != target_msg_id
-        ):
-            await reply_to_user(
-                update,
-                "未知投递记录不保存帖子正文，无法自动重发。请在目标群内回复原频道帖发送 "
-                "/status unknown resend 以显式重发，或使用 /status unknown discard 丢弃。\n"
-                "Unknown records do not store message text. Reply to the original channel post "
-                "in the group with /status unknown resend, or discard it with /status unknown discard.",
-            )
-            return
-        outcome = await resend_unknown_channel_post(
-            context,
-            chat_id=target_chat_id,
-            chat_type=chat.type if chat is not None else "supergroup",
-            target_message=replied,
+    if not settings.is_allowed(target_chat_id):
+        await reply_to_user(update, "目标群未授权，无法重发。\nTarget chat is not authorized.")
+        return
+    if not queue.has_delivery_unknown(target_chat_id, target_msg_id):
+        await reply_to_user(
+            update,
+            f"未找到未知投递记录（msg={target_msg_id}），未发送。\n"
+            f"Unknown delivery record not found (msg={target_msg_id}); nothing sent.",
         )
-        if outcome.kind == "delivered":
-            await reply_to_user(
-                update,
-                f"显式重发已完成（msg={target_msg_id}）。\n"
-                f"Explicit resend completed (msg={target_msg_id}).",
-            )
-        elif outcome.kind == "uncertain_delivery":
-            await reply_to_user(
-                update,
-                f"显式重发结果仍未知（reason={outcome.reason}），记录已保留，不会自动重发。\n"
-                f"Explicit resend outcome is still unknown (reason={outcome.reason}); record kept.",
-            )
-        else:
-            await reply_to_user(
-                update,
-                f"显式重发未完成（kind={outcome.kind}, reason={outcome.reason}），未知记录已保留。\n"
-                f"Explicit resend did not complete (kind={outcome.kind}, reason={outcome.reason}); record kept.",
-            )
         return
+    if (
+        not is_group_chat(update) or current_chat_id != target_chat_id
+        or replied is None or getattr(replied, "message_id", None) != target_msg_id
+    ):
+        await reply_to_user(
+            update,
+            "未知投递记录不保存帖子正文，无法自动重发。请在目标群内回复原频道帖发送 "
+            "/status unknown resend 以显式重发，或使用 /status unknown discard 丢弃。\n"
+            "Unknown records do not store message text. Reply to the original channel post "
+            "in the group with /status unknown resend, or discard it with /status unknown discard.",
+        )
+        return
+    outcome = await resend_unknown_channel_post(
+        context, chat_id=target_chat_id, chat_type=chat.type if chat is not None else "supergroup", target_message=replied,
+    )
+    if outcome.kind == "delivered":
+        msg = f"显式重发已完成（msg={target_msg_id}）。\nExplicit resend completed (msg={target_msg_id})."
+    elif outcome.kind == "uncertain_delivery":
+        msg = (f"显式重发结果仍未知（reason={outcome.reason}），记录已保留，不会自动重发。\n"
+               f"Explicit resend outcome is still unknown (reason={outcome.reason}); record kept.")
+    else:
+        msg = (f"显式重发未完成（kind={outcome.kind}, reason={outcome.reason}），未知记录已保留。\n"
+               f"Explicit resend did not complete (kind={outcome.kind}, reason={outcome.reason}); record kept.")
+    await reply_to_user(update, msg)
 
-    await reply_to_user(update, UNKNOWN_DELIVERY_USAGE)
+
+def _resolve_unknown_target(
+    rest: list[str], *, replied: Any, is_group: bool, current_chat_id: int | None, is_owner: bool
+) -> tuple[int | None, int | None, str | None]:
+    if not rest:
+        if replied is not None and current_chat_id is not None:
+            return current_chat_id, getattr(replied, "message_id", None), None
+        return None, None, UNKNOWN_DELIVERY_USAGE
+    if len(rest) == 1:
+        if not is_group or current_chat_id is None:
+            return None, None, UNKNOWN_DELIVERY_USAGE
+        try:
+            return current_chat_id, int(rest[0]), None
+        except ValueError:
+            return None, None, UNKNOWN_DELIVERY_USAGE
+    if len(rest) == 2:
+        try:
+            req_chat_id, req_msg_id = int(rest[0]), int(rest[1])
+        except ValueError:
+            return None, None, UNKNOWN_DELIVERY_USAGE
+        if not is_owner and req_chat_id != current_chat_id:
+            return None, None, "无权操作其他群的未知投递记录 / Cannot manage another chat."
+        return req_chat_id, req_msg_id, None
+    return None, None, UNKNOWN_DELIVERY_USAGE
 
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Owner-only runtime status (plus admin-gated /status unknown management)."""
-    message = update.effective_message
-    if not message:
+    if not update.effective_message:
         return
     if context.args and context.args[0].strip().lower() == "unknown":
         await _unknown_deliveries_command(update, context, args=context.args[1:])
@@ -2448,194 +2006,111 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     config: BotConfig = context.application.bot_data[CONFIG_KEY]
     if not _is_owner(update, config):
         return
-    settings: ChatSettings = context.application.bot_data[CHAT_SETTINGS_KEY]
-    reply_index: ChannelReplyIndex = context.application.bot_data[
-        CHANNEL_REPLY_INDEX_KEY
-    ]
-    channel_runtime = context.application.bot_data.get(CHANNEL_RUNTIME_KEY)
+    bot_data = context.application.bot_data
+    channel_runtime = bot_data.get(CHANNEL_RUNTIME_KEY)
     if not isinstance(channel_runtime, ChannelRuntime):
         channel_runtime = ChannelRuntime(
             max_active=config.llm_max_concurrency,
             max_pending=config.channel_max_pending,
             llm_calls_per_minute=config.channel_llm_calls_per_minute,
         )
-        context.application.bot_data[CHANNEL_RUNTIME_KEY] = channel_runtime
-    channel_queue = context.application.bot_data.get(CHANNEL_QUEUE_KEY)
-    if not isinstance(channel_queue, ChannelTaskQueue):
-        channel_queue = None
-    core_backend = context.application.bot_data.get(CORE_BACKEND_KEY)
-    remote_meta: CoreMeta | None = None
-    if isinstance(core_backend, HttpCoreBackend):
-        try:
-            remote_meta = await core_backend.probe_capabilities()
-        except CoreBackendError:
-            remote_meta = core_backend.cached_meta
+        bot_data[CHANNEL_RUNTIME_KEY] = channel_runtime
+    channel_queue = bot_data.get(CHANNEL_QUEUE_KEY)
     await reply_to_user(
         update,
         _status_text(
-            config,
-            settings,
-            reply_index,
-            channel_runtime,
-            channel_queue=channel_queue,
-            remote_meta=remote_meta,
+            config, bot_data[CHAT_SETTINGS_KEY], bot_data[CHANNEL_REPLY_INDEX_KEY], channel_runtime,
+            channel_queue=channel_queue if isinstance(channel_queue, ChannelTaskQueue) else None,
+            remote_meta=await _probe_remote_meta(context),
         ),
     )
 
 
-def _about_text(
-    config: BotConfig,
-    *,
-    remote_meta: CoreMeta | None = None,
-) -> str:
+def _about_text(config: BotConfig, *, remote_meta: CoreMeta | None = None) -> str:
     if remote_meta is not None:
-        profile = remote_meta.source_profile or "unknown"
+        source = remote_meta.source_profile or "unknown"
         commit = remote_meta.source_commit or "unknown (not recorded in DB)"
         term_count = remote_meta.term_count
         llm = "configured" if remote_meta.llm_configured else "not configured"
-        source = profile
     else:
-        source = "unavailable (Core HTTP unreachable)"
-        commit = "unknown"
-        term_count = 0
-        llm = "unknown"
+        source, commit, term_count, llm = "unavailable (Core HTTP unreachable)", "unknown", 0, "unknown"
     return (
-        "wuwaterm /about\n"
-        f"Data source: {source}\n"
-        f"Pinned commit: {commit}\n"
-        f"Dictionary terms: {term_count}\n"
-        f"Rate limit: {config.rate_limit_per_minute}/min per chat\n"
-        f"LLM: {llm}"
+        f"wuwaterm /about\nData source: {source}\nPinned commit: {commit}\n"
+        f"Dictionary terms: {term_count}\nRate limit: {config.rate_limit_per_minute}/min per chat\nLLM: {llm}"
     )
 
 
 def _status_text(
-    config: BotConfig,
-    settings: ChatSettings,
-    reply_index: ChannelReplyIndex,
-    channel_runtime: ChannelRuntime,
-    *,
-    channel_queue: ChannelTaskQueue | None = None,
+    config: BotConfig, settings: ChatSettings, reply_index: ChannelReplyIndex,
+    channel_runtime: ChannelRuntime, *, channel_queue: ChannelTaskQueue | None = None,
     remote_meta: CoreMeta | None = None,
 ) -> str:
     remote_lines = ""
     if remote_meta is not None:
-        commit = remote_meta.source_commit or "unknown"
-        profile = remote_meta.source_profile or "unknown"
-        term_count = remote_meta.term_count
+        commit, profile, term_count = remote_meta.source_commit or "unknown", remote_meta.source_profile or "unknown", remote_meta.term_count
         llm = "yes" if remote_meta.llm_configured else "no"
-        caps_summary = ",".join(sorted(remote_meta.capabilities)) or "none"
         remote_lines = f"Core service version: {remote_meta.service_version}\n"
         if remote_meta.dictionary_revision:
             remote_lines += f"Core dictionary revision: {remote_meta.dictionary_revision}\n"
-        remote_lines += f"Core capabilities: {caps_summary}\n"
+        remote_lines += f"Core capabilities: {','.join(sorted(remote_meta.capabilities)) or 'none'}\n"
     else:
-        commit = "unknown"
-        profile = "unknown"
+        commit = profile = llm = "unknown"
         term_count = 0
-        llm = "unknown"
     short_commit = commit[:12] if re.fullmatch(r"[0-9a-f]{40}", commit) else commit
-    channel_auto = "on" if config.channel_autotranslate else "off"
-    tracked_channel_posts = reply_index.entry_count()
-    reply_index_persistence = "on" if reply_index.queue.storage_path is not None else "off"
-    channel_snapshot = channel_runtime.snapshot()
-    channel_outcomes = ",".join(
-        f"{key}={value}" for key, value in channel_snapshot.outcomes.items()
-    ) or "none"
-    skipped = {
-        key.split(":", 1)[1]: value
-        for key, value in channel_snapshot.outcomes.items()
-        if key.startswith("skipped:")
-    }
-    skipped_llm_budget = skipped.get("llm_budget", 0)
-    skipped_queue_full = skipped.get("queue_full", 0)
-    skipped_other = sum(
-        count
-        for reason, count in skipped.items()
-        if reason not in ("llm_budget", "queue_full")
-    )
+    snap = channel_runtime.snapshot()
+    skipped = {k.split(":", 1)[1]: v for k, v in snap.outcomes.items() if k.startswith("skipped:")}
+    skipped_llm_budget, skipped_queue_full = skipped.get("llm_budget", 0), skipped.get("queue_full", 0)
+    skipped_other = sum(v for k, v in skipped.items() if k not in ("llm_budget", "queue_full"))
     queue = channel_queue or reply_index.queue
     qstats = queue.stats()
-    queue_persist = "on" if qstats.persistence_enabled else "off"
+    reply_persist = "on" if reply_index.queue.storage_path is not None else "off"
     if qstats.persistence_corrupt:
-        queue_persist_health = f"corrupt ({qstats.persistence_error})"
-        reply_index_persistence = "locked"
-    elif queue.storage_path is None:
-        queue_persist_health = "not configured"
+        queue_health, reply_persist = f"corrupt ({qstats.persistence_error})", "locked"
     else:
-        queue_persist_health = "ok"
-    unknown_reasons = (
-        ",".join(f"{name}={count}" for name, count in qstats.unknown_reasons)
-        or "none"
-    )
-    unknown_full = "yes" if qstats.unknown_full else "no"
+        queue_health = "not configured" if queue.storage_path is None else "ok"
+    unknown_reasons = ",".join(f"{n}={c}" for n, c in qstats.unknown_reasons) or "none"
     queue_unknown = f"{qstats.delivery_unknown}/{qstats.unknown_cap}"
-    queue_failed = qstats.failed
-    queue_lines = (
-        f"Channel queue persistence: {queue_persist}\n"
-        f"Channel queue persistence health: {queue_persist_health}\n"
-        f"Channel queue pending: {qstats.pending}\n"
-        f"Channel queue in-flight: {qstats.in_flight}\n"
-        f"Channel queue translating: {qstats.translating}\n"
-        f"Channel queue delivering: {qstats.delivering}\n"
-        f"Channel queue completed: {qstats.completed}\n"
-        f"Channel queue delivery unknown: {queue_unknown}\n"
-        f"Channel queue delivery unknown full: {unknown_full}\n"
-        f"Channel queue delivery unknown reasons: {unknown_reasons}\n"
-        f"Channel queue dropped unknown cap: {qstats.dropped_unknown_cap}\n"
-        f"Channel queue dropped persistence locked: {qstats.dropped_persistence_locked}\n"
-        f"Channel queue failed: {queue_failed}\n"
-        f"Channel queue expired: {qstats.expired}"
-    )
-    runtime_lines = (
-        f"Core backend: http\n"
-        f"{remote_lines}"
-        f"Dictionary terms: {term_count}\n"
-        f"Data profile: {profile}\n"
-        f"Data commit: {short_commit}\n"
-        f"LLM configured: {llm}\n"
-        f"Authorized chats: {settings.allowed_count()}\n"
-        f"Public chats: {settings.public_count()}\n"
-        f"Rate limit: {config.rate_limit_per_minute}/min per chat\n"
-        f"Public LLM input limit: {LLM_INPUT_CHAR_LIMIT}\n"
-        f"Trusted/channel text limit: {config.channel_text_limit}\n"
-        f"Trusted/channel caption limit: {config.channel_caption_limit}\n"
-        f"Telegram reply limit: {TELEGRAM_TEXT_MESSAGE_LIMIT}"
-    )
-    delivery_lines = (
-        f"{_missed_post_lines(reply_index)}\n"
-        f"Channel autotranslate: {channel_auto}\n"
-        f"Tracked channel posts: {tracked_channel_posts}\n"
-        f"Channel translation active: {channel_snapshot.active}\n"
-        f"Channel translation pending: {channel_snapshot.pending}\n"
-        f"Channel translation high-water: {channel_snapshot.high_water}\n"
-        f"Channel translation outcomes: {channel_outcomes}\n"
-        f"Channel skip reasons: llm_budget={skipped_llm_budget} "
-        f"queue_full={skipped_queue_full} other={skipped_other}\n"
-        f"Channel reply persistence: {reply_index_persistence}"
-    )
-    storage_lines = (
-        f"{queue_lines}\n"
-        f"Channel pending cap: {config.channel_max_pending}\n"
-        f"Channel LLM call budget: {config.channel_llm_calls_per_minute}/min"
-    )
-    return (
-        "wuwaterm /status\n"
-        f"Key numbers: active {channel_snapshot.active} · "
-        f"pending {channel_snapshot.pending} · "
-        f"unknown deliveries {queue_unknown} · "
-        f"skipped llm_budget={skipped_llm_budget} queue_full={skipped_queue_full} · "
-        f"queue failed {queue_failed}\n"
-        "\n"
-        "运行概况 / Runtime\n"
-        f"{runtime_lines}\n"
-        "\n"
-        "频道投递与跳过 / Channel delivery\n"
-        f"{delivery_lines}\n"
-        "\n"
-        "队列与存储健康 / Queue & storage\n"
-        f"{storage_lines}"
-    )
+    return "\n".join((
+        "wuwaterm /status",
+        f"Key numbers: active {snap.active} · pending {snap.pending} · unknown deliveries {queue_unknown} · "
+        f"skipped llm_budget={skipped_llm_budget} queue_full={skipped_queue_full} · queue failed {qstats.failed}",
+        "", "运行概况 / Runtime",
+        f"Core backend: http\n{remote_lines}Dictionary terms: {term_count}",
+        f"Data profile: {profile}", f"Data commit: {short_commit}", f"LLM configured: {llm}",
+        f"Authorized chats: {settings.allowed_count()}", f"Public chats: {settings.public_count()}",
+        f"Rate limit: {config.rate_limit_per_minute}/min per chat",
+        f"Public LLM input limit: {LLM_INPUT_CHAR_LIMIT}",
+        f"Trusted/channel text limit: {config.channel_text_limit}",
+        f"Trusted/channel caption limit: {config.channel_caption_limit}",
+        f"Telegram reply limit: {TELEGRAM_TEXT_MESSAGE_LIMIT}",
+        "", "频道投递与跳过 / Channel delivery",
+        _missed_post_lines(reply_index),
+        f"Channel autotranslate: {'on' if config.channel_autotranslate else 'off'}",
+        f"Tracked channel posts: {reply_index.entry_count()}",
+        f"Channel translation active: {snap.active}",
+        f"Channel translation pending: {snap.pending}",
+        f"Channel translation high-water: {snap.high_water}",
+        f"Channel translation outcomes: {','.join(f'{k}={v}' for k, v in snap.outcomes.items()) or 'none'}",
+        f"Channel skip reasons: llm_budget={skipped_llm_budget} queue_full={skipped_queue_full} other={skipped_other}",
+        f"Channel reply persistence: {reply_persist}",
+        "", "队列与存储健康 / Queue & storage",
+        f"Channel queue persistence: {'on' if qstats.persistence_enabled else 'off'}",
+        f"Channel queue persistence health: {queue_health}",
+        f"Channel queue pending: {qstats.pending}",
+        f"Channel queue in-flight: {qstats.in_flight}",
+        f"Channel queue translating: {qstats.translating}",
+        f"Channel queue delivering: {qstats.delivering}",
+        f"Channel queue completed: {qstats.completed}",
+        f"Channel queue delivery unknown: {queue_unknown}",
+        f"Channel queue delivery unknown full: {'yes' if qstats.unknown_full else 'no'}",
+        f"Channel queue delivery unknown reasons: {unknown_reasons}",
+        f"Channel queue dropped unknown cap: {qstats.dropped_unknown_cap}",
+        f"Channel queue dropped persistence locked: {qstats.dropped_persistence_locked}",
+        f"Channel queue failed: {qstats.failed}",
+        f"Channel queue expired: {qstats.expired}",
+        f"Channel pending cap: {config.channel_max_pending}",
+        f"Channel LLM call budget: {config.channel_llm_calls_per_minute}/min",
+    ))
 
 
 def _missed_post_lines(reply_index: ChannelReplyIndex) -> str:
@@ -2891,79 +2366,46 @@ class DeliveryGate:
 
 
 async def _is_group_admin(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    *,
-    use_cache: bool = True,
+    update: Update, context: ContextTypes.DEFAULT_TYPE, *, use_cache: bool = True,
 ) -> bool | None:
-    """Pure admin check (no public-mode bypass).
-
-    Used by /public itself — public mode must never let a non-admin flip
-    the switch back off. Also used by _translation_actor and _passes_delivery_gate.
-
-    Control-plane callers (the /public toggle) pass ``use_cache=False`` so a
-    just-demoted admin cannot keep changing chat-wide access on a stale
-    5-minute cache verdict. The data plane (/tr) keeps the cache for cost.
-    ``None`` means Telegram could not be reached twice; callers treat it as a
-    refusal unless they have something better to say.
-    """
-    chat = update.effective_chat
-    message = update.effective_message
+    """Pure admin check (no public-mode bypass); returns None when Telegram is unreachable."""
+    chat, message = update.effective_chat, update.effective_message
     sender_chat = getattr(message, "sender_chat", None)
     if sender_chat is not None and chat is not None and sender_chat.id == chat.id:
-        # Anonymous group admins post as the group itself.
-        return True
+        return True  # Anonymous group admins post as the group itself.
     user = update.effective_user
     if chat is None or user is None:
         return False
     cache: TTLCache[tuple[int, int], bool] = context.application.bot_data[ADMIN_CACHE_KEY]
-    if use_cache:
-        cached = cache.get((chat.id, user.id))
-        if cached is not None:
-            return cached
-    try:
-        member = await context.bot.get_chat_member(chat.id, user.id)
-    except NetworkError as exc:
-        # A transient blip must not reject a real admin (or silently discard
-        # an already-computed translation at the delivery gate): retry once,
-        # then fail closed without caching. TimedOut subclasses NetworkError.
-        LOGGER.warning(
-            "get_chat_member failed error_type=%s; retrying once",
-            safe_error_type(exc),
-        )
+    if use_cache and (cached := cache.get((chat.id, user.id))) is not None:
+        return cached
+    member = None
+    for attempt in range(2):
         try:
             member = await context.bot.get_chat_member(chat.id, user.id)
-        except TelegramError as retry_exc:
-            LOGGER.warning(
-                "get_chat_member retry failed error_type=%s",
-                safe_error_type(retry_exc),
-            )
-            unreachable = isinstance(retry_exc, NetworkError) and not isinstance(
-                retry_exc, BadRequest
-            )
-            return None if unreachable else False
-    except TelegramError as exc:
-        # Fail closed without caching; ids stay out of logs (quasi-sensitive).
-        LOGGER.warning("get_chat_member failed error_type=%s", safe_error_type(exc))
-        return False
+            break
+        except NetworkError as exc:
+            if attempt == 0 and not isinstance(exc, BadRequest):
+                LOGGER.warning("get_chat_member failed error_type=%s; retrying once", safe_error_type(exc))
+                continue
+            LOGGER.warning("get_chat_member %sfailed error_type=%s", "retry " if attempt else "", safe_error_type(exc))
+            return None if not isinstance(exc, BadRequest) else False
+        except TelegramError as exc:
+            LOGGER.warning("get_chat_member failed error_type=%s", safe_error_type(exc))
+            return False
     verdict = getattr(member, "status", None) in ADMIN_ALLOWED_STATUSES
     cache[chat.id, user.id] = verdict
     return verdict
 
 
-def _consume_rate_limit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+def _consume_limit(update: Update, context: ContextTypes.DEFAULT_TYPE, key: str) -> bool:
     chat_id = chat_id_for(update)
-    if chat_id is None:
-        return True
-    limiter: PerChatRateLimiter = context.application.bot_data[RATE_LIMITER_KEY]
-    return limiter.allow(chat_id)
+    return True if chat_id is None else context.application.bot_data[key].allow(chat_id)
+
+
+def _consume_rate_limit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    return _consume_limit(update, context, RATE_LIMITER_KEY)
 
 
 def _consume_reject_limit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    """Per-chat budget for unauthorized-rejection replies, separate from the
-    translation budget so reject spam cannot starve authorized translations."""
-    chat_id = chat_id_for(update)
-    if chat_id is None:
-        return True
-    limiter: PerChatRateLimiter = context.application.bot_data[REJECT_LIMITER_KEY]
-    return limiter.allow(chat_id)
+    return _consume_limit(update, context, REJECT_LIMITER_KEY)

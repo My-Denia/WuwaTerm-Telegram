@@ -82,6 +82,8 @@ def check_channel_translation(
         if _visible_scalar_count(target_plain) < source_scalars * threshold:
             counts["severe_truncation"] += 1
 
+    severity: Literal["ok", "warning", "critical"]
+    action: Literal["deliver", "deliver_with_warning", "block"]
     if "empty_target" in counts or "leaked_internal_placeholder" in counts:
         severity, action = "critical", "block"
     elif counts:

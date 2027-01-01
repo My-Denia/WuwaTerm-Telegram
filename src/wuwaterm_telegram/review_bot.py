@@ -565,22 +565,23 @@ async def _release_waiters(
     try:
         finished = job.state == STATE_DONE and job.report is not None
         for waiter in waiters:
-            if not await b._result_gate(waiter.update, context, log_label="review waiter"):
+            waiter_update: Any = waiter.update
+            if not await b._result_gate(waiter_update, context, log_label="review waiter"):
                 continue  # refused while waiting (silent), or unchecked (told)
             if not finished:
-                await _best_effort(waiter.update, WAITERS_FAILED_NOTICE)
+                await _best_effort(waiter_update, WAITERS_FAILED_NOTICE)
                 continue
             existing = store.find_owner_duplicate(
                 job.chat_id, job.content_key, waiter.user_id
             )
             if existing is not None and not _is_incomplete(existing):
                 if not _in_progress(existing) and not existing.delivered:
-                    await _deliver(waiter.update, context, existing)
+                    await _deliver(waiter_update, context, existing)
                 continue
             # The same reuse a late duplicate gets: her own job over the one
             # computed report, answered under her own submission.
             await _share_result(
-                waiter.update, context, job, slots_full_notice=WAITER_SLOTS_FULL_NOTICE
+                waiter_update, context, job, slots_full_notice=WAITER_SLOTS_FULL_NOTICE
             )
     finally:
         job.waiters.clear()

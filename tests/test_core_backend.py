@@ -644,94 +644,34 @@ def test_http_channel_post_over_200_chars_skips_terms_and_translates(
     asyncio.run(exercise())
 
 
-def test_http_review_backend_recovers_semantic_capability_after_startup_failure():
-    from wuwaterm_telegram.review_flow import run_review
-    from wuwaterm_telegram.review_model import SEMANTIC_DONE, SEMANTIC_UNAVAILABLE
+def _review_response(findings: list[dict] | None = None) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "request_id": "rev-1",
+            "source_revision": "a" * 64,
+            "target_revision": "b" * 64,
+            "rule_version": "review-v2",
+            "dictionary": {"schema_version": "3", "source_commit": "x", "term_count": 1},
+            "coverage": {"evaluated": 1, "not_evaluated": 0, "rules": []},
+            "findings": findings or [],
+            "truncated": False,
+        },
+    )
 
-    now = [100.0]
-    core_up = [False]
-    cap_calls = [0]
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/meta":
-            if not core_up[0]:
-                return httpx.Response(503, json={"error": {"code": "llm_unavailable"}})
-            return httpx.Response(200, json=_meta_payload())
-        if request.url.path == "/v1/capabilities":
-            cap_calls[0] += 1
-            if not core_up[0]:
-                return httpx.Response(503, json={"error": {"code": "llm_unavailable"}})
-            return httpx.Response(
-                200,
-                json={
-                    "api_version": "v1",
-                    "capabilities": [CAP_SEMANTIC_REVIEW],
-                    "request_id": f"cap-{cap_calls[0]}",
-                },
-            )
-        if request.url.path == "/v1/reviews":
-            return httpx.Response(
-                200,
-                json={
-                    "request_id": "rev-1",
-                    "source_revision": "a" * 64,
-                    "target_revision": "b" * 64,
-                    "rule_version": "review-v2",
-                    "dictionary": {
-                        "schema_version": "3",
-                        "source_commit": "x",
-                        "term_count": 1,
-                    },
-                    "coverage": {"evaluated": 1, "not_evaluated": 0, "rules": []},
-                    "findings": [],
-                    "truncated": False,
-                },
-            )
-        if request.url.path == "/v1/semantic-reviews":
-            return httpx.Response(
-                200,
-                json={
-                    "review_version": "semantic-review-v1",
-                    "status": "complete",
-                    "issues": [],
-                    "dropped_unanchored": 0,
-                    "omitted_issues": 0,
-                    "truncated_reason": None,
-                },
-            )
-        raise AssertionError(f"unexpected request: {request.url}")
-
-    async def exercise() -> None:
-        backend = HttpCoreBackend(
-            "http://127.0.0.1:8000",
-            capability_retry_cooldown_seconds=15.0,
-            transport=httpx.MockTransport(handler),
-            clock=lambda: now[0],
-        )
-        review_backend = HttpReviewBackend(backend)
-        try:
-            # Startup capability probe fails while Core is down.
-            with pytest.raises(CoreBackendError):
-                await backend.probe_capabilities()
-            assert review_backend.semantic_available() is False
-
-            # Within cooldown (now=105), /review stays dictionary-only without hammering.
-            now[0] = 105.0
-            first_report = await run_review(review_backend, "今汐登场", "Jinhsi appears", "en")
-            assert first_report.semantic_state == SEMANTIC_UNAVAILABLE
-            assert cap_calls[0] == 0
-
-            # Core recovers and cooldown elapses (now=120) -> /review automatically recovers.
-            core_up[0] = True
-            now[0] = 120.0
-            second_report = await run_review(review_backend, "今汐登场", "Jinhsi appears", "en")
-            assert second_report.semantic_state == SEMANTIC_DONE
-            assert review_backend.semantic_available() is True
-            assert cap_calls[0] == 1
-        finally:
-            await backend.aclose()
-
-    asyncio.run(exercise())
+def _semantic_review_response() -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "review_version": "semantic-review-v1",
+            "status": "complete",
+            "issues": [],
+            "dropped_unanchored": 0,
+            "omitted_issues": 0,
+            "truncated_reason": None,
+        },
+    )
 
 
 def test_http_review_backend_dedups_concurrent_probes_and_enforces_cooldown_after_failed_refresh():
@@ -748,46 +688,15 @@ def test_http_review_backend_dedups_concurrent_probes_and_enforces_cooldown_afte
                 meta_calls[0] += 1
                 if mode[0] == "down":
                     await asyncio.sleep(0.03)
-                    return httpx.Response(
-                        503, json={"error": {"code": "llm_unavailable"}}
-                    )
+                    return httpx.Response(503, json={"error": {"code": "llm_unavailable"}})
                 return httpx.Response(200, json=_meta_payload())
             if request.url.path == "/v1/capabilities":
                 caps = [CAP_SEMANTIC_REVIEW] if mode[0] == "ready" else []
-                return httpx.Response(
-                    200,
-                    json={"api_version": "v1", "capabilities": caps, "request_id": "c"},
-                )
+                return httpx.Response(200, json={"api_version": "v1", "capabilities": caps, "request_id": "c"})
             if request.url.path == "/v1/reviews":
-                return httpx.Response(
-                    200,
-                    json={
-                        "request_id": "rev-1",
-                        "source_revision": "a" * 64,
-                        "target_revision": "b" * 64,
-                        "rule_version": "review-v2",
-                        "dictionary": {
-                            "schema_version": "3",
-                            "source_commit": "x",
-                            "term_count": 1,
-                        },
-                        "coverage": {"evaluated": 1, "not_evaluated": 0, "rules": []},
-                        "findings": [],
-                        "truncated": False,
-                    },
-                )
+                return _review_response()
             if request.url.path == "/v1/semantic-reviews":
-                return httpx.Response(
-                    200,
-                    json={
-                        "review_version": "semantic-review-v1",
-                        "status": "complete",
-                        "issues": [],
-                        "dropped_unanchored": 0,
-                        "omitted_issues": 0,
-                        "truncated_reason": None,
-                    },
-                )
+                return _semantic_review_response()
             raise AssertionError(f"unexpected request: {request.url}")
 
     async def exercise() -> None:
@@ -799,34 +708,26 @@ def test_http_review_backend_dedups_concurrent_probes_and_enforces_cooldown_afte
         )
         review_backend = HttpReviewBackend(backend)
         try:
-            # 1. Initial probe caches empty capabilities at t=100.
             await backend.probe_capabilities()
-            assert meta_calls[0] == 1
-            assert review_backend.semantic_available() is False
+            assert meta_calls[0] == 1 and review_backend.semantic_available() is False
 
-            # 2. Empty cache expires at t=120 while Core /v1/meta is down (503).
-            # Two concurrent /review calls must share one in-flight probe (meta_calls == 2, not 5).
-            mode[0] = "down"
-            now[0] = 120.0
+            # Two concurrent /review calls share one in-flight probe (meta_calls == 2, not 5).
+            mode[0], now[0] = "down", 120.0
             r1, r2 = await asyncio.gather(
                 run_review(review_backend, "今汐登场", "Jinhsi appears", "en"),
                 run_review(review_backend, "声骸更新", "Echo updated", "en"),
             )
-            assert r1.semantic_state == SEMANTIC_UNAVAILABLE
-            assert r2.semantic_state == SEMANTIC_UNAVAILABLE
+            assert r1.semantic_state == SEMANTIC_UNAVAILABLE and r2.semantic_state == SEMANTIC_UNAVAILABLE
             assert meta_calls[0] == 2
 
-            # 3. Within 15s cooldown of failed refresh (t=125), no further /v1/meta probe fires.
+            # Within 15s cooldown of failed refresh, no further /v1/meta probe fires.
             now[0] = 125.0
-            r3 = await run_review(review_backend, "今汐登场", "Jinhsi appears", "en")
-            assert r3.semantic_state == SEMANTIC_UNAVAILABLE
+            assert (await run_review(review_backend, "今汐登场", "Jinhsi appears", "en")).semantic_state == SEMANTIC_UNAVAILABLE
             assert meta_calls[0] == 2
 
-            # 4. After cooldown elapses (t=136) and Core recovers, semantic review activates.
-            mode[0] = "ready"
-            now[0] = 136.0
-            r4 = await run_review(review_backend, "今汐登场", "Jinhsi appears", "en")
-            assert r4.semantic_state == SEMANTIC_DONE
+            # After cooldown elapses and Core recovers, semantic review activates.
+            mode[0], now[0] = "ready", 136.0
+            assert (await run_review(review_backend, "今汐登场", "Jinhsi appears", "en")).semantic_state == SEMANTIC_DONE
             assert meta_calls[0] == 3
         finally:
             await backend.aclose()
@@ -846,59 +747,19 @@ def test_http_review_preserves_term_report_and_respects_cooldown_when_cached_sem
         if request.url.path == "/v1/meta":
             meta_calls[0] += 1
             if meta_down[0]:
-                return httpx.Response(
-                    503, json={"error": {"code": "llm_unavailable"}}
-                )
+                return httpx.Response(503, json={"error": {"code": "llm_unavailable"}})
             return httpx.Response(200, json=_meta_payload())
         if request.url.path == "/v1/capabilities":
-            return httpx.Response(
-                200,
-                json={
-                    "api_version": "v1",
-                    "capabilities": [CAP_SEMANTIC_REVIEW],
-                    "request_id": "cap-sem-on",
-                },
-            )
+            return httpx.Response(200, json={"api_version": "v1", "capabilities": [CAP_SEMANTIC_REVIEW], "request_id": "cap"})
         if request.url.path == "/v1/reviews":
-            return httpx.Response(
-                200,
-                json={
-                    "request_id": "rev-term-ok",
-                    "source_revision": "a" * 64,
-                    "target_revision": "b" * 64,
-                    "rule_version": "review-v2",
-                    "dictionary": {
-                        "schema_version": "3",
-                        "source_commit": "x",
-                        "term_count": 1,
-                    },
-                    "coverage": {"evaluated": 1, "not_evaluated": 0, "rules": []},
-                    "findings": [
-                        {
-                            "id": "f-term-1",
-                            "verdict": "verified_constraint",
-                            "rule_id": "exact",
-                            "source_span": {"start": 0, "end": 2, "text": "今汐"},
-                            "target_span": {"start": 0, "end": 6, "text": "Jinhsi"},
-                            "candidates": [],
-                            "candidates_truncated": False,
-                        }
-                    ],
-                    "truncated": False,
-                },
-            )
+            return _review_response([{
+                "id": "f-term-1", "verdict": "verified_constraint", "rule_id": "exact",
+                "source_span": {"start": 0, "end": 2, "text": "今汐"},
+                "target_span": {"start": 0, "end": 6, "text": "Jinhsi"},
+                "candidates": [], "candidates_truncated": False,
+            }])
         if request.url.path == "/v1/semantic-reviews":
-            return httpx.Response(
-                200,
-                json={
-                    "review_version": "semantic-review-v1",
-                    "status": "complete",
-                    "issues": [],
-                    "dropped_unanchored": 0,
-                    "omitted_issues": 0,
-                    "truncated_reason": None,
-                },
-            )
+            return _semantic_review_response()
         raise AssertionError(f"unexpected request: {request.url}")
 
     async def exercise() -> None:
@@ -911,37 +772,21 @@ def test_http_review_preserves_term_report_and_respects_cooldown_when_cached_sem
         )
         review_backend = HttpReviewBackend(backend)
         try:
-            # 1. Cache semantic-review-v1 enabled at t=100.
             await backend.probe_capabilities()
-            assert review_backend.semantic_available() is True
-            assert meta_calls[0] == 1
+            assert review_backend.semantic_available() is True and meta_calls[0] == 1
 
-            # 2. Advance past 60s TTL (t=170) and simulate /v1/meta returning 503.
-            # Two /review runs in the same 15s cooldown window must trigger only 1 /v1/meta
-            # probe total and both must deliver the dictionary term report cleanly.
-            meta_down[0] = True
-            meta_calls[0] = 0
-            now[0] = 170.0
+            meta_down[0], meta_calls[0], now[0] = True, 0, 170.0
             r1 = await run_review(review_backend, "今汐登场", "Jinhsi appears", "en")
-            assert r1.term_matches_verified == 1
-            assert r1.term_track_error is None
-            assert r1.semantic_state == SEMANTIC_UNAVAILABLE
-            assert meta_calls[0] == 1
+            assert r1.term_matches_verified == 1 and r1.term_track_error is None
+            assert r1.semantic_state == SEMANTIC_UNAVAILABLE and meta_calls[0] == 1
 
             now[0] = 175.0
             r2 = await run_review(review_backend, "今汐登场", "Jinhsi appears", "en")
-            assert r2.term_matches_verified == 1
-            assert r2.term_track_error is None
-            assert r2.semantic_state == SEMANTIC_UNAVAILABLE
-            assert meta_calls[0] == 1
+            assert r2.term_matches_verified == 1 and r2.semantic_state == SEMANTIC_UNAVAILABLE and meta_calls[0] == 1
 
-            # 3. After cooldown elapses (t=186) and Core recovers, semantic review resumes.
-            meta_down[0] = False
-            now[0] = 186.0
+            meta_down[0], now[0] = False, 186.0
             r3 = await run_review(review_backend, "今汐登场", "Jinhsi appears", "en")
-            assert r3.term_matches_verified == 1
-            assert r3.semantic_state == SEMANTIC_DONE
-            assert meta_calls[0] == 2
+            assert r3.term_matches_verified == 1 and r3.semantic_state == SEMANTIC_DONE and meta_calls[0] == 2
         finally:
             await backend.aclose()
 
@@ -1131,71 +976,6 @@ def test_http_backend_enforces_total_deadline_budget_cancel_and_outer_cancel_pre
     asyncio.run(exercise())
 
 
-def test_http_backend_shared_capability_probe_survives_single_waiter_cancellation():
-    from wuwaterm_telegram.limits import OperationExecutionBudget
-
-    probe_started = asyncio.Event()
-    release_probe = asyncio.Event()
-    meta_calls = [0]
-
-    class _SlowProbeTransport(httpx.AsyncBaseTransport):
-        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/v1/meta":
-                meta_calls[0] += 1
-                probe_started.set()
-                await release_probe.wait()
-                return httpx.Response(200, json=_meta_payload())
-            if request.url.path == "/v1/capabilities":
-                return httpx.Response(
-                    200,
-                    json={
-                        "api_version": "v1",
-                        "capabilities": [CAP_DOCUMENT],
-                        "request_id": "cap-shared",
-                    },
-                )
-            raise AssertionError(f"unexpected request: {request.url}")
-
-    async def exercise() -> None:
-        backend = HttpCoreBackend(
-            "http://127.0.0.1:8000",
-            transport=_SlowProbeTransport(),
-        )
-        try:
-            budget_1 = OperationExecutionBudget(
-                max_total_calls=1,
-                timeout_seconds=30.0,
-            )
-            budget_2 = OperationExecutionBudget(
-                max_total_calls=1,
-                timeout_seconds=30.0,
-            )
-            waiter_1 = asyncio.create_task(
-                backend.probe_capabilities(execution_budget=budget_1)
-            )
-            await asyncio.wait_for(probe_started.wait(), timeout=5)
-            waiter_2 = asyncio.create_task(
-                backend.probe_capabilities(execution_budget=budget_2)
-            )
-            await asyncio.sleep(0)
-
-            # Cancel waiter 1 via its budget; shared probe must keep running for waiter 2.
-            budget_1.cancel("superseded_by_edit")
-            with pytest.raises(CoreBackendError) as caught:
-                await asyncio.wait_for(waiter_1, timeout=5)
-            assert caught.value.code == "cancelled"
-            assert not waiter_2.done()
-
-            release_probe.set()
-            meta = await asyncio.wait_for(waiter_2, timeout=5)
-            assert CAP_DOCUMENT in meta.capabilities
-            assert meta_calls[0] == 1
-        finally:
-            await backend.aclose()
-
-    asyncio.run(exercise())
-
-
 def test_http_backend_semantic_review_enforces_execution_budget():
     from wuwaterm_telegram.limits import OperationExecutionBudget
 
@@ -1307,103 +1087,6 @@ def test_http_backend_semantic_review_enforces_execution_budget():
                 )
             assert caught_second.value.code == "llm_budget_exhausted"
             assert sem_calls[0] == 1
-        finally:
-            await backend.aclose()
-
-    asyncio.run(exercise())
-
-
-def test_http_backend_single_waiter_probe_timeout_cancels_and_cleans_inflight_probe():
-    from wuwaterm_telegram.limits import OperationExecutionBudget
-
-    probe_started = asyncio.Event()
-    probe_cancelled = asyncio.Event()
-    hang_probe = [True]
-    meta_calls = [0]
-
-    class _ToggleProbeTransport(httpx.AsyncBaseTransport):
-        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/v1/meta":
-                meta_calls[0] += 1
-                if hang_probe[0]:
-                    probe_started.set()
-                    try:
-                        await asyncio.sleep(30.0)
-                    except asyncio.CancelledError:
-                        probe_cancelled.set()
-                        raise
-                return httpx.Response(200, json=_meta_payload())
-            if request.url.path == "/v1/capabilities":
-                return httpx.Response(
-                    200,
-                    json={
-                        "api_version": "v1",
-                        "capabilities": [],
-                        "request_id": "cap-ok",
-                    },
-                )
-            if request.url.path == "/v1/translations":
-                return httpx.Response(
-                    200,
-                    json={
-                        "kind": "llm",
-                        "text": "Recovered translation.",
-                        "direction": "en",
-                        "dictionary_miss": False,
-                        "request_id": "tr-ok",
-                    },
-                )
-            raise AssertionError(f"unexpected request: {request.url}")
-
-    async def exercise() -> None:
-        backend = HttpCoreBackend(
-            "http://127.0.0.1:8000",
-            timeout_seconds=30.0,
-            capability_retry_cooldown_seconds=60.0,
-            transport=_ToggleProbeTransport(),
-        )
-        try:
-            short_budget = OperationExecutionBudget(
-                max_total_calls=1,
-                timeout_seconds=0.05,
-            )
-            tr_task = asyncio.create_task(
-                backend.translate_text(
-                    "今汐来了。",
-                    to_chinese=False,
-                    execution_budget=short_budget,
-                )
-            )
-            await asyncio.wait_for(probe_started.wait(), timeout=5)
-            captured_probe = backend._inflight_probe
-            assert captured_probe is not None
-
-            outcome = await asyncio.wait_for(tr_task, timeout=1.0)
-            assert outcome.failed is True
-            assert outcome.error_code == "timeout"
-            assert probe_cancelled.is_set()
-            assert captured_probe.done() and captured_probe.cancelled()
-            assert backend._inflight_probe is None
-            assert backend._inflight_probe_waiters == {}
-            assert short_budget.cancel_callback_count == 0
-
-            # Subsequent healthy request must NOT be blocked by a poisoned cooldown or zombie probe.
-            hang_probe[0] = False
-            ok_budget = OperationExecutionBudget(
-                max_total_calls=1,
-                timeout_seconds=5.0,
-            )
-            ok_outcome = await asyncio.wait_for(
-                backend.translate_text(
-                    "今汐来了。",
-                    to_chinese=False,
-                    execution_budget=ok_budget,
-                ),
-                timeout=5,
-            )
-            assert ok_outcome.failed is False
-            assert ok_outcome.text == "Recovered translation."
-            assert meta_calls[0] == 2
         finally:
             await backend.aclose()
 

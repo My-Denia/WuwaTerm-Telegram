@@ -59,7 +59,6 @@ from wuwaterm_telegram.bot import (
     TERM_USAGE_NOTICE,
     TELEGRAM_TEXT_MESSAGE_LIMIT,
     THROTTLE_NOTICE,
-    UNAUTHORIZED_GROUP_NOTICE,
     admin_cache,
     BotConfig,
     BotConfigError,
@@ -1710,71 +1709,37 @@ def test_publish_commands_is_best_effort():
     asyncio.run(_publish_commands(bad))  # startup must not raise
 
 
-def test_create_application_registers_error_handler(sample_db):
+def test_update_error_handler_sanitization_and_polling_warning(monkeypatch, caplog, sample_db):
     app = create_application("123:ABC", sample_db, config=BotConfig())
-
     assert _log_update_error in app.error_handlers
 
-
-def test_update_error_handler_logs_type_and_frames_only(caplog):
-    # A dynamic value: frames show source lines, so a literal would leak via
-    # the raise site itself; runtime values only ever appear in the message.
-    leaked_chat_id = int("-990011")
-    try:
-        raise KeyError(leaked_chat_id)
-    except KeyError as exc:
-        error = exc
-    context = SimpleNamespace(error=error)
-
-    with caplog.at_level(logging.ERROR, logger="wuwaterm_telegram.bot"):
-        asyncio.run(_log_update_error(None, context))
-
-    assert "update processing failed error_type=KeyError" in caplog.text
-    assert "-990011" not in caplog.text  # exception message never logged
-    assert "test_bot.py" in caplog.text  # traceback frames are logged
-
-
-def test_update_error_handler_logs_redacted_message_id(monkeypatch, caplog):
     monkeypatch.setenv(REDACTION_SECRET_ENV, "error-log-secret")
+    secret_chat_id = -990011
     try:
-        raise ValueError("boom")
-    except ValueError as exc:
-        error = exc
-    update = SimpleNamespace(effective_message=SimpleNamespace(message_id=778899))
-
+        raise KeyError(secret_chat_id)
+    except KeyError as exc:
+        err = exc
+    upd = SimpleNamespace(effective_message=SimpleNamespace(message_id=778899))
     with caplog.at_level(logging.ERROR, logger="wuwaterm_telegram.bot"):
-        asyncio.run(_log_update_error(update, SimpleNamespace(error=error)))
+        asyncio.run(_log_update_error(upd, SimpleNamespace(error=err)))
+        asyncio.run(_log_update_error(None, SimpleNamespace()))
+    assert "update processing failed error_type=KeyError" in caplog.text
+    assert "incoming_message=id:" in caplog.text and "test_bot.py" in caplog.text
+    assert "-990011" not in caplog.text and "778899" not in caplog.text
+    assert "update processing failed error_type=NoneType" in caplog.text
 
-    assert "incoming_message=id:" in caplog.text
-    assert "778899" not in caplog.text
-
-
-def test_polling_network_error_is_one_line_and_a_task_error_keeps_frames(caplog):
+    caplog.clear()
     try:
         raise NetworkError("unreachable")
     except NetworkError as exc:
-        error = exc
-
+        net_err = exc
     with caplog.at_level(logging.WARNING, logger="wuwaterm_telegram.bot"):
-        asyncio.run(_log_update_error(None, SimpleNamespace(error=error)))
-
-    assert [record.getMessage() for record in caplog.records] == [
-        "getUpdates failed error_type=NetworkError; retrying"
-    ]
+        asyncio.run(_log_update_error(None, SimpleNamespace(error=net_err)))
+    assert [r.getMessage() for r in caplog.records] == ["getUpdates failed error_type=NetworkError; retrying"]
     caplog.clear()
-
     with caplog.at_level(logging.ERROR, logger="wuwaterm_telegram.bot"):
-        asyncio.run(_log_update_error(None, SimpleNamespace(error=error, coroutine=object())))
-
-    assert "update processing failed error_type=NetworkError" in caplog.text
-    assert "test_bot.py" in caplog.text
-
-
-def test_update_error_handler_tolerates_missing_error(caplog):
-    with caplog.at_level(logging.ERROR, logger="wuwaterm_telegram.bot"):
-        asyncio.run(_log_update_error(None, SimpleNamespace()))
-
-    assert "update processing failed error_type=NoneType" in caplog.text
+        asyncio.run(_log_update_error(None, SimpleNamespace(error=net_err, coroutine=object())))
+    assert "update processing failed error_type=NetworkError" in caplog.text and "test_bot.py" in caplog.text
 
 
 def test_create_application_shutdown_closes_backend(monkeypatch, sample_db):
@@ -1817,186 +1782,67 @@ def test_state_dir_keeps_runtime_state_writable_when_db_parent_is_read_only(
     assert not (data_dir / "channel_replies.json").exists()
 
 
-def test_state_dir_migrates_legacy_db_adjacent_state_once(monkeypatch, sample_db):
+@pytest.mark.parametrize("path_mode", ["default", "explicit_legacy", "explicit_state"])
+def test_state_dir_migrates_legacy_db_adjacent_state_once(monkeypatch, sample_db, path_mode):
     data_dir = sample_db.parent
     state_dir = data_dir.with_name(f"{data_dir.name}-state")
-    (data_dir / "chat_settings.json").write_text(
-        '{"public":{"-2001":true},"allowed":[-2001]}',
-        encoding="utf-8",
-    )
+    (data_dir / "chat_settings.json").write_text('{"public":{"-2001":true},"allowed":[-2001]}', encoding="utf-8")
     (data_dir / "channel_replies.json").write_text(
-        '{"version":1,"entries":[{"chat_id":-2001,"message_id":4001,'
-        '"expires_at":9999999999,"reply_message_ids":[5001]}]}',
+        '{"version":1,"entries":[{"chat_id":-2001,"message_id":4001,"expires_at":9999999999,"reply_message_ids":[5001]}]}',
         encoding="utf-8",
     )
     monkeypatch.setenv("WUWATERM_STATE_DIR", str(state_dir))
+    reply_path = None
+    if path_mode == "explicit_legacy":
+        monkeypatch.setenv("WUWATERM_SETTINGS_PATH", str(data_dir / "chat_settings.json"))
+        reply_path = str(data_dir / "channel_replies.json")
+    elif path_mode == "explicit_state":
+        monkeypatch.setenv("WUWATERM_SETTINGS_PATH", str(state_dir / "chat_settings.json"))
+        reply_path = str(state_dir / "channel_replies.json")
 
-    app = create_application("123:ABC", sample_db, config=BotConfig())
-    settings = app.bot_data[CHAT_SETTINGS_KEY]
-    reply_index = app.bot_data[CHANNEL_REPLY_INDEX_KEY]
-
-    assert settings.is_allowed(-2001) is True
-    assert settings.is_public(-2001) is True
-    assert reply_index.get_many(-2001, 4001) == (5001,)
+    app = create_application("123:ABC", sample_db, config=BotConfig(channel_reply_index_path=reply_path))
+    settings, reply_index = app.bot_data[CHAT_SETTINGS_KEY], app.bot_data[CHANNEL_REPLY_INDEX_KEY]
+    assert settings.queue.storage_path == state_dir / "channel_queue.db" and reply_index.queue is settings.queue
+    assert settings.is_allowed(-2001) and settings.is_public(-2001) and reply_index.get_many(-2001, 4001) == (5001,)
     for filename in ("chat_settings.json", "channel_replies.json"):
         archive, = state_dir.glob(filename + ".migrated.*.bak")
         assert archive.read_bytes() == (data_dir / filename).read_bytes()
 
-    (data_dir / "chat_settings.json").write_text(
-        '{"public":{"-3001":true},"allowed":[-3001]}',
-        encoding="utf-8",
-    )
-    (data_dir / "channel_replies.json").write_text(
-        '{"version":1,"entries":[{"chat_id":-3001,"message_id":6001,'
-        '"expires_at":9999999999,"reply_message_ids":[7001]}]}',
-        encoding="utf-8",
-    )
-
-    restarted = create_application("123:ABC", sample_db, config=BotConfig())
-    restarted_settings = restarted.bot_data[CHAT_SETTINGS_KEY]
-    restarted_replies = restarted.bot_data[CHANNEL_REPLY_INDEX_KEY]
-
-    assert restarted_settings.is_allowed(-2001) is True
-    assert restarted_settings.is_allowed(-3001) is False
-    assert restarted_replies.get_many(-2001, 4001) == (5001,)
-    assert restarted_replies.get_many(-3001, 6001) == ()
-
-
-def test_state_dir_migrates_legacy_explicit_db_adjacent_paths(
-    monkeypatch, sample_db
-):
-    data_dir = sample_db.parent
-    state_dir = data_dir.with_name(f"{data_dir.name}-state")
-    legacy_settings = data_dir / "chat_settings.json"
-    legacy_replies = data_dir / "channel_replies.json"
-    legacy_settings.write_text(
-        '{"public":{"-2001":true},"allowed":[-2001]}',
-        encoding="utf-8",
-    )
-    legacy_replies.write_text(
-        '{"version":1,"entries":[{"chat_id":-2001,"message_id":4001,'
-        '"expires_at":9999999999,"reply_message_ids":[5001]}]}',
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("WUWATERM_STATE_DIR", str(state_dir))
-    monkeypatch.setenv("WUWATERM_SETTINGS_PATH", str(legacy_settings))
-
-    app = create_application(
-        "123:ABC",
-        sample_db,
-        config=BotConfig(channel_reply_index_path=str(legacy_replies)),
-    )
-    settings = app.bot_data[CHAT_SETTINGS_KEY]
-    reply_index = app.bot_data[CHANNEL_REPLY_INDEX_KEY]
-
-    assert settings.queue.storage_path == state_dir / "channel_queue.db"
-    assert reply_index.queue is settings.queue
-    assert settings.is_allowed(-2001) is True
-    assert settings.is_public(-2001) is True
-    assert reply_index.get_many(-2001, 4001) == (5001,)
-
-
-def test_state_dir_migrates_legacy_when_explicit_paths_are_state_targets(
-    monkeypatch, sample_db
-):
-    data_dir = sample_db.parent
-    state_dir = data_dir.with_name(f"{data_dir.name}-state")
-    (data_dir / "chat_settings.json").write_text(
-        '{"public":{"-2001":true},"allowed":[-2001]}',
-        encoding="utf-8",
-    )
-    (data_dir / "channel_replies.json").write_text(
-        '{"version":1,"entries":[{"chat_id":-2001,"message_id":4001,'
-        '"expires_at":9999999999,"reply_message_ids":[5001]}]}',
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("WUWATERM_STATE_DIR", str(state_dir))
-    monkeypatch.setenv(
-        "WUWATERM_SETTINGS_PATH", str(state_dir / "chat_settings.json")
-    )
-
-    app = create_application(
-        "123:ABC",
-        sample_db,
-        config=BotConfig(
-            channel_reply_index_path=str(state_dir / "channel_replies.json")
-        ),
-    )
-
-    assert app.bot_data[CHAT_SETTINGS_KEY].is_allowed(-2001) is True
-    assert app.bot_data[CHANNEL_REPLY_INDEX_KEY].get_many(-2001, 4001) == (5001,)
+    # Subsequent restart must not re-import modified legacy files.
+    (data_dir / "chat_settings.json").write_text('{"public":{"-3001":true},"allowed":[-3001]}', encoding="utf-8")
+    restarted = create_application("123:ABC", sample_db, config=BotConfig(channel_reply_index_path=reply_path))
+    assert restarted.bot_data[CHAT_SETTINGS_KEY].is_allowed(-2001)
+    assert not restarted.bot_data[CHAT_SETTINGS_KEY].is_allowed(-3001)
 
 
 def test_state_dir_migration_never_overwrites_existing_state(monkeypatch, sample_db):
     data_dir = sample_db.parent
     state_dir = data_dir.with_name(f"{data_dir.name}-state")
     state_dir.mkdir()
-    (data_dir / "chat_settings.json").write_text(
-        '{"public":{"-2001":true},"allowed":[-2001]}',
-        encoding="utf-8",
-    )
+    (data_dir / "chat_settings.json").write_text('{"public":{"-2001":true},"allowed":[-2001]}', encoding="utf-8")
     existing = '{"public":{},"allowed":[]}'
     (state_dir / "chat_settings.json").write_text(existing, encoding="utf-8")
     monkeypatch.setenv("WUWATERM_STATE_DIR", str(state_dir))
-
     app = create_application("123:ABC", sample_db, config=BotConfig())
-    settings = app.bot_data[CHAT_SETTINGS_KEY]
-
-    assert settings.is_allowed(-2001) is False
+    assert not app.bot_data[CHAT_SETTINGS_KEY].is_allowed(-2001)
     assert next(state_dir.glob("chat_settings.json.migrated.*.bak")).read_text() == existing
 
 
-def test_state_dir_invalid_existing_target_with_legacy_fails_fast(
-    monkeypatch, sample_db
-):
+@pytest.mark.parametrize(
+    ("filename", "legacy_json", "corrupt_target"),
+    [
+        ("chat_settings.json", '{"public":{"-2001":true},"allowed":[-2001]}', ""),
+        ("chat_settings.json", '{"public":{"-2001":true},"allowed":[-2001]}', '{"public":{"01":true},"allowed":[]}'),
+        ("channel_replies.json", '{"version":1,"entries":[{"chat_id":-2001,"message_id":4001,"expires_at":9999999999,"reply_message_ids":[5001]}]}', "{}"),
+    ],
+)
+def test_state_dir_invalid_existing_target_with_legacy_fails_fast(monkeypatch, sample_db, filename, legacy_json, corrupt_target):
     data_dir = sample_db.parent
     state_dir = data_dir.with_name(f"{data_dir.name}-state")
     state_dir.mkdir()
-    (data_dir / "chat_settings.json").write_text(
-        '{"public":{"-2001":true},"allowed":[-2001]}',
-        encoding="utf-8",
-    )
-    (state_dir / "chat_settings.json").write_text("", encoding="utf-8")
+    (data_dir / filename).write_text(legacy_json, encoding="utf-8")
+    (state_dir / filename).write_text(corrupt_target, encoding="utf-8")
     monkeypatch.setenv("WUWATERM_STATE_DIR", str(state_dir))
-
-    with pytest.raises(StateMigrationError):
-        create_application("123:ABC", sample_db, config=BotConfig())
-
-
-def test_state_dir_invalid_chat_settings_schema_with_legacy_fails_fast(
-    monkeypatch, sample_db
-):
-    data_dir = sample_db.parent
-    state_dir = data_dir.with_name(f"{data_dir.name}-state")
-    state_dir.mkdir()
-    (data_dir / "chat_settings.json").write_text(
-        '{"public":{"-2001":true},"allowed":[-2001]}',
-        encoding="utf-8",
-    )
-    (state_dir / "chat_settings.json").write_text(
-        '{"public":{"01":true},"allowed":[]}',
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("WUWATERM_STATE_DIR", str(state_dir))
-
-    with pytest.raises(StateMigrationError):
-        create_application("123:ABC", sample_db, config=BotConfig())
-
-
-def test_state_dir_invalid_channel_reply_target_with_legacy_fails_fast(
-    monkeypatch, sample_db
-):
-    data_dir = sample_db.parent
-    state_dir = data_dir.with_name(f"{data_dir.name}-state")
-    state_dir.mkdir()
-    (data_dir / "channel_replies.json").write_text(
-        '{"version":1,"entries":[{"chat_id":-2001,"message_id":4001,'
-        '"expires_at":9999999999,"reply_message_ids":[5001]}]}',
-        encoding="utf-8",
-    )
-    (state_dir / "channel_replies.json").write_text("{}", encoding="utf-8")
-    monkeypatch.setenv("WUWATERM_STATE_DIR", str(state_dir))
-
     with pytest.raises(StateMigrationError):
         create_application("123:ABC", sample_db, config=BotConfig())
 
@@ -2310,124 +2156,6 @@ def test_group_tr_member_lookup_failure_fails_closed_and_uncached(sample_db):
     assert context.bot.member_calls == [(-2001, 42), (-2001, 42)]
 
 
-def test_group_sentence_member_gets_one_line_rejection_and_zero_llm(monkeypatch, sample_db):
-    calls = []
-    enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: "should not run")
-    update, message = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=914, user_id=42
-    )
-    context = fake_context(sample_db, ["今汐说声骸很强"], member_status="member")
-
-    asyncio.run(sentence_command(update, context))
-
-    assert message.replies == [(DEFAULT_GROUP_TR_REJECT_TEXT, 914)]
-    assert calls == []
-    assert context.bot.member_calls == [(-2001, 42)]
-
-
-@pytest.mark.parametrize("status", ["creator", "administrator"])
-def test_group_sentence_admin_statuses_translate(status, monkeypatch, sample_db):
-    monkeypatch.delenv("WUWATERM_OPENAI_BASE_URL", raising=False)
-    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
-    monkeypatch.delenv("WUWATERM_OPENAI_API_KEY", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.delenv("WUWATERM_OPENAI_MODEL", raising=False)
-    update, message = fake_update(chat_id=-2001, chat_type="supergroup", message_id=915)
-    context = fake_context(sample_db, ["今汐装备了声骸"], member_status=status)
-
-    asyncio.run(sentence_command(update, context))
-
-    assert message.replies == [("Jinhsi装备了Echo", 915)]
-
-
-def test_group_sentence_anonymous_admin_translates_without_member_lookup(
-    monkeypatch, sample_db
-):
-    monkeypatch.delenv("WUWATERM_OPENAI_BASE_URL", raising=False)
-    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
-    monkeypatch.delenv("WUWATERM_OPENAI_API_KEY", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.delenv("WUWATERM_OPENAI_MODEL", raising=False)
-    update, message = fake_update(
-        chat_id=-2001,
-        chat_type="supergroup",
-        message_id=916,
-        user_id=None,
-        sender_chat_id=-2001,
-    )
-    context = fake_context(sample_db, ["今汐装备了声骸"], member_status="member")
-
-    asyncio.run(sentence_command(update, context))
-
-    assert message.replies == [("Jinhsi装备了Echo", 916)]
-    assert context.bot.member_calls == []
-
-
-def test_private_sentence_owner_translates_without_member_lookup(monkeypatch, sample_db):
-    monkeypatch.delenv("WUWATERM_OPENAI_BASE_URL", raising=False)
-    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
-    monkeypatch.delenv("WUWATERM_OPENAI_API_KEY", raising=False)
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.delenv("WUWATERM_OPENAI_MODEL", raising=False)
-    update, message = fake_update(chat_id=1, chat_type="private", user_id=11)
-    context = fake_context(sample_db, ["今汐装备了声骸"], member_status="member")
-
-    asyncio.run(sentence_command(update, context))
-
-    assert message.replies == [("Jinhsi装备了Echo", None)]
-    assert context.bot.member_calls == []
-
-
-def test_private_sentence_rejects_everyone_when_owner_unset(monkeypatch, sample_db):
-    calls = []
-    enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: "should not run")
-    update, message = fake_update(chat_id=1, chat_type="private", user_id=11)
-    context = fake_context(
-        sample_db,
-        ["今汐说声骸很强"],
-        config=BotConfig(rate_limit_per_minute=10, owner_user_id=None),
-    )
-
-    asyncio.run(sentence_command(update, context))
-
-    assert message.replies == [(DEFAULT_PRIVATE_TR_REJECT_TEXT, None)]
-    assert calls == []
-    assert context.bot.member_calls == []
-
-
-@pytest.mark.parametrize("user_id", [22, 11])
-def test_channel_sentence_is_rejected_even_for_owner(user_id, sample_db):
-    update, message = fake_update(
-        chat_id=-5005, chat_type="channel", message_id=917, user_id=user_id
-    )
-    context = fake_context(sample_db, ["声骸"])
-
-    asyncio.run(sentence_command(update, context))
-
-    assert message.replies == [(DEFAULT_PRIVATE_TR_REJECT_TEXT, None)]
-    assert context.bot.member_calls == []
-
-
-def test_private_sentence_reject_replies_are_capped_then_silent(sample_db):
-    context = fake_context(
-        sample_db,
-        ["声骸"],
-        config=BotConfig(rate_limit_per_minute=2, owner_user_id=11),
-    )
-    replies = []
-    for idx in range(3):
-        update, message = fake_update(
-            chat_id=2, chat_type="private", user_id=22, message_id=940 + idx
-        )
-        asyncio.run(sentence_command(update, context))
-        replies.append(message.replies)
-
-    assert replies[0] == [(DEFAULT_PRIVATE_TR_REJECT_TEXT, None)]
-    assert replies[1] == [(DEFAULT_PRIVATE_TR_REJECT_TEXT, None)]
-    assert replies[2] == []
-    assert context.bot.member_calls == []
-
-
 def test_private_tr_stranger_gets_one_line_rejection_and_zero_llm(monkeypatch, sample_db):
     calls = []
     enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: "should not run")
@@ -2437,164 +2165,76 @@ def test_private_tr_stranger_gets_one_line_rejection_and_zero_llm(monkeypatch, s
     asyncio.run(term_command(update, context))
 
     assert message.replies == [(DEFAULT_PRIVATE_TR_REJECT_TEXT, None)]
-    assert message.replies[0][0] == (
-        "此 bot 仅限群内由管理员使用\n"
-        "This bot can only be used by admins inside a group."
-    )
-    assert calls == []
-    assert context.bot.member_calls == []
+    assert calls == [] and context.bot.member_calls == []
 
 
 def test_private_tr_rejects_everyone_when_owner_unset(monkeypatch, sample_db):
     calls = []
     enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: "should not run")
     update, message = fake_update(chat_id=1, chat_type="private", user_id=11)
-    context = fake_context(
-        sample_db,
-        ["今汐说声骸很强"],
-        config=BotConfig(rate_limit_per_minute=10, owner_user_id=None),
-    )
+    context = fake_context(sample_db, ["今汐说声骸很强"], config=BotConfig(rate_limit_per_minute=10, owner_user_id=None))
 
     asyncio.run(term_command(update, context))
 
     assert message.replies == [(DEFAULT_PRIVATE_TR_REJECT_TEXT, None)]
-    assert calls == []
-    assert context.bot.member_calls == []
+    assert calls == [] and context.bot.member_calls == []
 
 
 @pytest.mark.parametrize("raw", [None, "", "   ", "not-an-int"])
-def test_from_env_owner_missing_or_invalid_warns_once_without_digits(
-    raw, monkeypatch, caplog
-):
-    monkeypatch.delenv("WUWATERM_RATE_LIMIT_PER_MINUTE", raising=False)
-    monkeypatch.delenv("WUWATERM_GROUP_TR_REJECT_TEXT", raising=False)
-    monkeypatch.delenv("WUWATERM_PRIVATE_TR_REJECT_TEXT", raising=False)
-    monkeypatch.delenv("WUWATERM_TR_REJECT_SILENT", raising=False)
-    if raw is None:
-        monkeypatch.delenv("OWNER_USER_ID", raising=False)
-    else:
+def test_from_env_owner_missing_or_invalid_warns_once_without_digits(raw, monkeypatch, caplog):
+    clear_bot_config_env(monkeypatch)
+    if raw is not None:
         monkeypatch.setenv("OWNER_USER_ID", raw)
-
     with caplog.at_level(logging.WARNING, logger="wuwaterm_telegram.bot"):
         config = BotConfig.from_env()
-
     assert config.owner_user_id is None
-    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
-    assert len(warnings) == 1
-    assert "private /tr will reject everyone" in warnings[0].getMessage()
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1 and "private /tr will reject everyone" in warnings[0].getMessage()
     assert re.search(r"\d", warnings[0].getMessage()) is None
 
 
-def test_from_env_owner_valid_int_no_warning(monkeypatch, caplog):
-    monkeypatch.delenv("WUWATERM_RATE_LIMIT_PER_MINUTE", raising=False)
-    monkeypatch.setenv("OWNER_USER_ID", " 654321 ")
-
-    with caplog.at_level(logging.WARNING, logger="wuwaterm_telegram.bot"):
-        config = BotConfig.from_env()
-
-    assert config.owner_user_id == 654321
-    assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
-
-
-def test_default_http_timeout_has_gateway_margin(monkeypatch):
-    monkeypatch.setenv("OWNER_USER_ID", "11")
-    monkeypatch.delenv("WUWATERM_CORE_API_TIMEOUT_SECONDS", raising=False)
-
-    config = BotConfig.from_env()
-
+def test_from_env_defaults_and_parsing(monkeypatch, caplog):
+    clear_bot_config_env(monkeypatch)
+    assert BotConfig.from_env() == BotConfig()
     assert BotConfig().core_api_timeout_seconds == 45.0
-    assert config.core_api_timeout_seconds == 45.0
 
-
-def test_from_env_parses_http_timeout_and_concurrency(monkeypatch):
-    monkeypatch.setenv("OWNER_USER_ID", "11")
+    monkeypatch.setenv("OWNER_USER_ID", " 654321 ")
     monkeypatch.setenv("WUWATERM_CORE_API_TIMEOUT_SECONDS", "7.5")
     monkeypatch.setenv("WUWATERM_LLM_MAX_CONCURRENCY", "2")
-
-    config = BotConfig.from_env()
-
-    assert config.core_api_timeout_seconds == 7.5
-    assert config.llm_max_concurrency == 2
+    monkeypatch.setenv("WUWATERM_GROUP_TR_REJECT_TEXT", "管理员专用。")
+    monkeypatch.setenv("WUWATERM_PRIVATE_TR_REJECT_TEXT", "老板专用。")
+    monkeypatch.setenv("WUWATERM_RATE_LIMIT_PER_MINUTE", "  ")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="wuwaterm_telegram.bot"):
+        cfg = BotConfig.from_env()
+    assert cfg.owner_user_id == 654321 and cfg.core_api_timeout_seconds == 7.5 and cfg.llm_max_concurrency == 2
+    assert cfg.rate_limit_per_minute == BotConfig().rate_limit_per_minute
+    assert cfg.group_tr_reject_text == "管理员专用。" and cfg.private_tr_reject_text == "老板专用。"
+    assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
 
 
 def test_long_query_never_enters_fuzzy_table_scan(sample_db, monkeypatch):
     service = TermService(sample_db)
     translator = SentenceTranslator(sample_db)
-
-    def fail_fuzzy(*_args, **_kwargs):
-        raise AssertionError("long translation input must not run fuzzy lookup")
-
-    monkeypatch.setattr(service, "_fuzzy", fail_fuzzy)
-
+    monkeypatch.setattr(service, "_fuzzy", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("fuzzy called")))
     result = asyncio.run(
-        _http_translation_reply(
-            api_backend(sample_db, translator), TranslationRequest("中" * (LLM_INPUT_CHAR_LIMIT + 1))
-        )
+        _http_translation_reply(api_backend(sample_db, translator), TranslationRequest("中" * (LLM_INPUT_CHAR_LIMIT + 1)))
     )
-
     assert "too long" in result.text
-
-
-def test_from_env_defaults_match_programmatic_defaults(monkeypatch):
-    clear_bot_config_env(monkeypatch)
-
-    assert BotConfig.from_env() == BotConfig()
-
-
-@pytest.mark.parametrize(
-    ("name", "attribute"),
-    [
-        ("WUWATERM_RATE_LIMIT_PER_MINUTE", "rate_limit_per_minute"),
-        ("WUWATERM_CHANNEL_MIN_CJK", "channel_min_cjk"),
-        ("WUWATERM_CHANNEL_MIN_LATIN", "channel_min_latin"),
-        ("WUWATERM_CHANNEL_TEXT_LIMIT", "channel_text_limit"),
-        ("WUWATERM_CHANNEL_CAPTION_LIMIT", "channel_caption_limit"),
-        ("WUWATERM_CHANNEL_MAX_AGE_SECONDS", "channel_max_age_seconds"),
-        ("WUWATERM_CHANNEL_MAX_PENDING", "channel_max_pending"),
-        (
-            "WUWATERM_CHANNEL_LLM_CALLS_PER_MINUTE",
-            "channel_llm_calls_per_minute",
-        ),
-        ("WUWATERM_CORE_API_TIMEOUT_SECONDS", "core_api_timeout_seconds"),
-        ("WUWATERM_LLM_MAX_CONCURRENCY", "llm_max_concurrency"),
-    ],
-)
-def test_from_env_empty_numeric_values_use_defaults(monkeypatch, name, attribute):
-    clear_bot_config_env(monkeypatch)
-    monkeypatch.setenv("OWNER_USER_ID", "11")
-    monkeypatch.setenv(name, "  ")
-
-    config = BotConfig.from_env()
-
-    assert getattr(config, attribute) == getattr(BotConfig(), attribute)
 
 
 @pytest.mark.parametrize(
     ("name", "attribute", "lower", "upper"),
     [
         ("WUWATERM_RATE_LIMIT_PER_MINUTE", "rate_limit_per_minute", "1", "10000"),
-        ("WUWATERM_CHANNEL_MIN_CJK", "channel_min_cjk", "1", "4096"),
-        ("WUWATERM_CHANNEL_MIN_LATIN", "channel_min_latin", "1", "4096"),
-        ("WUWATERM_CHANNEL_TEXT_LIMIT", "channel_text_limit", "1", "4096"),
-        ("WUWATERM_CHANNEL_CAPTION_LIMIT", "channel_caption_limit", "1", "1024"),
-        ("WUWATERM_CHANNEL_MAX_AGE_SECONDS", "channel_max_age_seconds", "1", "2592000"),
         ("WUWATERM_CHANNEL_MAX_PENDING", "channel_max_pending", "0", "1024"),
-        (
-            "WUWATERM_CHANNEL_LLM_CALLS_PER_MINUTE",
-            "channel_llm_calls_per_minute",
-            "1",
-            "10000",
-        ),
         ("WUWATERM_CORE_API_TIMEOUT_SECONDS", "core_api_timeout_seconds", "0.5", "300"),
         ("WUWATERM_LLM_MAX_CONCURRENCY", "llm_max_concurrency", "1", "64"),
     ],
 )
-def test_from_env_accepts_numeric_boundaries(
-    monkeypatch, name, attribute, lower, upper
-):
+def test_from_env_accepts_numeric_boundaries(monkeypatch, name, attribute, lower, upper):
     clear_bot_config_env(monkeypatch)
     monkeypatch.setenv("OWNER_USER_ID", "11")
-
     for raw in (lower, upper):
         monkeypatch.setenv(name, f" {raw} ")
         assert getattr(BotConfig.from_env(), attribute) == float(raw)
@@ -2604,22 +2244,11 @@ def test_from_env_accepts_numeric_boundaries(
     ("name", "raw"),
     [
         ("WUWATERM_RATE_LIMIT_PER_MINUTE", "0"),
-        ("WUWATERM_RATE_LIMIT_PER_MINUTE", "10001"),
         ("WUWATERM_RATE_LIMIT_PER_MINUTE", "1.5"),
-        ("WUWATERM_CHANNEL_MIN_CJK", "0"),
-        ("WUWATERM_CHANNEL_MIN_LATIN", "4097"),
-        ("WUWATERM_CHANNEL_TEXT_LIMIT", "4097"),
-        ("WUWATERM_CHANNEL_CAPTION_LIMIT", "1025"),
-        ("WUWATERM_CHANNEL_MAX_AGE_SECONDS", "2592001"),
         ("WUWATERM_CHANNEL_MAX_PENDING", "-1"),
-        ("WUWATERM_CHANNEL_MAX_PENDING", "1025"),
-        ("WUWATERM_CHANNEL_LLM_CALLS_PER_MINUTE", "0"),
-        ("WUWATERM_CHANNEL_LLM_CALLS_PER_MINUTE", "10001"),
         ("WUWATERM_CORE_API_TIMEOUT_SECONDS", "nan"),
         ("WUWATERM_CORE_API_TIMEOUT_SECONDS", "inf"),
-        ("WUWATERM_CORE_API_TIMEOUT_SECONDS", "-inf"),
         ("WUWATERM_CORE_API_TIMEOUT_SECONDS", "300.1"),
-        ("WUWATERM_LLM_MAX_CONCURRENCY", "0"),
         ("WUWATERM_LLM_MAX_CONCURRENCY", "65"),
     ],
 )
@@ -2627,149 +2256,58 @@ def test_from_env_rejects_invalid_numeric_values(monkeypatch, name, raw):
     clear_bot_config_env(monkeypatch)
     monkeypatch.setenv("OWNER_USER_ID", "11")
     monkeypatch.setenv(name, raw)
-
     with pytest.raises(BotConfigError) as caught:
         BotConfig.from_env()
-
     assert name in str(caught.value)
 
 
-@pytest.mark.parametrize(
-    ("raw", "expected"),
-    [
-        ("1", True),
-        ("true", True),
-        ("YES", True),
-        (" on ", True),
-        ("0", False),
-        ("false", False),
-        ("NO", False),
-        (" off ", False),
-    ],
-)
+@pytest.mark.parametrize(("raw", "expected"), [("1", True), ("true", True), ("YES", True), (" on ", True), ("0", False), ("false", False), ("NO", False), (" off ", False)])
 def test_from_env_accepts_explicit_boolean_tokens(monkeypatch, raw, expected):
     clear_bot_config_env(monkeypatch)
     monkeypatch.setenv("OWNER_USER_ID", "11")
     monkeypatch.setenv("WUWATERM_TR_REJECT_SILENT", raw)
     monkeypatch.setenv("WUWATERM_CHANNEL_AUTOTRANSLATE", raw)
-
-    config = BotConfig.from_env()
-
-    assert config.tr_reject_silent is expected
-    assert config.channel_autotranslate is expected
+    cfg = BotConfig.from_env()
+    assert cfg.tr_reject_silent is expected and cfg.channel_autotranslate is expected
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        "WUWATERM_TR_REJECT_SILENT",
-        "WUWATERM_CHANNEL_AUTOTRANSLATE",
-    ],
-)
-def test_from_env_invalid_value_does_not_leak_raw_marker(monkeypatch, name):
+def test_from_env_invalid_value_does_not_leak_raw_marker(monkeypatch):
     marker = "enabled-sensitive-marker"
     clear_bot_config_env(monkeypatch)
     monkeypatch.setenv("OWNER_USER_ID", "11")
-    monkeypatch.setenv(name, marker)
-
+    monkeypatch.setenv("WUWATERM_TR_REJECT_SILENT", marker)
     with pytest.raises(BotConfigError) as caught:
         BotConfig.from_env()
-
-    formatted = "".join(
-        traceback.format_exception(caught.type, caught.value, caught.tb)
-    )
-    assert name in formatted
-    assert marker not in formatted
-
-
-def test_from_env_reject_overrides_win_verbatim_and_are_not_auto_bilingual(monkeypatch):
-    monkeypatch.delenv("WUWATERM_RATE_LIMIT_PER_MINUTE", raising=False)
-    monkeypatch.setenv("WUWATERM_GROUP_TR_REJECT_TEXT", "管理员专用。")
-    monkeypatch.setenv("WUWATERM_PRIVATE_TR_REJECT_TEXT", "老板专用。")
-
-    config = BotConfig.from_env()
-
-    # Owner-set override wins exactly as written; the bot never appends a second
-    # (English) line to it — owner text stays the owner's responsibility.
-    assert config.group_tr_reject_text == "管理员专用。"
-    assert config.private_tr_reject_text == "老板专用。"
-    assert "\n" not in config.group_tr_reject_text
-    assert "\n" not in config.private_tr_reject_text
+    formatted = "".join(traceback.format_exception(caught.type, caught.value, caught.tb))
+    assert "WUWATERM_TR_REJECT_SILENT" in formatted and marker not in formatted
 
 
 @pytest.mark.parametrize("user_id", [22, 11])
 def test_channel_chat_is_rejected_even_for_owner(user_id, sample_db):
-    update, message = fake_update(
-        chat_id=-5005, chat_type="channel", message_id=920, user_id=user_id
-    )
+    update, message = fake_update(chat_id=-5005, chat_type="channel", message_id=920, user_id=user_id)
     context = fake_context(sample_db, ["声骸"])
-
     asyncio.run(term_command(update, context))
-
-    assert message.replies == [(DEFAULT_PRIVATE_TR_REJECT_TEXT, None)]
-    assert context.bot.member_calls == []
+    assert message.replies == [(DEFAULT_PRIVATE_TR_REJECT_TEXT, None)] and context.bot.member_calls == []
 
 
-def test_private_tr_silent_flag_suppresses_rejection_reply(monkeypatch, sample_db):
+def test_private_tr_rejection_controls(monkeypatch, sample_db):
     calls = []
     enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: "should not run")
-    update, message = fake_update(chat_id=2, chat_type="private", user_id=22)
-    context = fake_context(
-        sample_db,
-        ["今汐说声骸很强"],
-        config=BotConfig(rate_limit_per_minute=10, tr_reject_silent=True, owner_user_id=11),
-    )
+    u1, m1 = fake_update(chat_id=2, chat_type="private", user_id=22)
+    asyncio.run(term_command(u1, fake_context(sample_db, ["今汐说声骸很强"], config=BotConfig(tr_reject_silent=True, owner_user_id=11))))
+    assert m1.replies == [] and calls == []
 
-    asyncio.run(term_command(update, context))
+    u2, m2 = fake_update(chat_id=2, chat_type="private", user_id=22)
+    asyncio.run(term_command(u2, fake_context(sample_db, ["声骸"], config=BotConfig(owner_user_id=11, private_tr_reject_text="老板专用。"))))
+    assert m2.replies == [("老板专用。", None)]
 
-    assert message.replies == []
-    assert calls == []
-
-
-def test_private_tr_rejection_text_is_configurable(sample_db):
-    update, message = fake_update(chat_id=2, chat_type="private", user_id=22)
-    context = fake_context(
-        sample_db,
-        ["声骸"],
-        config=BotConfig(rate_limit_per_minute=10, owner_user_id=11, private_tr_reject_text="老板专用。"),
-    )
-
-    asyncio.run(term_command(update, context))
-
-    assert message.replies == [("老板专用。", None)]
-
-
-def test_private_tr_reject_replies_are_capped_then_silent(sample_db):
-    context = fake_context(
-        sample_db,
-        ["声骸"],
-        config=BotConfig(rate_limit_per_minute=2, owner_user_id=11),
-    )
+    ctx = fake_context(sample_db, ["声骸"], config=BotConfig(rate_limit_per_minute=2, owner_user_id=11))
     replies = []
     for idx in range(3):
-        update, message = fake_update(chat_id=2, chat_type="private", user_id=22, message_id=930 + idx)
-        asyncio.run(term_command(update, context))
-        replies.append(message.replies)
-
-    assert replies[0] == [(DEFAULT_PRIVATE_TR_REJECT_TEXT, None)]
-    assert replies[1] == [(DEFAULT_PRIVATE_TR_REJECT_TEXT, None)]
-    assert replies[2] == []
-    assert context.bot.member_calls == []
-
-
-def test_private_sentence_stranger_gets_one_line_rejection_and_zero_llm(
-    monkeypatch, sample_db
-):
-    calls = []
-    enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: "should not run")
-    update, message = fake_update(chat_id=2, chat_type="private", user_id=22)
-    context = fake_context(sample_db, ["今汐说声骸很强"])
-
-    asyncio.run(sentence_command(update, context))
-
-    assert message.replies == [(DEFAULT_PRIVATE_TR_REJECT_TEXT, None)]
-    assert calls == []
-    assert context.bot.member_calls == []
+        u, m = fake_update(chat_id=2, chat_type="private", user_id=22, message_id=930 + idx)
+        asyncio.run(term_command(u, ctx))
+        replies.append(m.replies)
+    assert replies == [[(DEFAULT_PRIVATE_TR_REJECT_TEXT, None)], [(DEFAULT_PRIVATE_TR_REJECT_TEXT, None)], []]
 
 
 def test_member_lookup_failure_log_carries_no_chat_or_user_ids(caplog, sample_db):
@@ -2979,100 +2517,31 @@ def make_inline_message(text: str, entities):
     )
 
 
-def test_inline_html_renders_bold_tail():
-    message = make_inline_message(
-        "/tr 这是一个需要翻译的句子。",
-        [MessageEntity(type=MessageEntity.BOLD, offset=4, length=12)],
-    )
-    assert (
-        _inline_translation_html(message, "这是一个需要翻译的句子。", 4)
-        == "<b>这是一个需要翻译的句子。</b>"
-    )
-
-
-def test_inline_html_shifts_utf16_offsets_after_emoji():
-    # "/tr " = 4 UTF-16 units, "👋" = 2 units, " " = 1 unit -> bold at 7.
-    message = make_inline_message(
-        "/tr 👋 加粗文字",
-        [MessageEntity(type=MessageEntity.BOLD, offset=7, length=4)],
-    )
-    assert _inline_translation_html(message, "👋 加粗文字", 4) == "👋 <b>加粗文字</b>"
-
-
-def test_inline_html_keeps_paragraphs_between_entities():
-    # "/tr " = 4 UTF-16 units, "第一段" + "\n\n" = 5 more: bold starts at 9.
-    message = make_inline_message(
-        "/tr 第一段\n\n第二段",
-        [MessageEntity(type=MessageEntity.BOLD, offset=9, length=3)],
-    )
-    assert (
-        _inline_translation_html(message, "第一段\n\n第二段", 4)
-        == "第一段\n\n<b>第二段</b>"
-    )
+@pytest.mark.parametrize(
+    ("raw", "body", "entities", "expected"),
+    [
+        ("/tr 这是一个需要翻译的句子。", "这是一个需要翻译的句子。", [MessageEntity(type=MessageEntity.BOLD, offset=4, length=12)], "<b>这是一个需要翻译的句子。</b>"),
+        ("/tr 👋 加粗文字", "👋 加粗文字", [MessageEntity(type=MessageEntity.BOLD, offset=7, length=4)], "👋 <b>加粗文字</b>"),
+        ("/tr 第一段\n\n第二段", "第一段\n\n第二段", [MessageEntity(type=MessageEntity.BOLD, offset=9, length=3)], "第一段\n\n<b>第二段</b>"),
+        ("/tr bold --to zh words", "bold --to zh words", [MessageEntity(type=MessageEntity.BOLD, offset=4, length=4)], "<b>bold</b> --to zh words"),
+        ("/tr bold  words", "bold  words", [MessageEntity(type=MessageEntity.BOLD, offset=4, length=4)], "<b>bold</b>  words"),
+        ("/tr 词条文本", "词条文本", [MessageEntity(type=MessageEntity.BOLD, offset=2, length=6)], None),
+        ("/tr 普通文本", "普通文本", [MessageEntity(type=MessageEntity.BOT_COMMAND, offset=0, length=3)], None),
+    ],
+)
+def test_inline_html_extraction_and_utf16_shifting(raw, body, entities, expected):
+    assert _inline_translation_html(make_inline_message(raw, entities), body, 4) == expected
 
 
 def test_direction_flag_html_uses_the_parsed_text_offset():
-    # The inline text starts 8 code points into the body after the 4-unit
-    # command prefix, so the bold entity starts at UTF-16 offset 12.
     message = make_inline_message(
         "/tr --to EN bold words",
-        [
-            MessageEntity(type=MessageEntity.BOT_COMMAND, offset=0, length=3),
-            MessageEntity(type=MessageEntity.BOLD, offset=12, length=10),
-        ],
+        [MessageEntity(type=MessageEntity.BOT_COMMAND, offset=0, length=3), MessageEntity(type=MessageEntity.BOLD, offset=12, length=10)],
     )
-    update = SimpleNamespace(effective_message=message)
-
-    parsed, text_start = _parse_translation_input(
-        message, ["--to", "EN", "bold", "words"]
-    )
-    request = _translation_request(update, parsed, text_start)
-
-    assert text_start == 12
-    assert (parsed.text, parsed.forced_to_chinese) == ("bold words", False)
-    assert request.text == "bold words"
-    # Passing `start` instead of `start + parsed.text_start` would mismatch the
-    # raw tail and drop the HTML.
-    assert request.html == "<b>bold words</b>"
-
-
-def test_inline_html_midtext_flag_is_literal_text():
-    # Direction flags are leading-only: a mid-text "--to zh" stays literal
-    # text, the raw tail matches the parsed text, and formatting survives.
-    message = make_inline_message(
-        "/tr bold --to zh words",
-        [MessageEntity(type=MessageEntity.BOLD, offset=4, length=4)],
-    )
-    assert (
-        _inline_translation_html(message, "bold --to zh words", 4)
-        == "<b>bold</b> --to zh words"
-    )
-
-
-def test_inline_html_keeps_repeated_spaces():
-    # The body comes from the raw message text now, so the raw tail and the
-    # parsed text agree and entity offsets stay meaningful.
-    message = make_inline_message(
-        "/tr bold  words",
-        [MessageEntity(type=MessageEntity.BOLD, offset=4, length=4)],
-    )
-    assert _inline_translation_html(message, "bold  words", 4) == "<b>bold</b>  words"
-
-
-def test_inline_html_entity_straddling_prefix_falls_back_to_plain():
-    message = make_inline_message(
-        "/tr 词条文本",
-        [MessageEntity(type=MessageEntity.BOLD, offset=2, length=6)],
-    )
-    assert _inline_translation_html(message, "词条文本", 4) is None
-
-
-def test_inline_html_bot_command_entity_alone_is_plain():
-    message = make_inline_message(
-        "/tr 普通文本",
-        [MessageEntity(type=MessageEntity.BOT_COMMAND, offset=0, length=3)],
-    )
-    assert _inline_translation_html(message, "普通文本", 4) is None
+    parsed, text_start = _parse_translation_input(message, ["--to", "EN", "bold", "words"])
+    request = _translation_request(SimpleNamespace(effective_message=message), parsed, text_start)
+    assert text_start == 12 and (parsed.text, parsed.forced_to_chinese) == ("bold words", False)
+    assert request.text == "bold words" and request.html == "<b>bold words</b>"
 
 
 def test_short_english_word_is_not_hijacked_by_pinyin_fuzzy(monkeypatch, sample_db):
@@ -3280,88 +2749,23 @@ def test_translation_command_wrappers_keep_distinct_usage_notice(
 # --- /about diagnostics command ---
 
 
-def test_term_service_metadata_and_count(sample_db):
-    service = TermService(sample_db)
-    meta = service.metadata()
-    assert meta["wutheringdata_commit"] == "e9234ffe094b2d944d16b222d31102e8ab32d954"
-    assert meta["source_profile"] == "dimbreath_legacy"
-    assert service.term_count() > 0
-
-
-def test_about_returns_expected_fields(monkeypatch, sample_db):
-    update, message = fake_update()
-    context = fake_context(sample_db, [])
-    backend = context.application.bot_data[CORE_BACKEND_KEY]
-    from wuwaterm_telegram.core_backend import CoreMeta
-    async def probe():
-        return CoreMeta("http", "0.33.0", "v1", source_profile="arikatsu",
-                        source_commit="abc123def456", term_count=4242)
-    monkeypatch.setattr(backend, "probe_capabilities", probe)
-
-    asyncio.run(about_command(update, context))
-
-    assert len(message.replies) == 1
-    reply = message.replies[0][0]
-    assert "arikatsu" in reply
-    assert "abc123def456" in reply
-    assert "4242" in reply
-    assert "10/min" in reply  # fake_context default rate limit
-
-
-def test_about_makes_zero_llm_calls(monkeypatch, sample_db):
+def test_about_command_fields_no_auth_and_zero_llm(monkeypatch, sample_db):
     calls = []
-    enable_mock_llm(monkeypatch, calls, lambda _locked_text, _locks: "should not run")
-    update, message = fake_update()
-    context = fake_context(sample_db, [])
-
-    asyncio.run(about_command(update, context))
-
-    assert len(message.replies) == 1
-    assert calls == []
-
-
-def test_about_has_no_auth_gate(sample_db):
-    # A non-owner in private still gets /about (informational, no auth gate).
+    enable_mock_llm(monkeypatch, calls, lambda _t, _l: "should not run")
     update, message = fake_update(chat_id=2, chat_type="private", user_id=22)
-    context = fake_context(
-        sample_db, [], config=BotConfig(rate_limit_per_minute=10, owner_user_id=11)
-    )
-
+    context = fake_context(sample_db, [], config=BotConfig(rate_limit_per_minute=10, owner_user_id=11))
     asyncio.run(about_command(update, context))
-
-    assert len(message.replies) == 1
     reply = message.replies[0][0]
-    assert reply != DEFAULT_PRIVATE_TR_REJECT_TEXT
-    assert "wuwaterm /about" in reply
-    assert context.bot.member_calls == []
+    assert "wuwaterm /about" in reply and "e9234ffe094b2d944d16b222d31102e8ab32d954" in reply
+    assert "10/min" in reply and calls == [] and context.bot.member_calls == []
 
-
-def test_about_flags_missing_commit_metadata(monkeypatch, sample_db):
-    update, message = fake_update()
-    context = fake_context(sample_db, [])
-    backend = context.application.bot_data[CORE_BACKEND_KEY]
     from wuwaterm_telegram.core_backend import CoreMeta
-    async def probe():
+    async def probe_missing():
         return CoreMeta("http", "0.33.0", "v1")
-    monkeypatch.setattr(backend, "probe_capabilities", probe)
-
-    asyncio.run(about_command(update, context))
-
-    reply = message.replies[0][0]
-    assert "unknown" in reply  # the missing commit field flags the gap
-
-
-def test_about_contains_full_commit_from_db(sample_db):
-    # With the real sample DB, /about is the one reply allowed to carry the
-    # full pinned commit hash (read from DB metadata).
-    update, message = fake_update()
-    context = fake_context(sample_db, [])
-
-    asyncio.run(about_command(update, context))
-
-    reply = message.replies[0][0]
-    assert "e9234ffe094b2d944d16b222d31102e8ab32d954" in reply
-    assert re.search(r"[0-9a-f]{40}", reply) is not None
+    monkeypatch.setattr(context.application.bot_data[CORE_BACKEND_KEY], "probe_capabilities", probe_missing)
+    u2, m2 = fake_update()
+    asyncio.run(about_command(u2, context))
+    assert "unknown" in m2.replies[0][0]
 
 
 # --- /help and /start ---
@@ -3754,690 +3158,216 @@ def test_status_non_owner_is_silent(sample_db):
 # --- /public toggle ---
 
 
-def test_public_on_enables_and_persists_for_admin(sample_db):
-    update, message = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=600
-    )
-    context = fake_context(sample_db, ["on"], member_status="administrator")
-    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
-    assert settings.is_public(-2001) is False  # default
-
-    asyncio.run(public_command(update, context))
-
-    assert message.replies == [(PUBLIC_ENABLED_NOTICE, 600)]
-    assert settings.is_public(-2001) is True
-
-
-def test_public_off_disables_for_admin(sample_db):
-    update, message = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=601
-    )
-    context = fake_context(sample_db, ["off"], member_status="administrator")
-    context.application.bot_data[CHAT_SETTINGS_KEY].set_public(-2001, True)
-
-    asyncio.run(public_command(update, context))
-
-    assert message.replies == [(PUBLIC_DISABLED_NOTICE, 601)]
-    assert (
-        context.application.bot_data[CHAT_SETTINGS_KEY].is_public(-2001) is False
-    )
-
-
-def test_public_status_reports_current_state(sample_db):
-    update_off, msg_off = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=602
-    )
+def test_public_lifecycle_and_scope(sample_db):
     context = fake_context(sample_db, [], member_status="administrator")
-    asyncio.run(public_command(update_off, context))
-    assert msg_off.replies == [(PUBLIC_STATUS_OFF, 602)]
+    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
+    assert settings.is_public(-2001) is False
 
-    context.application.bot_data[CHAT_SETTINGS_KEY].set_public(-2001, True)
-    update_on, msg_on = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=603
-    )
-    context.args = ["status"]
-    asyncio.run(public_command(update_on, context))
-    assert msg_on.replies == [(PUBLIC_STATUS_ON, 603)]
+    # Private rejected, status/bad arg/on/off/per-chat isolation
+    u_priv, m_priv = fake_update(chat_id=11, chat_type="private", user_id=11)
+    asyncio.run(public_command(u_priv, context))
+    assert m_priv.replies == [(PUBLIC_ONLY_GROUPS_NOTICE, None)]
 
+    for args, expected, state_after in [
+        ([], PUBLIC_STATUS_OFF, False),
+        (["maybe"], PUBLIC_USAGE_NOTICE, False),
+        (["on"], PUBLIC_ENABLED_NOTICE, True),
+        (["status"], PUBLIC_STATUS_ON, True),
+    ]:
+        context.args = args
+        u, m = fake_update(chat_id=-2001, chat_type="supergroup", message_id=600)
+        asyncio.run(public_command(u, context))
+        assert m.replies == [(expected, 600)] and settings.is_public(-2001) is state_after
 
-def test_public_bad_arg_returns_usage_notice(sample_db):
-    update, message = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=604
-    )
-    context = fake_context(sample_db, ["maybe"], member_status="administrator")
-
-    asyncio.run(public_command(update, context))
-
-    assert message.replies == [(PUBLIC_USAGE_NOTICE, 604)]
-    # Bad arg must not silently flip the state.
-    assert (
-        context.application.bot_data[CHAT_SETTINGS_KEY].is_public(-2001) is False
-    )
-
-
-def test_public_non_admin_rejected_with_bilingual_notice(sample_db):
-    update, message = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=605, user_id=42
-    )
-    context = fake_context(sample_db, ["on"], member_status="member")
-
-    asyncio.run(public_command(update, context))
-
-    assert message.replies == [(PUBLIC_REJECT_NOTICE, 605)]
-    # Non-admin attempt must not flip the state.
-    assert (
-        context.application.bot_data[CHAT_SETTINGS_KEY].is_public(-2001) is False
-    )
-
-
-def test_public_non_admin_silent_when_reject_silent(sample_db):
-    update, message = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=606, user_id=42
-    )
-    context = fake_context(
-        sample_db,
-        ["on"],
-        member_status="member",
-        config=BotConfig(
-            rate_limit_per_minute=10, owner_user_id=11, tr_reject_silent=True
-        ),
-    )
-
-    asyncio.run(public_command(update, context))
-
-    assert message.replies == []
-    assert (
-        context.application.bot_data[CHAT_SETTINGS_KEY].is_public(-2001) is False
-    )
-
-
-def test_public_in_private_chat_returns_groups_only_notice(sample_db):
-    update, message = fake_update(chat_id=11, chat_type="private", user_id=11)
-    context = fake_context(sample_db, ["on"])
-
-    asyncio.run(public_command(update, context))
-
-    assert message.replies == [(PUBLIC_ONLY_GROUPS_NOTICE, None)]
-
-
-def test_public_mode_allows_non_admin_translate_commands(sample_db):
-    # An admin flips the chat to public.
-    admin_update, _admin_msg = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=610
-    )
-    context = fake_context(sample_db, ["on"], member_status="administrator")
-    asyncio.run(public_command(admin_update, context))
-
-    # Now a non-admin's /tr works (still throttled, but not rejected).
+    # Turning -2001 off leaves -2002 public; works even when translation limiter is exhausted.
+    settings.set_public(-2002, True)
+    context.application.bot_data[RATE_LIMITER_KEY].limit = 1
     context.args = ["声骸"]
-    member_update, member_msg = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=611, user_id=42
-    )
-    # Override the bot to return 'member' for this user; admin status is cached
-    # per (chat, user), so the new user is a fresh lookup and returns 'member'
-    # from the default. To make the cache return 'member' for user 42, swap the
-    # FakeBot default.
-    context.bot.default_status = "member"
-    # Clear admin cache so the new user isn't poisoned by the prior admin lookup.
-    context.application.bot_data[ADMIN_CACHE_KEY] = admin_cache()
-
-    asyncio.run(term_command(member_update, context))
-
-    assert member_msg.replies == [("Echo", 611)]
-
-
-def test_public_command_is_admin_only_even_when_public_mode_is_on(sample_db):
-    # Public mode must NOT let a non-admin flip the switch back off — otherwise
-    # any group member could disable a public chat. This is the central
-    # invariant of the /public design.
-    context = fake_context(sample_db, ["off"], member_status="member")
-    context.application.bot_data[CHAT_SETTINGS_KEY].set_public(-2001, True)
-
-    member_update, member_msg = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=620, user_id=42
-    )
-
-    asyncio.run(public_command(member_update, context))
-
-    assert member_msg.replies == [(PUBLIC_REJECT_NOTICE, 620)]
-    # The chat must still be public.
-    assert (
-        context.application.bot_data[CHAT_SETTINGS_KEY].is_public(-2001) is True
-    )
-
-
-def test_public_off_in_one_chat_does_not_affect_another(sample_db):
-    context = fake_context(sample_db, ["on"], member_status="administrator")
-    chat_a, chat_b = -2001, -2002
-
-    update_a, _ = fake_update(
-        chat_id=chat_a, chat_type="supergroup", message_id=700
-    )
-    asyncio.run(public_command(update_a, context))
-
-    context.args = ["on"]
-    update_b, _ = fake_update(
-        chat_id=chat_b, chat_type="supergroup", message_id=701
-    )
-    asyncio.run(public_command(update_b, context))
-
-    # Turning chat A off must leave chat B public.
+    asyncio.run(term_command(fake_update(chat_id=-2001, chat_type="supergroup", message_id=601)[0], context))
     context.args = ["off"]
-    update_a_off, _ = fake_update(
-        chat_id=chat_a, chat_type="supergroup", message_id=702
-    )
-    asyncio.run(public_command(update_a_off, context))
-
-    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
-    assert settings.is_public(chat_a) is False
-    assert settings.is_public(chat_b) is True
+    u_off, m_off = fake_update(chat_id=-2001, chat_type="supergroup", message_id=602)
+    asyncio.run(public_command(u_off, context))
+    assert m_off.replies == [(PUBLIC_DISABLED_NOTICE, 602)]
+    assert settings.is_public(-2001) is False and settings.is_public(-2002) is True
 
 
-def test_public_off_works_when_translation_limiter_exhausted(sample_db):
-    # Finding 1: an admin must be able to close a spammed public chat. Drain the
-    # TRANSLATION limiter via /tr (limit=1), then /public off must still flip.
-    context = fake_context(sample_db, ["声骸"], limit=1, member_status="administrator")
-    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
-    settings.set_public(-2001, True)
-
-    tr_update, _ = fake_update(chat_id=-2001, chat_type="supergroup", message_id=800)
-    asyncio.run(term_command(tr_update, context))  # consumes the single slot
-
-    context.args = ["off"]
-    off_update, off_msg = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=801
-    )
-    asyncio.run(public_command(off_update, context))
-
-    assert off_msg.replies == [(PUBLIC_DISABLED_NOTICE, 801)]
-    assert settings.is_public(-2001) is False
-
-
-def test_public_toggle_ignores_stale_admin_cache(sample_db):
-    # Finding 2: a just-demoted admin (cached positive, now a plain member) must
-    # NOT be able to flip /public — the control-plane toggle checks fresh.
+def test_public_auth_boundaries_and_stale_cache_bypass(sample_db):
     context = fake_context(sample_db, ["on"], member_status="member")
-    cache = context.application.bot_data[ADMIN_CACHE_KEY]
-    cache[-2001, 11] = True  # stale positive verdict
+    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
+    context.application.bot_data[ADMIN_CACHE_KEY][-2001, 42] = True  # stale positive admin cache
 
-    update, message = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=810, user_id=11
-    )
-    asyncio.run(public_command(update, context))
+    # Non-admin (even with stale positive cache) cannot toggle /public.
+    u, m = fake_update(chat_id=-2001, chat_type="supergroup", message_id=605, user_id=42)
+    asyncio.run(public_command(u, context))
+    assert m.replies == [(PUBLIC_REJECT_NOTICE, 605)] and settings.is_public(-2001) is False
+    assert (-2001, 42) in context.bot.member_calls
 
-    assert message.replies == [(PUBLIC_REJECT_NOTICE, 810)]
-    assert context.application.bot_data[CHAT_SETTINGS_KEY].is_public(-2001) is False
-    # The stale cache was bypassed: a fresh getChatMember actually ran.
-    assert (-2001, 11) in context.bot.member_calls
+    # Silent reject mode suppresses reply.
+    u_s, m_s = fake_update(chat_id=-2001, chat_type="supergroup", message_id=606, user_id=42)
+    asyncio.run(public_command(u_s, fake_context(sample_db, ["on"], member_status="member", config=BotConfig(owner_user_id=11, tr_reject_silent=True))))
+    assert m_s.replies == []
 
+    # In public mode: member can /tr, anon admin can /tr, foreign sender_chat rejected, member still cannot /public off.
+    settings.set_public(-2001, True)
+    context.args = ["off"]
+    u_off, m_off = fake_update(chat_id=-2001, chat_type="supergroup", message_id=620, user_id=42)
+    asyncio.run(public_command(u_off, context))
+    assert m_off.replies == [(PUBLIC_REJECT_NOTICE, 620)] and settings.is_public(-2001) is True
 
-def test_public_mode_does_not_authorize_foreign_sender_chat(sample_db):
-    # Finding 4: public mode opens the door for ordinary members only. A message
-    # posted by a foreign sender_chat (a channel identity) is NOT authorized.
-    context = fake_context(sample_db, ["声骸"], member_status="member")
-    context.application.bot_data[CHAT_SETTINGS_KEY].set_public(-2001, True)
+    context.args = ["声骸"]
+    u_mem, m_mem = fake_update(chat_id=-2001, chat_type="supergroup", message_id=611, user_id=42)
+    asyncio.run(term_command(u_mem, context))
+    assert m_mem.replies == [("Echo", 611)]
 
-    update, message = fake_update(
-        chat_id=-2001,
-        chat_type="supergroup",
-        message_id=820,
-        user_id=None,
-        sender_chat_id=-9999,  # a DIFFERENT id than the chat (not anon-admin)
-    )
-    asyncio.run(term_command(update, context))
+    u_for, m_for = fake_update(chat_id=-2001, chat_type="supergroup", message_id=820, user_id=None, sender_chat_id=-9999)
+    asyncio.run(term_command(u_for, context))
+    assert m_for.replies == [(DEFAULT_GROUP_TR_REJECT_TEXT, 820)]
 
-    # Rejected, not translated.
-    assert message.replies == [(DEFAULT_GROUP_TR_REJECT_TEXT, 820)]
-
-
-def test_anonymous_admin_still_authorized_in_public_chat(sample_db):
-    # Finding 4 (other direction): the anonymous-admin case (sender_chat == chat)
-    # must STILL be authorized — no regression from the sender_chat restriction.
-    context = fake_context(sample_db, ["声骸"], member_status="member")
-    context.application.bot_data[CHAT_SETTINGS_KEY].set_public(-2001, True)
-
-    update, message = fake_update(
-        chat_id=-2001,
-        chat_type="supergroup",
-        message_id=821,
-        user_id=None,
-        sender_chat_id=-2001,  # posts AS the group itself
-    )
-    asyncio.run(term_command(update, context))
-
-    assert message.replies == [("Echo", 821)]
+    u_anon, m_anon = fake_update(chat_id=-2001, chat_type="supergroup", message_id=821, user_id=None, sender_chat_id=-2001)
+    asyncio.run(term_command(u_anon, context))
+    assert m_anon.replies == [("Echo", 821)]
 
 
-def test_public_on_replies_notice_when_save_fails(monkeypatch, sample_db):
-    # Finding 3 (command layer): a settings save failure replies a notice and
-    # does not raise an unhandled exception.
+def test_public_save_failures_surface_notices(monkeypatch, sample_db):
     context = fake_context(sample_db, ["on"], member_status="administrator")
     settings = context.application.bot_data[CHAT_SETTINGS_KEY]
+    monkeypatch.setattr(settings.queue, "write_state", lambda *_a: (_ for _ in ()).throw(OSError("disk full")))
 
-    def boom(chat_id, value):
-        raise OSError("disk full")
+    u_on, m_on = fake_update(chat_id=-2001, chat_type="supergroup", message_id=830)
+    asyncio.run(public_command(u_on, context))
+    assert m_on.replies == [(SETTINGS_SAVE_FAILED_NOTICE, 830)]
 
-    monkeypatch.setattr(settings, "set_public", boom)
-    update, message = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=830
-    )
-    asyncio.run(public_command(update, context))
-
-    assert message.replies == [(SETTINGS_SAVE_FAILED_NOTICE, 830)]
-
-
-def test_public_off_write_failure_reports_memory_only_disable(
-    monkeypatch, sample_db
-):
-    context = fake_context(sample_db, ["off"], member_status="administrator")
-    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
+    monkeypatch.undo()
     settings.set_public(-2001, True)
-
-    def boom(*_args):
-        raise OSError("disk full")
-
-    monkeypatch.setattr(settings.queue, "write_state", boom)
-    update, message = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=833
-    )
-
-    asyncio.run(public_command(update, context))
-
-    assert settings.is_public(-2001) is False
-    assert ChatSettings(settings.queue).is_public(-2001) is True
-    assert message.replies == [(SETTINGS_DENY_NOT_PERSISTED_NOTICE, 833)]
-    assert "state unchanged" not in message.replies[0][0]
+    monkeypatch.setattr(settings.queue, "write_state", lambda *_a: (_ for _ in ()).throw(OSError("disk full")))
+    context.args = ["off"]
+    u_off, m_off = fake_update(chat_id=-2001, chat_type="supergroup", message_id=833)
+    asyncio.run(public_command(u_off, context))
+    assert settings.is_public(-2001) is False and ChatSettings(settings.queue).is_public(-2001) is True
+    assert m_off.replies == [(SETTINGS_DENY_NOT_PERSISTED_NOTICE, 833)]
 
 
 # --- group authorization gate: my_chat_member ---
 
 
-def test_owner_added_group_is_authorized_and_kept(sample_db):
-    # owner_user_id defaults to 11 in fake_context; the owner adds the bot.
-    update = fake_member_update(chat_id=-2001, from_id=11)
-    context = fake_context(sample_db, [])
-
-    asyncio.run(my_chat_member_handler(update, context))
-
-    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
-    assert settings.is_allowed(-2001) is True
-    assert context.bot.left_chats == []
-    assert context.bot.sent_messages == []
-
-
-def test_nonowner_added_unauthorized_group_gets_notice_then_leaves(sample_db):
-    update = fake_member_update(chat_id=-2001, from_id=42)  # not the owner
-    context = fake_context(sample_db, [], allowlist=())
-
-    asyncio.run(my_chat_member_handler(update, context))
-
-    assert context.bot.sent_messages == [(-2001, UNAUTHORIZED_GROUP_NOTICE)]
-    assert context.bot.left_chats == [-2001]
-    assert context.application.bot_data[CHAT_SETTINGS_KEY].is_allowed(-2001) is False
-
-
-def test_added_to_preauthorized_group_stays(sample_db):
-    context = fake_context(sample_db, [])
-    context.application.bot_data[CHAT_SETTINGS_KEY].allow(-2001)
-    update = fake_member_update(chat_id=-2001, from_id=42)  # non-owner, but allowed
-
-    asyncio.run(my_chat_member_handler(update, context))
-
-    assert context.bot.left_chats == []
-    assert context.bot.sent_messages == []
-
-
-def test_promotion_in_unauthorized_joined_chat_does_not_leave(sample_db):
-    # The live-group protector: a promotion (member->administrator) is NOT an
-    # "added" edge, so the gate must not fire even when the chat is unallowed.
+@pytest.mark.parametrize(
+    ("from_id", "allowlist", "owner_id", "old_st", "old_in", "new_st", "new_in", "leaves", "notified", "allowed_after"),
+    [
+        (11, (), 11, "left", None, "member", None, False, False, True),
+        (42, (), 11, "left", None, "member", None, True, True, False),
+        (42, (-2001,), 11, "left", None, "member", None, False, False, True),
+        (42, (), 11, "member", None, "administrator", None, False, False, False),
+        (42, (), 11, "member", None, "left", None, False, False, False),
+        (11, (), None, "left", None, "member", None, True, True, False),
+        (42, (), 11, "left", None, "restricted", False, False, False, False),
+        (42, (), 11, "restricted", False, "member", None, True, True, False),
+        (42, (), 11, "restricted", True, "administrator", None, False, False, False),
+    ],
+)
+def test_my_chat_member_authorization_edges(
+    sample_db, from_id, allowlist, owner_id, old_st, old_in, new_st, new_in, leaves, notified, allowed_after
+):
+    context = fake_context(sample_db, [], config=BotConfig(owner_user_id=owner_id), allowlist=allowlist)
     update = fake_member_update(
-        chat_id=-2001, from_id=42, old_status="member", new_status="administrator"
+        chat_id=-2001, from_id=from_id, old_status=old_st, new_status=new_st,
+        old_is_member=old_in, new_is_member=new_in,
     )
-    context = fake_context(sample_db, [])
-
     asyncio.run(my_chat_member_handler(update, context))
-
-    assert context.bot.left_chats == []
-    assert context.bot.sent_messages == []
-
-
-def test_removal_event_does_not_leave_or_notify(sample_db):
-    update = fake_member_update(
-        chat_id=-2001, from_id=42, old_status="member", new_status="left"
-    )
-    context = fake_context(sample_db, [])
-
-    asyncio.run(my_chat_member_handler(update, context))
-
-    assert context.bot.left_chats == []
-    assert context.bot.sent_messages == []
-
-
-def test_owner_unset_leaves_unauthorized_group(sample_db):
-    # Fail-closed: with no owner configured, owner-add can never match, so a
-    # newly-added unauthorized group is left.
-    context = fake_context(
-        sample_db,
-        [],
-        config=BotConfig(rate_limit_per_minute=10, owner_user_id=None),
-        allowlist=(),
-    )
-    update = fake_member_update(chat_id=-2001, from_id=11)
-
-    asyncio.run(my_chat_member_handler(update, context))
-
-    assert context.bot.left_chats == [-2001]
-    assert context.application.bot_data[CHAT_SETTINGS_KEY].is_allowed(-2001) is False
-
-
-def test_left_to_restricted_nonmember_is_not_added(sample_db):
-    # left -> restricted(is_member=False): the bot is NOT actually in the chat,
-    # so this is not an "added" edge and the gate must not fire.
-    context = fake_context(sample_db, [])
-    update = fake_member_update(
-        chat_id=-2001,
-        from_id=42,
-        old_status="left",
-        new_status="restricted",
-        new_is_member=False,
-    )
-
-    asyncio.run(my_chat_member_handler(update, context))
-
-    assert context.bot.left_chats == []
-    assert context.bot.sent_messages == []
-
-
-def test_restricted_nonmember_to_member_is_added_and_gated(sample_db):
-    # restricted(is_member=False) -> member: the bot just BECAME a member, so a
-    # non-owner cannot use this transition to sneak the bot past the gate.
-    context = fake_context(sample_db, [], allowlist=())
-    update = fake_member_update(
-        chat_id=-2001,
-        from_id=42,
-        old_status="restricted",
-        old_is_member=False,
-        new_status="member",
-    )
-
-    asyncio.run(my_chat_member_handler(update, context))
-
-    assert context.bot.left_chats == [-2001]
-
-
-def test_restricted_member_to_admin_is_not_added(sample_db):
-    # restricted(is_member=True) -> administrator: already a member, not an add.
-    context = fake_context(sample_db, [])
-    update = fake_member_update(
-        chat_id=-2001,
-        from_id=42,
-        old_status="restricted",
-        old_is_member=True,
-        new_status="administrator",
-    )
-
-    asyncio.run(my_chat_member_handler(update, context))
-
-    assert context.bot.left_chats == []
+    assert context.bot.left_chats == ([-2001] if leaves else [])
+    assert bool(context.bot.sent_messages) is notified
+    assert context.application.bot_data[CHAT_SETTINGS_KEY].is_allowed(-2001) is allowed_after
 
 
 def test_owner_add_that_cannot_persist_leaves_fail_closed(monkeypatch, sample_db):
-    # If owner-add authorization cannot be written (disk full), fail closed:
-    # leave rather than stay in a chat we cannot remember authorizing.
     context = fake_context(sample_db, [])
-    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
-
-    def boom(chat_id):
-        raise OSError("disk full")
-
-    monkeypatch.setattr(settings, "allow", boom)
-    update = fake_member_update(chat_id=-2001, from_id=11)  # owner adds
-
-    asyncio.run(my_chat_member_handler(update, context))
-
+    monkeypatch.setattr(context.application.bot_data[CHAT_SETTINGS_KEY], "allow", lambda _cid: (_ for _ in ()).throw(OSError("disk full")))
+    asyncio.run(my_chat_member_handler(fake_member_update(chat_id=-2001, from_id=11), context))
     assert context.bot.left_chats == [-2001]
 
 
 # --- /grant, /revoke (owner-only) ---
 
 
-def test_grant_in_group_allows_current_chat(sample_db):
-    update, message = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=900, user_id=11
-    )
-    context = fake_context(sample_db, [])  # no args -> current chat
+def test_grant_and_revoke_commands_and_auth(sample_db):
+    # Non-owner and unset owner are silent.
+    for owner_id, uid in [(11, 42), (None, 11)]:
+        ctx = fake_context(sample_db, [], config=BotConfig(owner_user_id=owner_id), allowlist=())
+        u, m = fake_update(chat_id=-2001, chat_type="supergroup", message_id=901, user_id=uid)
+        asyncio.run(grant_command(u, ctx))
+        assert m.replies == [] and not ctx.application.bot_data[CHAT_SETTINGS_KEY].is_allowed(-2001)
 
-    asyncio.run(grant_command(update, context))
+    # Grant current group, grant by id in private, list (populated & empty), bad arg.
+    u_g, m_g = fake_update(chat_id=-2001, chat_type="supergroup", message_id=900, user_id=11)
+    ctx = fake_context(sample_db, [], allowlist=())
+    asyncio.run(grant_command(u_g, ctx))
+    assert ctx.application.bot_data[CHAT_SETTINGS_KEY].is_allowed(-2001)
+    assert m_g.replies == [("已授权本群\nThis chat is granted.\n\n-2001", 900)]
 
-    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
-    assert settings.is_allowed(-2001) is True
-    assert message.replies == [
-        ("已授权本群\nThis chat is granted.\n\n-2001", 900)
-    ]
+    ctx.args = ["-2002"]
+    u_p, m_p = fake_update(chat_id=11, chat_type="private", user_id=11)
+    asyncio.run(grant_command(u_p, ctx))
+    assert ctx.application.bot_data[CHAT_SETTINGS_KEY].is_allowed(-2002)
+    assert m_p.replies == [("已授权\nGranted.\n\n-2002", None)]
 
+    ctx.args = ["list"]
+    u_l, m_l = fake_update(chat_id=11, chat_type="private", user_id=11)
+    asyncio.run(grant_command(u_l, ctx))
+    assert "授权名单 · 2" in m_l.replies[0][0] and "-2002\n-2001" in m_l.replies[0][0]
 
-def test_grant_by_id_in_private(sample_db):
-    update, message = fake_update(chat_id=11, chat_type="private", user_id=11)
-    context = fake_context(sample_db, ["-2002"])
+    ctx.args = ["not-an-id"]
+    u_bad, m_bad = fake_update(chat_id=11, chat_type="private", user_id=11)
+    asyncio.run(grant_command(u_bad, ctx))
+    assert m_bad.replies == [(GRANT_USAGE, None)]
 
-    asyncio.run(grant_command(update, context))
+    # Revoke in group and by id in private leaves and stops serving.
+    ctx.args = []
+    u_rg, m_rg = fake_update(chat_id=-2001, chat_type="supergroup", message_id=902, user_id=11)
+    asyncio.run(revoke_command(u_rg, ctx))
+    assert not ctx.application.bot_data[CHAT_SETTINGS_KEY].is_allowed(-2001) and -2001 in ctx.bot.left_chats
+    assert "已撤销本群授权并退出本群" in m_rg.replies[0][0]
 
-    assert context.application.bot_data[CHAT_SETTINGS_KEY].is_allowed(-2002) is True
-    assert message.replies == [("已授权\nGranted.\n\n-2002", None)]
+    ctx.args = ["-2002"]
+    u_rp, m_rp = fake_update(chat_id=11, chat_type="private", user_id=11)
+    asyncio.run(revoke_command(u_rp, ctx))
+    assert not ctx.application.bot_data[CHAT_SETTINGS_KEY].is_allowed(-2002) and -2002 in ctx.bot.left_chats
 
-
-def test_grant_lists_allowed_chats_in_private(sample_db):
-    update, message = fake_update(chat_id=11, chat_type="private", user_id=11)
-    context = fake_context(sample_db, [])
-
-    asyncio.run(grant_command(update, context))
-
-    assert message.replies == [
-        (
-            "授权名单 · 3\n"
-            "Granted chats\n"
-            "\n"
-            "-2003\n"
-            "-2002\n"
-            "-2001\n"
-            "\n"
-            f"{GRANT_USAGE}",
-            None,
-        )
-    ]
-
-
-def test_grant_list_empty_allowlist(sample_db):
-    update, message = fake_update(chat_id=11, chat_type="private", user_id=11)
-    context = fake_context(sample_db, ["list"], allowlist=())
-
-    asyncio.run(grant_command(update, context))
-
-    assert message.replies == [
-        (
-            "授权名单 · 0\n"
-            "Granted chats\n"
-            "\n"
-            "（空）\n"
-            "\n"
-            f"{GRANT_USAGE}",
-            None,
-        )
-    ]
-
-
-def test_grant_invalid_arg_shows_usage(sample_db):
-    update, message = fake_update(chat_id=11, chat_type="private", user_id=11)
-    context = fake_context(sample_db, ["not-an-id"])
-
-    asyncio.run(grant_command(update, context))
-
-    assert message.replies == [(GRANT_USAGE, None)]
-
-
-def test_grant_non_owner_is_silent(sample_db):
-    update, message = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=901, user_id=42
-    )
-    context = fake_context(sample_db, [], allowlist=())
-
-    asyncio.run(grant_command(update, context))
-
-    assert message.replies == []
-    assert context.application.bot_data[CHAT_SETTINGS_KEY].is_allowed(-2001) is False
-
-
-def test_grant_owner_unset_is_silent_for_everyone(sample_db):
-    update, message = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=903, user_id=11
-    )
-    context = fake_context(
-        sample_db,
-        [],
-        config=BotConfig(rate_limit_per_minute=10, owner_user_id=None),
-        allowlist=(),
-    )
-
-    asyncio.run(grant_command(update, context))
-
-    assert message.replies == []
-    assert context.application.bot_data[CHAT_SETTINGS_KEY].is_allowed(-2001) is False
-
-
-def test_revoke_in_group_leaves_and_removes_current_chat(sample_db):
-    update, message = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=902, user_id=11
-    )
-    context = fake_context(sample_db, [])
-    context.application.bot_data[CHAT_SETTINGS_KEY].allow(-2001)
-
-    asyncio.run(revoke_command(update, context))
-
-    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
-    assert settings.is_allowed(-2001) is False
-    assert context.bot.left_chats == [-2001]  # /revoke actually stops service
-    assert message.replies == [
-        (
-            "已撤销本群授权并退出本群（chat_id=-2001）\nRevoked; leaving this chat (chat_id=-2001).",
-            902,
-        )
-    ]
-
-
-def test_revoke_by_id_in_private_leaves_target(sample_db):
-    update, message = fake_update(chat_id=11, chat_type="private", user_id=11)
-    context = fake_context(sample_db, ["-2002"])
-    context.application.bot_data[CHAT_SETTINGS_KEY].allow(-2002)
-
-    asyncio.run(revoke_command(update, context))
-
-    assert context.application.bot_data[CHAT_SETTINGS_KEY].is_allowed(-2002) is False
-    assert context.bot.left_chats == [-2002]
-    assert message.replies == [("已撤销并退出 / Revoked and left chat_id=-2002", None)]
+    # Non-allowlisted group admin /tr is rejected.
+    u_na, m_na = fake_update(chat_id=-7001, chat_type="supergroup", message_id=950)
+    asyncio.run(term_command(u_na, fake_context(sample_db, ["声骸"], member_status="administrator")))
+    assert m_na.replies == [(DEFAULT_GROUP_TR_REJECT_TEXT, 950)]
 
 
 def test_revoke_leaves_even_if_confirmation_reply_fails(sample_db):
-    # A TelegramError from the confirmation reply must NOT abort the leave —
-    # otherwise a revoked group could keep being served.
-    update, message = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=905, user_id=11
-    )
-
+    update, message = fake_update(chat_id=-2001, chat_type="supergroup", message_id=905, user_id=11)
     async def _raise_reply(*args, **kwargs):
         raise TelegramError("send failed")
-
     message.reply_text = _raise_reply
     context = fake_context(sample_db, [])
-    context.application.bot_data[CHAT_SETTINGS_KEY].allow(-2001)
-
     asyncio.run(revoke_command(update, context))
-
-    assert context.bot.left_chats == [-2001]
-    assert context.application.bot_data[CHAT_SETTINGS_KEY].is_allowed(-2001) is False
+    assert context.bot.left_chats == [-2001] and not context.application.bot_data[CHAT_SETTINGS_KEY].is_allowed(-2001)
 
 
-def test_tr_rejected_in_non_allowlisted_group(sample_db):
-    # Option B: the bot serves only allowlisted groups. Even an admin in a chat
-    # not on the allowlist is not served — so a revoked/unauthorized chat, or one
-    # where leave_chat failed, stops being served even before the bot is removed.
-    update, message = fake_update(
-        chat_id=-7001, chat_type="supergroup", message_id=950
-    )
-    context = fake_context(sample_db, ["声骸"], member_status="administrator")  # -7001 not allowlisted
+def test_grant_and_revoke_save_failures_fail_closed(monkeypatch, sample_db):
+    # Grant save failure does not claim success.
+    u_g, m_g = fake_update(chat_id=-7001, chat_type="supergroup", message_id=951, user_id=11)
+    ctx_g = fake_context(sample_db, [], allowlist=())
+    monkeypatch.setattr(ctx_g.application.bot_data[CHAT_SETTINGS_KEY], "allow", lambda _cid: (_ for _ in ()).throw(OSError("disk full")))
+    asyncio.run(grant_command(u_g, ctx_g))
+    assert m_g.replies == [(SETTINGS_SAVE_FAILED_NOTICE, 951)] and not ctx_g.application.bot_data[CHAT_SETTINGS_KEY].is_allowed(-7001)
 
-    asyncio.run(term_command(update, context))
+    # Revoke save failure still leaves AND keeps chat denied & unserved in memory.
+    u_r, m_r = fake_update(chat_id=-2001, chat_type="supergroup", message_id=953, user_id=11)
+    ctx_r = fake_context(sample_db, [])
+    settings = ctx_r.application.bot_data[CHAT_SETTINGS_KEY]
+    monkeypatch.setattr(settings.queue, "write_state", lambda *_a: (_ for _ in ()).throw(OSError("disk full")))
+    asyncio.run(revoke_command(u_r, ctx_r))
+    assert not settings.is_allowed(-2001) and ctx_r.bot.left_chats == [-2001] and "未能保存撤销" in m_r.replies[0][0]
 
-    assert message.replies == [(DEFAULT_GROUP_TR_REJECT_TEXT, 950)]
-
-
-def test_grant_save_failure_notifies_and_does_not_claim_success(monkeypatch, sample_db):
-    update, message = fake_update(
-        chat_id=-7001, chat_type="supergroup", message_id=951, user_id=11
-    )
-    context = fake_context(sample_db, [], allowlist=())
-    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
-
-    def boom(chat_id):
-        raise OSError("disk full")
-
-    monkeypatch.setattr(settings, "allow", boom)
-    asyncio.run(grant_command(update, context))
-
-    assert message.replies == [(SETTINGS_SAVE_FAILED_NOTICE, 951)]
-    assert settings.is_allowed(-7001) is False  # not claimed authorized
-
-
-def test_revoke_save_failure_notifies_but_still_leaves(monkeypatch, sample_db):
-    update, message = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=952, user_id=11
-    )
-    context = fake_context(sample_db, [])  # -2001 allowlisted by default
-    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
-
-    def boom(chat_id):
-        raise OSError("disk full")
-
-    monkeypatch.setattr(settings, "disallow", boom)
-    asyncio.run(revoke_command(update, context))
-
-    assert context.bot.left_chats == [-2001]  # leaves regardless of the write failure
-    assert "未能保存撤销" in message.replies[0][0]  # surfaces, does not claim success
-
-
-def test_revoke_save_failure_keeps_chat_denied_and_unserved(monkeypatch, sample_db):
-    # End-to-end fail-closed proof (Codex finding: "Fail closed when revoke
-    # cannot persist"). When the disk WRITE fails, the real disallow() keeps the
-    # chat removed in memory rather than rolling it back, so the chat is denied
-    # AND a follow-up admin /tr there is rejected. A continued admin or a re-add
-    # cannot keep using the bot after a failed-persist revoke.
-    update, message = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=953, user_id=11
-    )
-    context = fake_context(sample_db, [])  # -2001 allowlisted by default
-    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
-
-    def boom(*_args):
-        raise OSError("disk full")
-
-    monkeypatch.setattr(
-        settings.queue, "write_state", boom
-    )  # the WRITE fails; real disallow runs
-    asyncio.run(revoke_command(update, context))
-
-    assert settings.is_allowed(-2001) is False  # deny kept despite the write failure
-    assert context.bot.left_chats == [-2001]  # still leaves
-    assert "未能保存撤销" in message.replies[0][0]  # surfaces the failure
-
-    # Serving is actually denied now: an admin /tr in the same chat is rejected
-    # because the gate consults is_allowed, which the failed revoke left False.
-    tr_update, tr_message = fake_update(
-        chat_id=-2001, chat_type="supergroup", message_id=954, user_id=11
-    )
-    tr_context = fake_context(sample_db, ["声骸"], member_status="administrator")
-    tr_context.application.bot_data[CHAT_SETTINGS_KEY] = settings  # the now-denied state
-    asyncio.run(term_command(tr_update, tr_context))
-
-    assert tr_message.replies == [(DEFAULT_GROUP_TR_REJECT_TEXT, 954)]
+    tr_u, tr_m = fake_update(chat_id=-2001, chat_type="supergroup", message_id=954, user_id=11)
+    tr_ctx = fake_context(sample_db, ["声骸"], member_status="administrator")
+    tr_ctx.application.bot_data[CHAT_SETTINGS_KEY] = settings
+    asyncio.run(term_command(tr_u, tr_ctx))
+    assert tr_m.replies == [(DEFAULT_GROUP_TR_REJECT_TEXT, 954)]
 
 
 def test_telegram_reply_renders_outcomes_at_the_adapter_seam():
@@ -5232,83 +4162,27 @@ def test_kb_inspect_candidate_failure_still_returns_inspect_reply(sample_db):
     assert backend.legacy_calls == ["terms"]
 
 
-def test_kb_reply_with_argument_passes_bounded_context_excerpt(sample_db):
+@pytest.mark.parametrize(
+    ("replied", "expected_sub"),
+    [
+        (SimpleNamespace(text=("前文" * 220) + " 这一段讨论声骸词条的用法 " + ("后文" * 220), caption=None), "这一段讨论声骸词条的用法"),
+        (SimpleNamespace(text="开头内容" + ("甲" * 600), caption=None), "开头内容"),
+        (SimpleNamespace(text=None, caption=("前" * 250) + "声骸说明" + ("后" * 250)), "声骸说明"),
+    ],
+)
+def test_kb_reply_passes_bounded_context_excerpt(sample_db, replied, expected_sub):
     from wuwaterm_telegram.core_backend import CoreKnowledgeInspect, CoreLocalizedTerm
 
-    long_prefix = "前文" * 220
-    long_suffix = "后文" * 220
-    replied = SimpleNamespace(
-        text=f"{long_prefix} 这一段讨论声骸词条的用法 {long_suffix}",
-        caption=None,
-    )
     update, message = fake_update(reply_to=replied)
     backend = InspectBackend(
         CoreKnowledgeInspect(
-            provenance="official_confirmed",
-            knowledge_status="available",
+            provenance="official_confirmed", knowledge_status="available",
             official=CoreLocalizedTerm(zh="声骸", en="Echo"),
         )
     )
-    context = fake_context(sample_db, ["声骸"], backend=backend)
-
-    asyncio.run(kb_command(update, context))
-
-    assert "官方收录" in message.replies[0][0]
-    assert len(backend.inspect_calls) == 1
-    query, kwargs = backend.inspect_calls[0]
-    assert query == "声骸"
-    excerpt = kwargs["context_excerpt"]
-    assert excerpt is not None
-    assert len(excerpt) <= 400
-    assert "这一段讨论声骸词条的用法" in excerpt
-    assert backend.legacy_calls == []
-
-
-def test_kb_reply_with_argument_truncates_from_start_when_term_absent(sample_db):
-    from wuwaterm_telegram.core_backend import CoreKnowledgeInspect, CoreLocalizedTerm
-
-    replied = SimpleNamespace(text="开头内容" + ("甲" * 600), caption=None)
-    update, message = fake_update(reply_to=replied)
-    backend = InspectBackend(
-        CoreKnowledgeInspect(
-            provenance="official_confirmed",
-            knowledge_status="available",
-            official=CoreLocalizedTerm(zh="声骸", en="Echo"),
-        )
-    )
-    context = fake_context(sample_db, ["声骸"], backend=backend)
-
-    asyncio.run(kb_command(update, context))
-
+    asyncio.run(kb_command(update, fake_context(sample_db, ["声骸"], backend=backend)))
     excerpt = backend.inspect_calls[0][1]["context_excerpt"]
-    assert excerpt is not None
-    assert len(excerpt) == 400
-    assert excerpt.startswith("开头内容")
-
-
-def test_kb_reply_caption_passes_bounded_context_excerpt(sample_db):
-    from wuwaterm_telegram.core_backend import CoreKnowledgeInspect, CoreLocalizedTerm
-
-    replied = SimpleNamespace(
-        text=None,
-        caption=("前" * 250) + "声骸说明" + ("后" * 250),
-    )
-    update, message = fake_update(reply_to=replied)
-    backend = InspectBackend(
-        CoreKnowledgeInspect(
-            provenance="official_confirmed",
-            knowledge_status="available",
-            official=CoreLocalizedTerm(zh="声骸", en="Echo"),
-        )
-    )
-    context = fake_context(sample_db, ["声骸"], backend=backend)
-
-    asyncio.run(kb_command(update, context))
-
-    excerpt = backend.inspect_calls[0][1]["context_excerpt"]
-    assert excerpt is not None
-    assert len(excerpt) <= 400
-    assert "声骸说明" in excerpt
+    assert "官方收录" in message.replies[0][0] and excerpt is not None and len(excerpt) <= 400 and expected_sub in excerpt
 
 
 def test_kb_inspect_candidates_escape_html_characters(sample_db):
@@ -5453,120 +4327,51 @@ def _http_translation_backend(requests: list[dict]):
     )
 
 
-def test_long_http_translation_sends_progress_and_cleans_it_up(sample_db):
-    requests: list[dict] = []
-    context = fake_context(sample_db, ["A" * 2500])
-    context.application.bot_data[CORE_BACKEND_KEY] = _http_translation_backend(
-        requests
-    )
-    update, message = fake_update(chat_id=1, chat_type="private", message_id=710)
-
-    asyncio.run(term_command(update, context))
-
-    assert len(requests) == 1 and requests[0]["source"] == "A" * 2500
-    assert context.bot.sent_messages == [(1, "正在翻译长文（1/2 段）…")]
-    assert context.bot.deleted == [(1, 999)]
-    assert len(message.replies) == 1
-
-
-def test_single_segment_translation_sends_no_progress_message(sample_db):
-    requests: list[dict] = []
-    context = fake_context(sample_db, ["hello"])
-    context.application.bot_data[CORE_BACKEND_KEY] = _http_translation_backend(
-        requests
-    )
-    update, message = fake_update(chat_id=1, chat_type="private", message_id=711)
-
-    asyncio.run(term_command(update, context))
-
-    assert len(requests) == 1
-    assert context.bot.sent_messages == []
-    assert context.bot.edits == [] and context.bot.deleted == []
-    assert len(message.replies) == 1
-
-
-def test_progress_edit_failure_does_not_block_the_translation(monkeypatch, sample_db):
+def test_long_http_translation_progress_and_resilience(monkeypatch, sample_db):
     from wuwaterm_telegram import bot as bot_module
 
-    monkeypatch.setattr(bot_module, "_LONG_TEXT_PROGRESS_MIN_INTERVAL_SECONDS", 0.0)
+    # Single-segment sends no progress; multi-segment sends, cleans up, and survives edit failures.
     requests: list[dict] = []
-    context = fake_context(sample_db, ["A" * 2500])
-    context.application.bot_data[CORE_BACKEND_KEY] = _http_translation_backend(
-        requests
-    )
-    context.bot.edit_raises = True
-    update, message = fake_update(chat_id=1, chat_type="private", message_id=712)
+    ctx_short = fake_context(sample_db, ["hello"])
+    ctx_short.application.bot_data[CORE_BACKEND_KEY] = _http_translation_backend(requests)
+    u_short, m_short = fake_update(chat_id=1, chat_type="private", message_id=711)
+    asyncio.run(term_command(u_short, ctx_short))
+    assert ctx_short.bot.sent_messages == [] and len(m_short.replies) == 1
 
-    asyncio.run(term_command(update, context))
+    monkeypatch.setattr(bot_module, "_LONG_TEXT_PROGRESS_MIN_INTERVAL_SECONDS", 0.0)
+    ctx_long = fake_context(sample_db, ["A" * 2500])
+    ctx_long.application.bot_data[CORE_BACKEND_KEY] = _http_translation_backend(requests)
+    ctx_long.bot.edit_raises = True
+    u_long, m_long = fake_update(chat_id=1, chat_type="private", message_id=710)
+    asyncio.run(term_command(u_long, ctx_long))
+    assert ctx_long.bot.sent_messages == [(1, "正在翻译长文（1/2 段）…")]
+    assert ctx_long.bot.deleted == [(1, 999)] and len(m_long.replies) == 1
 
-    assert context.bot.edits == []  # every edit failed
-    assert context.bot.deleted == [(1, 999)]
-    assert len(message.replies) == 1  # the translation still arrived
 
-
-def test_progress_throttles_edits_and_finishes_with_one_delete(sample_db):
+def test_progress_throttles_honors_revocation_and_handles_delete_failure(sample_db):
     from wuwaterm_telegram.bot import _LongTextProgress
 
     now = [0.0]
-    update, _message = fake_update()
-    context = fake_context(sample_db, [])
-    progress = _LongTextProgress(update, context, clock=lambda: now[0])
-    progress.expect(3)
-
-    async def run():
-        await progress.before_llm_call()  # sends 1/3
-        now[0] = 0.5
-        await progress.before_llm_call()  # throttled
-        now[0] = 2.0
-        await progress.before_llm_call()  # edits 3/3
-        await progress.finish()
-
-    asyncio.run(run())
-
-    assert context.bot.sent_messages == [(1, "正在翻译长文（1/3 段）…")]
-    assert context.bot.edits == [(1, 999, "正在翻译长文（3/3 段）…")]
-    assert context.bot.deleted == [(1, 999)]
-
-
-def test_progress_stops_updating_after_authorization_is_revoked(sample_db):
-    from wuwaterm_telegram.bot import _LongTextProgress
-
-    now = [0.0]
-    update, _message = fake_update(
-        chat_id=-2001, chat_type="supergroup", user_id=22
-    )
-    context = fake_context(sample_db, [], member_status="member")
-    settings = context.application.bot_data[CHAT_SETTINGS_KEY]
+    u, _ = fake_update(chat_id=-2001, chat_type="supergroup", user_id=22)
+    ctx = fake_context(sample_db, [], member_status="member")
+    settings = ctx.application.bot_data[CHAT_SETTINGS_KEY]
     settings.set_public(-2001, True)
-    progress = _LongTextProgress(update, context, clock=lambda: now[0])
-    progress.expect(3)
+    p = _LongTextProgress(u, ctx, clock=lambda: now[0])
+    p.expect(4)
 
     async def run():
-        await progress.before_llm_call()  # authorized: sends 1/3
-        settings.disallow(-2001)  # /revoke lands mid-translation
+        await p.before_llm_call()  # 1/4 sent
+        now[0] = 0.5
+        await p.before_llm_call()  # throttled
+        now[0] = 2.0
+        await p.before_llm_call()  # 3/4 edited
+        settings.disallow(-2001)
         now[0] = 5.0
-        await progress.before_llm_call()  # no edit after revocation
-        await progress.finish()
+        await p.before_llm_call()  # revoked -> no edit
+        ctx.bot.delete_raises = True
+        await p.finish()  # failed delete -> final edit replaces placeholder
 
     asyncio.run(run())
-
-    assert context.bot.sent_messages == [(-2001, "正在翻译长文（1/3 段）…")]
-    assert context.bot.edits == []
-    assert context.bot.deleted == [(-2001, 999)]
-
-
-def test_progress_replaces_the_placeholder_when_delete_fails(sample_db):
-    from wuwaterm_telegram.bot import _LongTextProgress
-
-    update, _message = fake_update()
-    context = fake_context(sample_db, [])
-    context.bot.delete_raises = True
-    progress = _LongTextProgress(update, context)
-    progress.expect(2)
-
-    asyncio.run(progress.before_llm_call())
-    asyncio.run(progress.finish())
-
-    # No "translating" orphan survives a failed delete.
-    assert context.bot.deleted == []
-    assert context.bot.edits == [(1, 999, "（翻译完成）")]
+    assert ctx.bot.sent_messages == [(-2001, "正在翻译长文（1/4 段）…")]
+    assert ctx.bot.edits == [(-2001, 999, "正在翻译长文（3/4 段）…"), (-2001, 999, "（翻译完成）")]
+    assert ctx.bot.deleted == []

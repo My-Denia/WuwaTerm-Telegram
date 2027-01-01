@@ -5,15 +5,59 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import sys
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import (
-    AwareDatetime, BaseModel, BeforeValidator, Field, FiniteFloat, PositiveInt,
+    AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, FiniteFloat, PositiveInt,
 )
+
+
+_I64 = Annotated[int, Field(ge=-(1 << 63), le=(1 << 63) - 1)]
+_PosI64 = Annotated[int, Field(ge=1, le=(1 << 63) - 1)]
+_NonNegI64 = Annotated[int, Field(ge=0, le=(1 << 63) - 1)]
 
 
 class _Legacy(BaseModel, strict=True, extra="forbid"):
     pass
+
+
+class LegacyQueueTask(BaseModel):
+    model_config = ConfigDict(strict=True, extra="ignore")
+    task_id: str = Field(min_length=1)
+    chat_id: _I64
+    message_id: _I64
+    chat_type: str
+    plain: str
+    html: str | None
+    is_edit: bool
+    update_id: _I64 | None
+    message_date_ts: FiniteFloat | None
+    length_limit: _PosI64
+    state: Literal["pending", "translating"]
+    attempts: _NonNegI64
+    created_at: FiniteFloat
+    updated_at: FiniteFloat
+    next_attempt_at: FiniteFloat
+    expires_at: FiniteFloat
+    last_reason: str
+
+
+class LegacyQueueDelivery(BaseModel):
+    model_config = ConfigDict(strict=True, extra="ignore")
+    chat_id: _I64
+    message_id: _I64
+    state: Literal["delivering", "delivery_unknown"]
+    is_edit: bool
+    update_id: _I64 | None
+    message_date_ts: FiniteFloat | None
+    recorded_at: FiniteFloat
+    updated_at: FiniteFloat
+    expires_at: FiniteFloat
+    reason: str
+    expected_chunks: _PosI64 | None
+    source: str
+    chat_type: str
+    length_limit: _PosI64
 
 
 def _chat_id(value: object) -> int:
