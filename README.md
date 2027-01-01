@@ -88,6 +88,8 @@ Texts over 1,800 characters a side are paired by paragraph and reviewed one segm
 
 Mount a persistent volume at `WUWATERM_STATE_DIR` (the container uses `/app/state`). The bot keeps its state in `channel_queue.db` there. `WUWATERM_CHANNEL_QUEUE_PATH` overrides the location for **all** bot state. Without a state directory the default is next to the dictionary path. The bot never opens the local dictionary.
 
+The running bot serializes state operations on one SQLite worker. A slow commit can delay other state operations while polling and network tasks continue. Revocations block new sends immediately, even if the write fails. Shutdown waits for submitted database operations to finish.
+
 SQLite schema 2 uses mode `0600`, `journal_mode=DELETE`, `synchronous=EXTRA` and `secure_delete=ON`. Group authorization and public mode live in `chat_settings`. The `reply_index` records ordered reply IDs, partial deliveries and posts observed without a reply. The final IDs, delivery marker removal and queued task completion commit together. A delivery interrupted before confirmation becomes `delivery_unknown` on recovery. The bot never automatically resends it. Check `/status` or `/unknown_deliveries` before taking any action.
 
 - By default (`WUWATERM_CHANNEL_QUEUE_PERSIST=0`), `queue_tasks` and `delivery_records` are temporary memory tables. Pending work and unknown records then last only for this process. Keep `WUWATERM_CHANNEL_QUEUE_PERSIST=1` enabled across restarts to retain these records. Do not change the setting with outstanding deliveries.

@@ -251,12 +251,12 @@ def test_channel_timestamps_share_diagnostic_writes_and_flush_on_shutdown(tmp_pa
     for second in range(10):
         index.note_channel_update(f"2026-12-13T18:00:0{second}+00:00")
     assert statements.count("BEGIN IMMEDIATE") == 0
-    index.note_missed_post(1, REPLIES["missed_posts"][0])
+    asyncio.run(index.note_missed_post(1, REPLIES["missed_posts"][0]))
     assert statements.count("BEGIN IMMEDIATE") == 1
     trail = json.loads(queue.read_state("SELECT value FROM queue_meta WHERE key='diagnostics'")[0][0])
     assert trail == {"last_channel_update": index.last_channel_update, "missed_posts": REPLIES["missed_posts"]}
-    index.forget_missed_posts(1)
-    index.flush_diagnostics()
+    asyncio.run(index.forget_missed_posts(1))
+    asyncio.run(index.flush_diagnostics())
     assert statements.count("BEGIN IMMEDIATE") == 2
     index.note_channel_update("2026-12-13T18:00:10+00:00")
     app = SimpleNamespace(bot_data={CHANNEL_QUEUE_KEY: queue, CHANNEL_REPLY_INDEX_KEY: index})
