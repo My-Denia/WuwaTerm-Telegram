@@ -1,4 +1,4 @@
 recursive-include tests *.py
 recursive-include scripts *.py
-include requirements.lock
+include uv.lock
 include CHANGELOG.md

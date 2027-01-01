@@ -43,9 +43,9 @@ Without `--to`, `/tr`, `/term` and `/sentence` pick the direction themselves: te
 
 ## Requirements
 
-- Python 3.11 or later.
+- Python 3.11 or later; uv 0.11.3 when installing a release wheel from a checkout.
 - A reachable Core HTTP API (0.32.2+ for short plain requests, 0.39.0+ with `document-translation-v1` for long and formatted channel posts; current aligned release line is Core 1.0.18+ with Telegram 0.20.7+) and a device with translate and meta scopes.
-- The Python dependencies pinned in `requirements.lock`.
+- The Python dependencies pinned in `uv.lock`.
 - A Telegram bot token. Configure model credentials and knowledge databases on Core.
 
 ## Installation
@@ -55,7 +55,11 @@ A release carries the wheel, the source distribution, the container image as `im
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
 python3 -m venv .venv
-.venv/bin/python -m pip install --no-deps --require-hashes -r requirements.lock
+uv lock --check  # uv 0.11.3
+requirements=$(mktemp)
+uv export --locked --format requirements-txt --no-emit-project --output-file "$requirements"
+.venv/bin/python -m pip install --no-deps --require-hashes -r "$requirements"
+rm -f "$requirements"
 .venv/bin/python -m pip install --no-deps <telegram-wheel>
 .venv/bin/python -m pip check
 ```
@@ -142,7 +146,7 @@ The health command checks Core metadata and capabilities. With WUWATERM_POLL_HEA
 
 ## Container
 
-`deploy/Dockerfile` builds the wheel from this repository and installs it over the hash-pinned `requirements.lock`:
+`deploy/Dockerfile` builds the wheel from this repository and installs it over the hash-pinned requirements exported from `uv.lock`:
 
 ```sh
 cp deploy/env.example .env

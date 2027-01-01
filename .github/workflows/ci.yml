@@ -66,8 +66,11 @@ jobs:
           python-version: '3.11'
       - name: Install the locked dependencies, the test-only Core and the project
         run: |
+          python -m pip install --disable-pip-version-check uv==0.11.3
+          uv lock --check
+          uv export --locked --format requirements-txt --no-emit-project > "$RUNNER_TEMP/requirements.lock"
           python -m venv "$RUNNER_TEMP/unit-env"
-          "$RUNNER_TEMP/unit-env/bin/python" -m pip install --disable-pip-version-check --no-deps --require-hashes -r requirements.lock
+          "$RUNNER_TEMP/unit-env/bin/python" -m pip install --disable-pip-version-check --no-deps --require-hashes -r "$RUNNER_TEMP/requirements.lock"
           "$RUNNER_TEMP/unit-env/bin/python" -m pip install --disable-pip-version-check --no-deps --require-hashes -r tests/requirements-core.txt
           # The suite reads the installed distribution's version, so the product
           # itself has to be installed, not just imported from src.
@@ -94,7 +97,6 @@ jobs:
           python -m pip install --disable-pip-version-check uv==0.11.3
           uv lock --check
           uv export --locked --format requirements-txt --no-emit-project > "$RUNNER_TEMP/requirements.lock"
-          diff -u <(tail -n +3 requirements.lock) <(tail -n +3 "$RUNNER_TEMP/requirements.lock")
       - name: Build distribution
         run: |
           python -m pip install build twine
@@ -108,7 +110,7 @@ jobs:
           echo "IMPORT_CHECK=$check" >> "$GITHUB_ENV"
           for kind in whl tar.gz; do
             python -m venv "$RUNNER_TEMP/$kind-env"
-            "$RUNNER_TEMP/$kind-env/bin/python" -m pip install --no-deps --require-hashes -r requirements.lock
+            "$RUNNER_TEMP/$kind-env/bin/python" -m pip install --no-deps --require-hashes -r "$RUNNER_TEMP/requirements.lock"
             "$RUNNER_TEMP/$kind-env/bin/python" -m pip install --no-deps dist/*."$kind"
             "$RUNNER_TEMP/$kind-env/bin/python" -m pip check
             "$RUNNER_TEMP/$kind-env/bin/python" -I -c "$check"

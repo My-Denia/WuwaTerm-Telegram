@@ -1,6 +1,9 @@
 FROM python:3.11-slim AS build
 WORKDIR /src
-COPY pyproject.toml README.md LICENSE PROVENANCE.md ./
+COPY pyproject.toml uv.lock README.md LICENSE PROVENANCE.md ./
+RUN pip install --no-cache-dir uv==0.11.3 \
+    && uv lock --check \
+    && uv export --locked --format requirements-txt --no-emit-project --output-file /tmp/requirements.lock
 COPY src ./src
 RUN pip wheel --no-cache-dir --no-deps --wheel-dir /dist .
 
@@ -9,7 +12,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 # Chat settings and channel state; mount a persistent volume here (deploy/docker-compose.yml mounts state/).
 ENV WUWATERM_STATE_DIR=/app/state
 WORKDIR /app
-COPY requirements.lock ./
+COPY --from=build /tmp/requirements.lock ./
 RUN pip install --no-cache-dir --no-deps --require-hashes -r requirements.lock
 RUN --mount=type=bind,from=build,source=/dist,target=/dist \
     pip install --no-cache-dir --no-deps /dist/*.whl && pip check

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Fail the locked-dependency audit when an advisory is critical or high.
 
-`uv.lock` and its exported `requirements.lock` pin the runtime PyPI
-dependencies, and `deploy/Dockerfile` installs `requirements.lock` with
+`uv.lock` pins the runtime PyPI dependencies, and `deploy/Dockerfile`
+exports the lock with pinned uv and installs the generated requirements with
 `--no-deps` and `--require-hashes`. The workflow installs that exact set as the
 image does, freezes it, and hands the pinned list to pip-audit.
 

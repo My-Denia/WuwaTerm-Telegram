@@ -24,7 +24,6 @@ DOCS = ("*.md", "docs/**", "assets/**", "LICENSE")
 PACKAGING = (
     "pyproject.toml",
     "uv.lock",
-    "requirements.lock",
     "MANIFEST.in",
     ".dockerignore",
     "tests/requirements-core.txt",
