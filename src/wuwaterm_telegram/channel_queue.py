@@ -1206,7 +1206,7 @@ class ChannelTaskQueue:
         message_id: int,
         *,
         reason: str,
-        is_edit: bool = False,
+        is_edit: bool | None = None,
         update_id: int | None = None,
         message_date_ts: float | None = None,
         expected_chunks: int | None = None,
@@ -1237,7 +1237,14 @@ class ChannelTaskQueue:
         eff_date = message_date_ts if message_date_ts is not None else (
             prior_rec.message_date_ts if prior_rec else (prior_trow["message_date_ts"] if prior_trow else None)
         )
-        eff_edit = prior_rec.is_edit if prior_rec else (bool(prior_trow["is_edit"]) if prior_trow else is_edit)
+        # A rejected explicit resend restores the original kind, which can differ
+        # from the temporary DELIVERING record. Queue tasks still defer to it.
+        if source == "direct" and is_edit is not None:
+            eff_edit = is_edit
+        elif prior_rec is not None:
+            eff_edit = prior_rec.is_edit
+        else:
+            eff_edit = bool(prior_trow["is_edit"]) if prior_trow else bool(is_edit)
         eff_uid = update_id if update_id is not None else (
             prior_rec.update_id if prior_rec else (prior_trow["update_id"] if prior_trow else None)
         )

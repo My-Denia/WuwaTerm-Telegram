@@ -11,9 +11,10 @@ from pathlib import Path
 import stat
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
-from telegram.error import RetryAfter
+from telegram.error import BadRequest, RetryAfter
 
 from wuwaterm.application import (
     LLMTranslationError,
@@ -39,6 +40,7 @@ from wuwaterm_telegram.bot import (
 from wuwaterm_telegram.channel import (
     channel_post_handler,
     execute_queued_channel_task,
+    resend_unknown_channel_post,
 )
 from wuwaterm_telegram.channel_checks import check_channel_translation
 from wuwaterm_telegram.channel_queue import (
@@ -1102,16 +1104,25 @@ def test_partial_multichunk_delivery_never_marks_completed_and_recovers_remainin
     assert len(reply_index_b.get_many(-2001, 5702)) == 2
 
 
+async def _wait_for_queue_removal(queue, message_id):
+    # get() only reads the row. stats() or stop() would prune it here.
+    async with asyncio.timeout(5):
+        while queue.get(-2001, message_id) is not None:
+            await asyncio.sleep(0.01)
+
+
 def test_channel_queue_worker_proactively_wakes_on_ttl_and_wipes_expired_text(tmp_path):
     storage = tmp_path / "proactive_ttl.db"
     secret = "PROACTIVE_TTL_SECRET_BODY"
 
     async def exercise() -> None:
+        now = time.time()
         queue = ChannelTaskQueue(
             max_size=4,
             ttl_seconds=0.08,
             base_backoff_seconds=30.0,  # next attempt far beyond TTL
             storage_path=storage,
+            clock=lambda: now,
         )
         queue.enqueue(
             chat_id=-2001,
@@ -1127,17 +1138,17 @@ def test_channel_queue_worker_proactively_wakes_on_ttl_and_wipes_expired_text(tm
         )
         assert secret.encode("utf-8") in _queue_disk_bytes(storage)
 
-        async def never_runs(task):
-            raise AssertionError("task past TTL before backoff should never run")
-
+        executor = AsyncMock(return_value=TaskExecutionOutcome("completed", "unexpected"))
         # Large default poll_interval_seconds verifies wakeup is driven by expires_at.
-        queue.start(never_runs, poll_interval_seconds=60.0)
+        queue.start(executor, poll_interval_seconds=60.0)
         try:
-            await asyncio.sleep(0.25)
-            assert queue.get(-2001, 5800) is None
+            await asyncio.sleep(0)  # Let the worker and sweeper schedule their waits.
+            now += queue.ttl_seconds
+            await _wait_for_queue_removal(queue, 5800)
             assert secret.encode("utf-8") not in _queue_disk_bytes(storage)
         finally:
             await queue.stop()
+        executor.assert_not_called()
 
     asyncio.run(exercise())
 
@@ -1358,11 +1369,13 @@ def test_channel_queue_sweeper_wipes_inflight_and_pending_text_while_executor_bl
     pending_secret = "PENDING_QUEUED_SECRET_BODY"
 
     async def exercise() -> None:
+        now = time.time()
         queue = ChannelTaskQueue(
             max_size=4,
             ttl_seconds=0.08,
             base_backoff_seconds=0.0,
             storage_path=storage,
+            clock=lambda: now,
         )
         t_inflight = queue.enqueue(
             chat_id=-2001,
@@ -1403,10 +1416,10 @@ def test_channel_queue_sweeper_wipes_inflight_and_pending_text_while_executor_bl
         queue.start(blocking_executor, poll_interval_seconds=60.0)
         try:
             await asyncio.wait_for(started.wait(), timeout=5)
-            # While executor is STILL blocked on task 1, wait past TTL (0.08s).
-            await asyncio.sleep(0.22)
+            # Expire both tasks only once the executor is blocked on task 1.
+            now += queue.ttl_seconds
+            await _wait_for_queue_removal(queue, 5961)
             assert queue.get(-2001, 5960) is None
-            assert queue.get(-2001, 5961) is None
             assert t_inflight.plain == "" and t_inflight.html is None
             assert t_pending.plain == "" and t_pending.html is None
             persisted = _queue_disk_bytes(storage)
@@ -1543,6 +1556,31 @@ def test_t2_direct_path_unknown_blocks_edit_as_new_post(monkeypatch, sample_db):
     )
     asyncio.run(channel_post_handler(edit_update, context))
     assert edit_msg.replies == []
+
+
+@pytest.mark.parametrize("prior_is_edit", [True, False])
+def test_failed_explicit_resend_restores_unknown_kind(sample_db, prior_is_edit):
+    queue = ChannelTaskQueue()
+    context = _make_context(sample_db, queue=queue)
+    message = _FakeMessage(6201, "今汐")
+    assert queue.mark_delivery_unknown(-2001, 6201, reason="TimedOut", is_edit=prior_is_edit)
+
+    # A tracked reply makes the resend an edit. Force the opposite of the original.
+    rejected = AsyncMock(side_effect=BadRequest("reply rejected"))
+    if prior_is_edit:
+        message.reply_text = rejected
+    else:
+        context.application.bot_data[CHANNEL_REPLY_INDEX_KEY].remember(-2001, 6201, 9100)
+        context.bot.edit_message_text = rejected
+
+    outcome = asyncio.run(resend_unknown_channel_post(
+        context, chat_id=-2001, chat_type="supergroup", target_message=message,
+    ))
+    rejected.assert_awaited_once()
+    assert outcome.kind == "permanent_skip"
+    restored = queue.get_delivery_unknown(-2001, 6201)
+    assert restored is not None and restored.reason == "TimedOut"
+    assert restored.is_edit is prior_is_edit
 
 
 def test_t2_persist_failure_blocks_all_delivery_paths_without_calling_bot_api(
