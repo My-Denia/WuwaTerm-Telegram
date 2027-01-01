@@ -1037,7 +1037,7 @@ def test_partial_multichunk_delivery_never_marks_completed_and_recovers_remainin
     )
     reply_index_a = ctx_a.application.bot_data[CHANNEL_REPLY_INDEX_KEY]
     assert reply_index_a.is_partial_delivery(-2001, 5701) is True
-    assert reply_index_a.claim_original(-2001, 5701).role == "partial"
+    assert asyncio.run(reply_index_a.claim_original(-2001, 5701)).role == "partial"
     assert queue_a.stats().completed == 0
     assert queue_a.stats().pending == 1
 
@@ -1290,7 +1290,7 @@ def test_partial_delivery_persists_across_restart_and_completes_only_after_remai
         ttl_seconds=3600.0, queue=queue1, clock=lambda: now[0]
     )
     assert legacy_idx.is_partial_delivery(-2001, 5949) is False
-    assert legacy_idx.claim_original(-2001, 5949).role == "done"
+    assert asyncio.run(legacy_idx.claim_original(-2001, 5949)).role == "done"
     bot1 = _Chunk2ControlledBot(allow_chunk2=False)
     ctx1 = _make_context(sample_db, bot=bot1, queue=queue1)
     ctx1.application.bot = bot1
@@ -1331,7 +1331,7 @@ def test_partial_delivery_persists_across_restart_and_completes_only_after_remai
     )
 
     assert reloaded_idx.is_partial_delivery(-2001, 5950) is True
-    assert reloaded_idx.claim_original(-2001, 5950).role == "partial"
+    assert asyncio.run(reloaded_idx.claim_original(-2001, 5950)).role == "partial"
 
     # Replay 1 after restart with chunk 2 still failing -> MUST NOT mark completed.
     bot2 = _Chunk2ControlledBot(allow_chunk2=False)
@@ -1373,7 +1373,7 @@ def test_partial_delivery_persists_across_restart_and_completes_only_after_remai
         ttl_seconds=3600.0, queue=ChannelTaskQueue(storage_path=queue_path), clock=lambda: now[0]
     )
     assert final_idx.is_partial_delivery(-2001, 5950) is False
-    assert final_idx.claim_original(-2001, 5950).role == "done"
+    assert asyncio.run(final_idx.claim_original(-2001, 5950)).role == "done"
     assert len(final_idx.get_many(-2001, 5950)) == 2
 
 
@@ -3920,3 +3920,92 @@ def test_sqlite_queue_unpersisted_unknown_cap1_schedules_wakeup_and_clears_stale
         assert queue.stats().delivery_unknown == 0
     finally:
         queue.close()
+
+
+def test_cancel_during_sqlite_claim_refunds_lease_and_keeps_edit(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    async def run(queue, writer):
+        started = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def trace(statement):
+            if statement == "BEGIN IMMEDIATE":
+                loop.call_soon_threadsafe(started.set)
+
+        queue._conn.set_trace_callback(trace)
+        writer.execute("BEGIN IMMEDIATE")
+        claim = asyncio.create_task(queue.process_once(lambda _: pytest.fail("cancelled claim ran")))
+        await asyncio.wait_for(started.wait(), 2)
+        claim.cancel()
+        edit = asyncio.create_task(queue.run(_enqueue_version, queue, 2))
+        await asyncio.sleep(0)
+        claim.cancel()
+        await asyncio.sleep(0)
+        assert not claim.done() and not edit.done()
+        writer.rollback()
+        with pytest.raises(asyncio.CancelledError):
+            await claim
+        await edit
+        pending = queue.get(-2001, 6600)
+        assert pending.state == ChannelTaskState.PENDING and pending.attempts == 0
+        assert pending.update_id == 2 and pending.plain == "v2"
+        assert queue.get_buffered_supersede(-2001, 6600) is None
+
+    path = tmp_path / "queue.db"
+    with closing(ChannelTaskQueue(storage_path=path)) as queue, closing(sqlite3.connect(path)) as writer:
+        _enqueue_version(queue, 1)
+        asyncio.run(run(queue, writer))
+
+
+@pytest.mark.parametrize("interrupt", ["revoke_before_send", "cancel_after_send"])
+def test_channel_delivery_interrupted_during_commit(tmp_path, sample_db, monkeypatch, interrupt):
+    import threading
+    from contextlib import closing
+
+    async def run(queue):
+        context = _make_context(sample_db, queue=queue)
+        settings = context.application.bot_data[CHAT_SETTINGS_KEY] = ChatSettings(queue)
+        settings.allow(-2001)
+        message = _FakeMessage(6600, "今汐")
+        update = SimpleNamespace(update_id=1, effective_message=message, effective_user=None,
+                                 effective_chat=SimpleNamespace(id=-2001, type="supergroup"))
+        loop = asyncio.get_running_loop()
+        started, release = asyncio.Event(), threading.Event()
+        method = "begin_delivery" if interrupt == "revoke_before_send" else "confirm_reply"
+        commit = getattr(queue, method)
+
+        def paused(*args, **kwargs):
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(3)
+            return commit(*args, **kwargs)
+
+        monkeypatch.setattr(queue, method, paused)
+        post = asyncio.create_task(channel_post_handler(update, context))
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            if interrupt == "revoke_before_send":
+                revoke = asyncio.create_task(settings.change(-2001, "allowed", False))
+                await asyncio.sleep(0)
+                assert settings.revoked(-2001) and not revoke.done()
+            else:
+                assert len(message.replies) == 1
+                post.cancel()
+                await asyncio.sleep(0)
+        finally:
+            release.set()
+        if interrupt == "revoke_before_send":
+            await asyncio.gather(post, revoke)
+            assert not message.replies and not settings.is_allowed(-2001)
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                await post
+
+    path = tmp_path / "queue.db"
+    with closing(ChannelTaskQueue(storage_path=path)) as queue:
+        asyncio.run(run(queue))
+    with closing(ChannelTaskQueue(storage_path=path)) as reopened:
+        assert reopened.get_delivery_record(-2001, 6600) is None
+        expected = 7601 if interrupt == "cancel_after_send" else None
+        assert ChannelReplyIndex(queue=reopened).get(-2001, 6600) == expected

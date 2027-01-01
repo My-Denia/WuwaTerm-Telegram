@@ -149,19 +149,19 @@ class ChannelReplyIndex:
         row = self._row(chat_id, message_id, now)
         return row is not None and row[0] is None
 
-    def flush_diagnostics(self) -> None:
+    async def flush_diagnostics(self) -> None:
         if not self._diagnostics_dirty:
             return
         value = json.dumps({"last_channel_update": self.last_channel_update,
                             "missed_posts": self.missed_posts()})
+        self._diagnostics_dirty = False
         try:
-            self.queue.write_state(lambda db: db.execute(
+            await self.queue.run(self.queue.write_state, lambda db: db.execute(
                 "INSERT OR REPLACE INTO queue_meta VALUES ('diagnostics', ?)", (value,)
-            ))
+            ).rowcount)
         except OSError:
+            self._diagnostics_dirty = True
             LOGGER.warning("could not save channel diagnostics")
-        else:
-            self._diagnostics_dirty = False
 
     def note_channel_update(self, at: str) -> None:
         # Snapshot with the next missed-post change or orderly shutdown.
@@ -174,17 +174,17 @@ class ChannelReplyIndex:
     def missed_posts(self) -> list[dict]:
         return list(self._missed_posts.values())
 
-    def note_missed_post(self, key: object, row: dict) -> None:
+    async def note_missed_post(self, key: object, row: dict) -> None:
         self._missed_posts[key] = row
         while len(self._missed_posts) > MISSED_POSTS_MAX_ENTRIES:
             del self._missed_posts[next(iter(self._missed_posts))]
         self._diagnostics_dirty = True
-        self.flush_diagnostics()
+        await self.flush_diagnostics()
 
-    def forget_missed_posts(self, *keys: object) -> None:
+    async def forget_missed_posts(self, *keys: object) -> None:
         if [self._missed_posts.pop(key) for key in keys if key in self._missed_posts]:
             self._diagnostics_dirty = True
-            self.flush_diagnostics()
+            await self.flush_diagnostics()
 
     def _count(self, observed: bool, now: float | None) -> int:
         rows = self.queue.read_state(
@@ -256,10 +256,13 @@ class ChannelReplyIndex:
         live_keys = {tuple(r) for r in self.queue.read_state(
             "SELECT chat_id, message_id FROM reply_index WHERE reply_ids IS NOT NULL"
         )}
+        self.queue.on_loop(self._retain_edits, live_keys)
+
+    def _retain_edits(self, live_keys: set[tuple[int, int]]) -> None:
         self._latest_edit_tokens = {k: v for k, v in self._latest_edit_tokens.items() if k in live_keys}
         self._edit_delivery_locks = {k: lk for k, lk in self._edit_delivery_locks.items() if k in live_keys or lk.locked()}
 
-    def claim_original(
+    async def claim_original(
         self,
         chat_id: int,
         message_id: int,
@@ -268,22 +271,22 @@ class ChannelReplyIndex:
         resume_partial: bool = False,
         now: float | None = None,
     ) -> OriginalPostClaim:
+        row = await self.queue.run(self._row, chat_id, message_id, now)
+        # Only the loop owns claims. Check after the read, with no yield
+        # between finding a free key and publishing its producer event.
         key = (chat_id, message_id)
         event = self._in_flight.get(key)
         if event is not None:
             return OriginalPostClaim(key, event, "waiter")
-        if self.get(chat_id, message_id, now=now) is not None:
-            if self.is_partial_delivery(chat_id, message_id, now=now):
+        if row is not None:
+            if row[1] is not None:
                 if resume_partial:
                     event = asyncio.Event()
                     self._in_flight[key] = event
                     return OriginalPostClaim(key, event, "partial_producer")
                 return OriginalPostClaim(key, None, "partial")
-            return OriginalPostClaim(key, None, "done")
-        if not resume_observed and self.was_observed_without_reply(
-            chat_id, message_id, now=now
-        ):
-            return OriginalPostClaim(key, None, "done")
+            if row[0] is not None or not resume_observed:
+                return OriginalPostClaim(key, None, "done")
         event = asyncio.Event()
         self._in_flight[key] = event
         now = self._clock() if now is None else now

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Literal
 
 from .channel_queue import ChannelTaskQueue
@@ -12,6 +13,37 @@ class ChatSettings:
         self.queue = queue
         # Revocations take immediate effect even if SQLite cannot commit.
         self._denied: set[tuple[int, str]] = set()
+        self._revoking: Counter[tuple[int, str]] = Counter()
+        self._revoked: set[int] = set()
+
+    async def change(self, chat_id: int, field: Literal["public", "allowed"], value: bool) -> bool:
+        # An older grant may still be committing when a revoke arrives.
+        key = (chat_id, field)
+        if not value:
+            self._revoking[key] += 1
+        try:
+            if field == "allowed":
+                return await self.queue.run(self.allow if value else self.disallow, chat_id)
+            return await self.queue.run(self.set_public, chat_id, value)
+        finally:
+            if not value:
+                self._revoking[key] -= 1
+                if not self._revoking[key]:
+                    del self._revoking[key]
+
+    def revoked(self, chat_id: int) -> bool:
+        """Synchronous invalidation for a previously authorized Core request."""
+        key = (chat_id, "allowed")
+        return key in self._revoking or key in self._denied or chat_id in self._revoked
+
+    async def allowed(self, chat_id: int) -> bool:
+        if (chat_id, "allowed") in self._revoking:
+            return False
+        return await self.queue.run(self.is_allowed, chat_id) and not self.revoked(chat_id)
+
+    async def public(self, chat_id: int) -> bool:
+        key = (chat_id, "public")
+        return key not in self._revoking and await self.queue.run(self.is_public, chat_id) and key not in self._revoking
 
     def _set(self, chat_id: int, field: Literal["public", "allowed"], value: bool) -> bool:
         key = (chat_id, field)
@@ -23,6 +55,11 @@ class ChatSettings:
             if value else f"UPDATE chat_settings SET {field}=0 WHERE chat_id=? AND {field}=1",
             (chat_id,),
         ).rowcount)
+        if field == "allowed":
+            if value:
+                self._revoked.discard(chat_id)
+            elif changed:
+                self._revoked.add(chat_id)
         self._denied.discard(key)
         return bool(changed)
 

@@ -17,10 +17,12 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+from functools import partial
 import hashlib
 import json
 import logging
@@ -463,11 +465,38 @@ class ChannelTaskQueue:
         self._active_exec_item: tuple[ChannelTask, int | None] | None = None
         self._stop_requested = self._stopped = False
         self._stop_lock = asyncio.Lock()
+        self._db_worker = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="channel-sqlite") if self.storage_path else None
+        )
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._open_and_recover()
 
     # ------------------------------------------------------------------
     # Lifecycle, SQLite setup, WAL verification & legacy migration
     # ------------------------------------------------------------------
+
+    async def run(self, fn: Callable[..., _T], /, *args, **kwargs) -> _T:
+        """Serialize whole state operations, including post-commit bookkeeping.
+
+        Startup, offline tools and private in-memory databases need no handoff.
+        A single worker owns the connection and its TEMP tables during runtime.
+        Drain on repeated cancellation so the caller can settle the actual result.
+        """
+        if self._db_worker is None:
+            return fn(*args, **kwargs)
+        loop = asyncio.get_running_loop()
+        self._loop = loop
+        future = loop.run_in_executor(self._db_worker, partial(fn, *args, **kwargs))
+        cancelled = False
+        while not future.done():
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError:
+                cancelled = True
+        result = future.result()
+        if cancelled:
+            raise asyncio.CancelledError
+        return result
 
     def _usable(self) -> sqlite3.Connection | None:
         return None if self._load_error is not None else self._conn
@@ -488,6 +517,9 @@ class ChannelTaskQueue:
         return self.is_persistence_corrupt() and self.storage_path is not None and self._corrupt_source != "state_import"
 
     def close(self) -> None:
+        if self._db_worker is not None:
+            # Runtime close is itself the last FIFO operation on this worker.
+            self._db_worker.shutdown(wait=False)
         self._close_conn_only()
         for task in self._live_tasks.values():
             _wipe_task(task, task.state)
@@ -1248,7 +1280,7 @@ class ChannelTaskQueue:
     def enqueue(
         self, *, chat_id: int, message_id: int, chat_type: str, plain: str, html: str | None,
         is_edit: bool, update_id: int | None, message_date_ts: float | None, length_limit: int,
-        reason: str, initial_delay_seconds: float | None = None,
+        reason: str, initial_delay_seconds: float | None = None, document: Document | None = None,
     ) -> ChannelTask | None:
         """Enqueue a channel post or merge a newer version for the same post."""
         now = self._clock()
@@ -1320,9 +1352,9 @@ class ChannelTaskQueue:
             return None
         task = self._hydrate_task(row, keep_memory_body=True)
         if act in {"superseded", "buffered_during_inflight"}:
-            task.document = None
             self._counts["superseded"] += 1
         if act in {"superseded", "buffered_during_inflight", "enqueued"}:
+            task.document = document
             self._signal_wakeup()
         return task
 
@@ -1599,9 +1631,30 @@ class ChannelTaskQueue:
             chat_type=task.chat_type, length_limit=task.length_limit, now=now,
         )
 
+    def _timeout_delivery(self, task: ChannelTask, lease_id: int | None) -> None:
+        # A final reply commit may have won while the grace timer fired.
+        delivering, rec = self._task_is_delivering(task, lease_id)
+        if delivering and rec and rec.state == ChannelTaskState.DELIVERING and rec.lease_id == lease_id:
+            self._mark_task_unknown(task, lease_id=lease_id, reason="shutdown_timeout")
+
     async def process_once(self, executor: TaskExecutor, *, now: float | None = None) -> bool:
         """Process at most one due task; returns True if a task was executed."""
-        if self._stop_requested or (task := self.lease_due(now=now)) is None:
+        task = None
+
+        def claim() -> None:
+            nonlocal task
+            task = self.lease_due(now=now)
+
+        try:
+            await self.run(claim)
+        except asyncio.CancelledError:
+            if task is not None:
+                await self.run(self._cancel_lease, task, task.lease_id, now)
+            raise
+        if task is None:
+            return False
+        if self._stop_requested:
+            await self.run(self._cancel_lease, task, task.lease_id, now)
             return False
         lease_id = task.lease_id
         exec_task = asyncio.create_task(executor(task))
@@ -1609,40 +1662,54 @@ class ChannelTaskQueue:
         try:
             outcome = await exec_task
         except asyncio.CancelledError:
-            ts = self._now(now)
             if not exec_task.done():
                 exec_task.cancel()
                 with suppress(BaseException):
                     await exec_task
-            in_del, rec = self._task_is_delivering(task, lease_id)
-            if in_del:
-                reason = rec.reason if (rec and rec.state == ChannelTaskState.DELIVERY_UNKNOWN) else "cancelled_during_delivery"
-                self._mark_task_unknown(task, lease_id=lease_id, reason=reason, now=ts)
-            elif self._conn is not None and (row := _fetch_task_row(self._conn, task.chat_id, task.message_id, lease_id=lease_id)):
-                if row["expires_at"] <= ts:
-                    self.expire(task.chat_id, task.message_id, reason="expired_on_cancel", now=ts, lease_id=lease_id)
-                else:
-                    ok, updated = self._write_tx(
-                        lambda c: c.execute(
-                            "UPDATE queue_tasks SET state='pending', lease_id=NULL, attempts=MAX(0, attempts-1), "
-                            f"updated_at=? WHERE rowid=? RETURNING rowid, {_TASK_COLUMNS}", (ts, row["rowid"]),
-                        ).fetchone(), now=ts,
-                    )
-                    if ok and updated is not None:
-                        self._hydrate_task(updated)
-                        self._signal_wakeup()
+            await self.run(self._cancel_lease, task, lease_id, now)
             raise
         except Exception as exc:  # noqa: BLE001 - worker must never crash loop
-            ts = self._now(now)
-            if self._task_is_delivering(task, lease_id)[0]:
-                self._mark_task_unknown(task, lease_id=lease_id, reason=safe_error_type(exc), now=ts)
-            elif self._conn is not None and _fetch_task_row(self._conn, task.chat_id, task.message_id, lease_id=lease_id):
-                self.fail_or_requeue(task.chat_id, task.message_id, reason=safe_error_type(exc), retryable=True, now=now, lease_id=lease_id)
+            await self.run(self._fail_lease, task, lease_id, now, safe_error_type(exc))
             return True
         finally:
             if self._active_exec_task is exec_task:
                 self._active_exec_task = self._active_exec_item = None
 
+        await self.run(self._settle_outcome, task, lease_id, now, outcome)
+        return True
+
+    def _cancel_lease(self, task: ChannelTask, lease_id: int | None, now: float | None) -> None:
+        ts = self._now(now)
+        in_del, rec = self._task_is_delivering(task, lease_id)
+        if in_del:
+            reason = rec.reason if (rec and rec.state == ChannelTaskState.DELIVERY_UNKNOWN) else "cancelled_during_delivery"
+            self._mark_task_unknown(task, lease_id=lease_id, reason=reason, now=ts)
+        elif self._conn is not None and (row := _fetch_task_row(self._conn, task.chat_id, task.message_id, lease_id=lease_id)):
+            if _fetch_task_row(self._conn, *task.post_key, slot="supersede") is not None:
+                self.fail_or_requeue(*task.post_key, reason="superseded", retryable=True, now=ts, lease_id=lease_id)
+            elif row["expires_at"] <= ts:
+                self.expire(task.chat_id, task.message_id, reason="expired_on_cancel", now=ts, lease_id=lease_id)
+            else:
+                ok, updated = self._write_tx(
+                    lambda c: c.execute(
+                        "UPDATE queue_tasks SET state='pending', lease_id=NULL, attempts=MAX(0, attempts-1), "
+                        f"updated_at=? WHERE rowid=? RETURNING rowid, {_TASK_COLUMNS}", (ts, row["rowid"]),
+                    ).fetchone(), now=ts,
+                )
+                if ok and updated is not None:
+                    self._hydrate_task(updated)
+                    self._signal_wakeup()
+
+    def _fail_lease(self, task: ChannelTask, lease_id: int | None, now: float | None, reason: str) -> None:
+        ts = self._now(now)
+        if self._task_is_delivering(task, lease_id)[0]:
+            self._mark_task_unknown(task, lease_id=lease_id, reason=reason, now=ts)
+        elif self._conn is not None and _fetch_task_row(self._conn, task.chat_id, task.message_id, lease_id=lease_id):
+            self.fail_or_requeue(task.chat_id, task.message_id, reason=reason, retryable=True, now=now, lease_id=lease_id)
+
+    def _settle_outcome(
+        self, task: ChannelTask, lease_id: int | None, now: float | None, outcome: TaskExecutionOutcome,
+    ) -> None:
         rec = self.get_delivery_record(task.chat_id, task.message_id, now=now)
         if outcome.status == "delivery_unknown" or (rec is not None and rec.state == ChannelTaskState.DELIVERY_UNKNOWN):
             self._mark_task_unknown(task, lease_id=lease_id, reason=outcome.reason or (rec.reason if rec else "delivery_unknown"), now=now)
@@ -1659,11 +1726,11 @@ class ChannelTaskQueue:
                 task.chat_id, task.message_id, reason=outcome.reason or ("retry" if retry else "failed"),
                 retryable=retry, now=now, lease_id=lease_id, min_delay_seconds=outcome.retry_after_seconds if retry else 0.0,
             )
-        return True
 
     def start(self, executor: TaskExecutor, *, poll_interval_seconds: float = DEFAULT_QUEUE_POLL_INTERVAL_SECONDS) -> None:
         self._stop_requested = self._stopped = False
         loop = asyncio.get_running_loop()
+        self._loop = loop
         if self._worker_task is None or self._worker_task.done():
             self._worker_task = loop.create_task(self._run_worker(executor), name="wuwaterm-channel-queue-worker")
         if self._sweeper_task is None or self._sweeper_task.done():
@@ -1685,11 +1752,11 @@ class ChannelTaskQueue:
                 exec_task, exec_item = self._active_exec_task, self._active_exec_item
                 if exec_task is not None and not exec_task.done() and exec_item is not None:
                     active_task, active_lease = exec_item
-                    if self._task_is_delivering(active_task, active_lease)[0]:
+                    if (await self.run(self._task_is_delivering, active_task, active_lease))[0]:
                         try:
                             await asyncio.wait_for(asyncio.shield(worker_task), timeout=self.shutdown_delivery_grace_seconds)
                         except asyncio.TimeoutError:
-                            self._mark_task_unknown(active_task, lease_id=active_lease, reason="shutdown_timeout")
+                            await self.run(self._timeout_delivery, active_task, active_lease)
                             if not exec_task.done():
                                 exec_task.cancel()
                             await _cancel_task(worker_task)
@@ -1699,7 +1766,8 @@ class ChannelTaskQueue:
                 else:
                     await _cancel_task(worker_task)
             if self._load_error is None:
-                self.prune_expired()
+                await self.run(self.prune_expired)
+            self._loop = None
             self._stopped = True
 
     async def _wait_event(self, event: asyncio.Event, wait_seconds: float | None) -> None:
@@ -1714,9 +1782,9 @@ class ChannelTaskQueue:
     async def _run_expiry_sweeper(self, *, poll_interval_seconds: float) -> None:
         while not self._stop_requested:
             try:
-                self.prune_expired()
+                await self.run(self.prune_expired)
                 self._expiry_wakeup.clear()
-                await self._wait_event(self._expiry_wakeup, self._next_wait_seconds(None, expiry_only=True))
+                await self._wait_event(self._expiry_wakeup, await self.run(self._next_wait_seconds, expiry_only=True))
             except asyncio.CancelledError:
                 return
             except Exception as exc:  # noqa: BLE001 - keep sweeper alive
@@ -1738,7 +1806,7 @@ class ChannelTaskQueue:
                 await asyncio.sleep(0)
                 continue
             self._wakeup.clear()
-            await self._wait_event(self._wakeup, self._next_wait_seconds(None))
+            await self._wait_event(self._wakeup, await self.run(self._next_wait_seconds))
 
     def _next_deadline(self, *, expiry_only: bool = False) -> float | None:
         if (conn := self._usable()) is None:
@@ -1800,11 +1868,16 @@ class ChannelTaskQueue:
             dropped_persistence_locked=self._counts["dropped_persistence_locked"],
         )
 
+    def on_loop(self, fn, *args) -> None:
+        if self._loop is not None and self._loop.is_running():
+            self._loop.call_soon_threadsafe(fn, *args)
+        else:
+            fn(*args)
+
     def _signal_wakeup(self) -> None:
-        with suppress(RuntimeError):
-            asyncio.get_running_loop()
-            self._wakeup.set()
-            self._expiry_wakeup.set()
+        if self._worker_task or self._sweeper_task:
+            self.on_loop(self._wakeup.set)
+            self.on_loop(self._expiry_wakeup.set)
 
 
 def export_queue_to_legacy_json(db_path: str | Path, json_path: str | Path) -> None:

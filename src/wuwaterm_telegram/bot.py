@@ -769,7 +769,7 @@ async def _say_result_lost(
     """One best-effort notice, in a chat that is still allowed."""
     if is_group_chat(update):
         chat = update.effective_chat
-        if chat is None or not context.application.bot_data[CHAT_SETTINGS_KEY].is_allowed(chat.id):
+        if chat is None or not await context.application.bot_data[CHAT_SETTINGS_KEY].allowed(chat.id):
             return
     try:
         await reply_to_user(update, notice)
@@ -1024,14 +1024,18 @@ async def _stop_channel_delivery_and_queue(bot_data: dict) -> None:
                 await op_registry.wait_released(op, timeout=remaining)
         if isinstance(queue, ChannelTaskQueue):
             for op in op_registry.get_delivering():
-                rec = queue.get_delivery_record(*op.post_key)
-                if rec is not None and rec.state == ChannelTaskState.DELIVERING:
-                    queue.mark_delivery_unknown(
-                        *op.post_key, reason="shutdown_timeout", is_edit=rec.is_edit,
-                        update_id=rec.update_id, message_date_ts=rec.message_date_ts,
-                        expected_chunks=rec.expected_chunks, lease_id=rec.lease_id,
-                        source=rec.source, chat_type=rec.chat_type, length_limit=rec.length_limit,
-                    )
+                await queue.run(_timeout_direct_delivery, queue, op.post_key)
+
+
+def _timeout_direct_delivery(queue: ChannelTaskQueue, key: tuple[int, int]) -> None:
+    rec = queue.get_delivery_record(*key)
+    if rec is not None and rec.state == ChannelTaskState.DELIVERING:
+        queue.mark_delivery_unknown(
+            *key, reason="shutdown_timeout", is_edit=rec.is_edit,
+            update_id=rec.update_id, message_date_ts=rec.message_date_ts,
+            expected_chunks=rec.expected_chunks, lease_id=rec.lease_id,
+            source=rec.source, chat_type=rec.chat_type, length_limit=rec.length_limit,
+        )
 
 
 async def _stop_channel_queue_on_stop(application: Application) -> None:
@@ -1058,7 +1062,7 @@ async def _close_backend_on_shutdown(application: Application) -> None:
     finally:
         if isinstance(queue := bot_data.get(CHANNEL_QUEUE_KEY), ChannelTaskQueue):
             try:
-                queue.close()
+                await queue.run(queue.close)
             except Exception as exc:  # noqa: BLE001 - report original error below
                 errors.append(exc)
     if errors:
@@ -1510,7 +1514,7 @@ async def public_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     elif arg in {"", "status"}:
         await reply_to_user(
             update,
-            PUBLIC_STATUS_ON if settings.is_public(chat.id) else PUBLIC_STATUS_OFF,
+            PUBLIC_STATUS_ON if await settings.public(chat.id) else PUBLIC_STATUS_OFF,
         )
     else:
         await reply_to_user(update, PUBLIC_USAGE_NOTICE)
@@ -1525,7 +1529,7 @@ async def _persist_public(
     an error reaches this boundary; the command reports failure either way.
     """
     try:
-        settings.set_public(chat_id, value)
+        await settings.change(chat_id, "public", value)
         return True
     except OSError as exc:
         LOGGER.warning(
@@ -1599,9 +1603,9 @@ async def _leave_chat_quietly(
         )
 
 
-def _try_persist(action, chat_id: int) -> bool:
+async def _try_persist(settings: ChatSettings, chat_id: int, value: bool) -> bool:
     try:
-        action(chat_id)
+        await settings.change(chat_id, "allowed", value)
         return True
     except OSError as exc:
         LOGGER.warning(
@@ -1632,7 +1636,7 @@ async def my_chat_member_handler(
         and adder is not None
         and adder.id == config.owner_user_id
     ):
-        outcome = _try_persist(settings.allow, chat.id)
+        outcome = await _try_persist(settings, chat.id, True)
         if not outcome:
             # Could not persist the authorization (disk full / read-only). Fail
             # closed: leave rather than stay in a chat we cannot remember
@@ -1649,7 +1653,7 @@ async def my_chat_member_handler(
             chat.type,
         )
         return
-    if settings.is_allowed(chat.id):
+    if await settings.allowed(chat.id):
         LOGGER.info(
             "added to authorized chat chat=%s type=%s", redact_id(chat.id), chat.type
         )
@@ -1708,7 +1712,7 @@ async def grant_command(
         assert update.effective_chat is not None
         target = update.effective_chat.id
     elif arg in {"", "list"}:
-        await reply_to_user(update, _grant_list_text(settings.allowed_chats()))
+        await reply_to_user(update, _grant_list_text(await settings.queue.run(settings.allowed_chats)))
         return
     else:
         try:
@@ -1716,7 +1720,7 @@ async def grant_command(
         except ValueError:
             await reply_to_user(update, GRANT_USAGE)
             return
-    outcome = _try_persist(settings.allow, target)
+    outcome = await _try_persist(settings, target, True)
     if not outcome:
         await reply_to_user(update, SETTINGS_SAVE_FAILED_NOTICE)
         return
@@ -1741,7 +1745,7 @@ async def revoke_command(
     if is_group_chat(update) and not arg:
         assert update.effective_chat is not None
         cid = update.effective_chat.id
-        outcome = _try_persist(settings.disallow, cid)
+        outcome = await _try_persist(settings, cid, False)
         if outcome:
             note = f"已撤销本群授权并退出本群（chat_id={cid}）\nRevoked; leaving this chat (chat_id={cid})."
         else:
@@ -1766,7 +1770,7 @@ async def revoke_command(
     except ValueError:
         await reply_to_user(update, REVOKE_USAGE)
         return
-    outcome = _try_persist(settings.disallow, target)
+    outcome = await _try_persist(settings, target, False)
     await _leave_chat_quietly(context, target)
     if outcome:
         note = f"已撤销并退出 / Revoked and left chat_id={target}"
@@ -1829,7 +1833,7 @@ async def _unknown_deliveries_command(
     current_chat_id = chat.id if chat is not None else None
     if not is_owner and (
         not is_group_chat(update) or current_chat_id is None
-        or not settings.is_allowed(current_chat_id)
+        or not await settings.allowed(current_chat_id)
         or not await _is_group_admin(update, context, use_cache=False)
     ):
         return
@@ -1846,7 +1850,7 @@ async def _unknown_deliveries_command(
     if action == "reset-corrupt":
         if not is_owner:
             return
-        ok, status = queue.reset_corrupt_persistence(backup=True)
+        ok, status = await queue.run(queue.reset_corrupt_persistence, backup=True)
         if ok:
             msg = "已备份原损坏队列文件并重置队列，频道投递锁定已解除。\nCorrupt queue file backed up and queue reset; channel delivery lock cleared."
         elif status == "not_corrupt":
@@ -1884,7 +1888,7 @@ async def _unknown_deliveries_command(
                 except ValueError:
                     await reply_to_user(update, UNKNOWN_DELIVERY_USAGE)
                     return
-        records, qstats = queue.list_delivery_unknown(chat_id=scope_chat_id), queue.stats()
+        records, qstats = await queue.run(queue.list_delivery_unknown, chat_id=scope_chat_id), await queue.run(queue.stats)
         if not records:
             msg = (
                 f"当前没有未知投递记录（总计 {qstats.delivery_unknown}/{qstats.unknown_cap}）。\n"
@@ -1921,7 +1925,7 @@ async def _unknown_deliveries_command(
         return
 
     if action == "discard":
-        ok, status = queue.discard_delivery_unknown(target_chat_id, target_msg_id)
+        ok, status = await queue.run(queue.discard_delivery_unknown, target_chat_id, target_msg_id)
         if not ok:
             msg = (
                 "丢弃失败：持久化写入失败，状态未更改。\nDiscard failed: persistence write failed (state unchanged)."
@@ -1929,20 +1933,20 @@ async def _unknown_deliveries_command(
                 else f"未找到未知投递记录（msg={target_msg_id}）。\nUnknown delivery record not found (msg={target_msg_id})."
             )
         elif is_owner:
-            qstats = queue.stats()
+            qstats = await queue.run(queue.stats)
             msg = (f"已显式丢弃未知投递记录（msg={target_msg_id}），当前剩余 {qstats.delivery_unknown}/{qstats.unknown_cap}。\n"
                    f"Discarded unknown delivery record (msg={target_msg_id}); remaining {qstats.delivery_unknown}/{qstats.unknown_cap}.")
         else:
-            rem = len(queue.list_delivery_unknown(chat_id=current_chat_id))
+            rem = len(await queue.run(queue.list_delivery_unknown, chat_id=current_chat_id))
             msg = (f"已显式丢弃本群未知投递记录（msg={target_msg_id}），本群剩余 {rem} 条。\n"
                    f"Discarded unknown delivery record (msg={target_msg_id}); {rem} remaining in this chat.")
         await reply_to_user(update, msg)
         return
 
-    if not settings.is_allowed(target_chat_id):
+    if not await settings.allowed(target_chat_id):
         await reply_to_user(update, "目标群未授权，无法重发。\nTarget chat is not authorized.")
         return
-    if not queue.has_delivery_unknown(target_chat_id, target_msg_id):
+    if not await queue.run(queue.has_delivery_unknown, target_chat_id, target_msg_id):
         await reply_to_user(
             update,
             f"未找到未知投递记录（msg={target_msg_id}），未发送。\n"
@@ -2022,7 +2026,7 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     channel_queue = bot_data.get(CHANNEL_QUEUE_KEY)
     await reply_to_user(
         update,
-        _status_text(
+        await _status_text(
             config, bot_data[CHAT_SETTINGS_KEY], bot_data[CHANNEL_REPLY_INDEX_KEY], channel_runtime,
             channel_queue=channel_queue if isinstance(channel_queue, ChannelTaskQueue) else None,
             remote_meta=await _probe_remote_meta(context),
@@ -2044,7 +2048,7 @@ def _about_text(config: BotConfig, *, remote_meta: CoreMeta | None = None) -> st
     )
 
 
-def _status_text(
+async def _status_text(
     config: BotConfig, settings: ChatSettings, reply_index: ChannelReplyIndex,
     channel_runtime: ChannelRuntime, *, channel_queue: ChannelTaskQueue | None = None,
     remote_meta: CoreMeta | None = None,
@@ -2066,7 +2070,7 @@ def _status_text(
     skipped_llm_budget, skipped_queue_full = skipped.get("llm_budget", 0), skipped.get("queue_full", 0)
     skipped_other = sum(v for k, v in skipped.items() if k not in ("llm_budget", "queue_full"))
     queue = channel_queue or reply_index.queue
-    qstats = queue.stats()
+    qstats = await queue.run(queue.stats)
     reply_persist = "on" if reply_index.queue.storage_path is not None else "off"
     if qstats.persistence_corrupt:
         queue_health, reply_persist = f"corrupt ({qstats.persistence_error})", "locked"
@@ -2081,7 +2085,7 @@ def _status_text(
         "", "运行概况 / Runtime",
         f"Core backend: http\n{remote_lines}Dictionary terms: {term_count}",
         f"Data profile: {profile}", f"Data commit: {short_commit}", f"LLM configured: {llm}",
-        f"Authorized chats: {settings.allowed_count()}", f"Public chats: {settings.public_count()}",
+        f"Authorized chats: {await settings.queue.run(settings.allowed_count)}", f"Public chats: {await settings.queue.run(settings.public_count)}",
         f"Rate limit: {config.rate_limit_per_minute}/min per chat",
         f"Public LLM input limit: {LLM_INPUT_CHAR_LIMIT}",
         f"Trusted/channel text limit: {config.channel_text_limit}",
@@ -2090,7 +2094,7 @@ def _status_text(
         "", "频道投递与跳过 / Channel delivery",
         _missed_post_lines(reply_index),
         f"Channel autotranslate: {'on' if config.channel_autotranslate else 'off'}",
-        f"Tracked channel posts: {reply_index.entry_count()}",
+        f"Tracked channel posts: {await reply_index.queue.run(reply_index.entry_count)}",
         f"Channel translation active: {snap.active}",
         f"Channel translation pending: {snap.pending}",
         f"Channel translation high-water: {snap.high_water}",
@@ -2296,11 +2300,13 @@ async def _translation_actor(
         if chat is None:
             return False
         settings: ChatSettings = context.application.bot_data[CHAT_SETTINGS_KEY]
-        if not settings.is_allowed(chat.id):
+        if not await settings.allowed(chat.id):
             return False
         if _is_owner(update, config):
             return TranslationActor("owner", trusted=True, rate_limited=False)
         admin = await _is_group_admin(update, context, use_cache=use_cache)
+        if settings.revoked(chat.id):
+            return False
         if admin:
             return TranslationActor("group_admin", trusted=True, rate_limited=False)
         message = update.effective_message
@@ -2309,7 +2315,7 @@ async def _translation_actor(
             or getattr(message, "sender_chat", None) is not None
         ):
             return False
-        if settings.is_public(chat.id):
+        if await settings.public(chat.id):
             return TranslationActor("public_member", trusted=False, rate_limited=True)
         return admin
     chat = update.effective_chat
