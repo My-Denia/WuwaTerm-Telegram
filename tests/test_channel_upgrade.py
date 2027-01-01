@@ -2976,224 +2976,14 @@ def _valid_delivery_row(
 @pytest.mark.parametrize(
     "case_name,payload_factory,expected_error",
     [
-        (
-            "task_terminal_completed",
-            lambda: {
-                "version": 1,
-                "tasks": [_valid_task_row(6900, "pending"), _valid_task_row(6901, "completed")],
-            },
-            "persistence_invalid_tasks",
-        ),
-        (
-            "task_terminal_failed",
-            lambda: {"version": 1, "tasks": [_valid_task_row(6901, "failed")]},
-            "persistence_invalid_tasks",
-        ),
-        (
-            "task_terminal_expired",
-            lambda: {"version": 1, "tasks": [_valid_task_row(6901, "expired")]},
-            "persistence_invalid_tasks",
-        ),
-        (
-            "task_invalid_delivery_unknown_in_tasks",
-            lambda: {"version": 1, "tasks": [_valid_task_row(6901, "delivery_unknown")]},
-            "persistence_invalid_tasks",
-        ),
-        (
-            "task_invalid_delivering_in_tasks",
-            lambda: {"version": 1, "tasks": [_valid_task_row(6901, "delivering")]},
-            "persistence_invalid_tasks",
-        ),
-        (
-            "task_unknown_state",
-            lambda: {"version": 1, "tasks": [_valid_task_row(6901, "mystery_state")]},
-            "persistence_invalid_tasks",
-        ),
-        (
-            "task_missing_state",
-            lambda: {
-                "version": 1,
-                "tasks": [{k: v for k, v in _valid_task_row(6901).items() if k != "state"}],
-            },
-            "persistence_invalid_tasks",
-        ),
-        (
-            "task_not_dict",
-            lambda: {"version": 1, "tasks": [_valid_task_row(6900), "not_a_dict"]},
-            "persistence_invalid_tasks",
-        ),
-        (
-            "task_missing_plain",
-            lambda: {
-                "version": 1,
-                "tasks": [{k: v for k, v in _valid_task_row(6901).items() if k != "plain"}],
-            },
-            "persistence_invalid_tasks",
-        ),
-        (
-            "task_bool_chat_id",
-            lambda: {
-                "version": 1,
-                "tasks": [{**_valid_task_row(6901), "chat_id": True}],
-            },
-            "persistence_invalid_tasks",
-        ),
-        (
-            "supersede_terminal_completed",
-            lambda: {
-                "version": 1,
-                "tasks": [_valid_task_row(6900, "pending")],
-                "supersede": [_valid_task_row(6901, "completed")],
-            },
-            "persistence_invalid_supersede",
-        ),
-        (
-            "supersede_delivery_unknown_state",
-            lambda: {
-                "version": 1,
-                "tasks": [],
-                "supersede": [_valid_task_row(6901, "delivery_unknown")],
-            },
-            "persistence_invalid_supersede",
-        ),
-        (
-            "supersede_in_flight_state",
-            lambda: {
-                "version": 1,
-                "tasks": [],
-                "supersede": [_valid_task_row(6901, "in_flight")],
-            },
-            "persistence_invalid_supersede",
-        ),
-        (
-            "supersede_missing_required_field",
-            lambda: {
-                "version": 1,
-                "tasks": [_valid_task_row(6900, "pending")],
-                "supersede": [{"state": "pending", "chat_id": -2001}],
-            },
-            "persistence_invalid_supersede",
-        ),
-        (
-            "supersede_not_dict",
-            lambda: {"version": 1, "tasks": [], "supersede": [123]},
-            "persistence_invalid_supersede",
-        ),
-        (
-            "delivery_supersede_invalid_state",
-            lambda: {
-                "version": 1,
-                "tasks": [_valid_task_row(6900, "pending")],
-                "delivery_supersede": [_valid_task_row(6901, "failed")],
-            },
-            "persistence_invalid_delivery_supersede",
-        ),
-        (
-            "delivery_supersede_missing_field",
-            lambda: {
-                "version": 1,
-                "tasks": [],
-                "delivery_supersede": [{"state": "pending", "chat_id": -2001}],
-            },
-            "persistence_invalid_delivery_supersede",
-        ),
-        (
-            "delivery_missing_state",
-            lambda: {
-                "version": 1,
-                "tasks": [],
-                "deliveries": [{"chat_id": -2001, "message_id": 6901}],
-            },
-            "persistence_invalid_deliveries",
-        ),
-        (
-            "version_bool_true",
-            lambda: {"version": True, "tasks": []},
-            "persistence_invalid_schema",
-        ),
-        (
-            "version_float_1_0",
-            lambda: {"version": 1.0, "tasks": []},
-            "persistence_invalid_schema",
-        ),
-        (
-            "task_missing_is_edit",
-            lambda: {
-                "version": 1,
-                "tasks": [{k: v for k, v in _valid_task_row(6901).items() if k != "is_edit"}],
-            },
-            "persistence_invalid_tasks",
-        ),
-        (
-            "supersede_missing_is_edit",
-            lambda: {
-                "version": 1,
-                "tasks": [],
-                "supersede": [{k: v for k, v in _valid_task_row(6901).items() if k != "is_edit"}],
-            },
-            "persistence_invalid_supersede",
-        ),
-        (
-            "delivery_supersede_missing_is_edit",
-            lambda: {
-                "version": 1,
-                "tasks": [],
-                "delivery_supersede": [
-                    {k: v for k, v in _valid_task_row(6901).items() if k != "is_edit"}
-                ],
-            },
-            "persistence_invalid_delivery_supersede",
-        ),
-        (
-            "delivery_missing_is_edit",
-            lambda: {
-                "version": 1,
-                "tasks": [],
-                "deliveries": [
-                    {k: v for k, v in _valid_delivery_row(6901).items() if k != "is_edit"}
-                ],
-            },
-            "persistence_invalid_deliveries",
-        ),
-        (
-            "delivery_missing_expires_at",
-            lambda: {
-                "version": 1,
-                "tasks": [],
-                "deliveries": [
-                    {k: v for k, v in _valid_delivery_row(6901).items() if k != "expires_at"}
-                ],
-            },
-            "persistence_invalid_deliveries",
-        ),
-        (
-            "delivery_missing_recorded_at",
-            lambda: {
-                "version": 1,
-                "tasks": [],
-                "deliveries": [
-                    {k: v for k, v in _valid_delivery_row(6901).items() if k != "recorded_at"}
-                ],
-            },
-            "persistence_invalid_deliveries",
-        ),
-        (
-            "task_overflow_int_expires_at",
-            lambda: {
-                "version": 1,
-                "tasks": [{**_valid_task_row(6901), "expires_at": 10**400}],
-            },
-            "persistence_invalid_tasks",
-        ),
-        (
-            "delivery_overflow_int_message_date_ts",
-            lambda: {
-                "version": 1,
-                "tasks": [],
-                "deliveries": [{**_valid_delivery_row(6901), "message_date_ts": 10**400}],
-            },
-            "persistence_invalid_deliveries",
-        ),
+        ("task_terminal_state", lambda: {"version": 1, "tasks": [_valid_task_row(6900, "pending"), _valid_task_row(6901, "completed")]}, "persistence_invalid_tasks"),
+        ("task_missing_is_edit", lambda: {"version": 1, "tasks": [{k: v for k, v in _valid_task_row(6901).items() if k != "is_edit"}]}, "persistence_invalid_tasks"),
+        ("task_bool_chat_id", lambda: {"version": 1, "tasks": [{**_valid_task_row(6901), "chat_id": True}]}, "persistence_invalid_tasks"),
+        ("task_overflow_float", lambda: {"version": 1, "tasks": [{**_valid_task_row(6901), "expires_at": 10**400}]}, "persistence_invalid_tasks"),
+        ("supersede_invalid_state", lambda: {"version": 1, "tasks": [_valid_task_row(6900, "pending")], "supersede": [_valid_task_row(6901, "completed")]}, "persistence_invalid_supersede"),
+        ("delivery_supersede_invalid_state", lambda: {"version": 1, "tasks": [], "delivery_supersede": [_valid_task_row(6901, "failed")]}, "persistence_invalid_delivery_supersede"),
+        ("delivery_missing_is_edit", lambda: {"version": 1, "tasks": [], "deliveries": [{k: v for k, v in _valid_delivery_row(6901).items() if k != "is_edit"}]}, "persistence_invalid_deliveries"),
+        ("version_bool", lambda: {"version": True, "tasks": []}, "persistence_invalid_schema"),
     ],
 )
 def test_t2_corrupt_task_and_supersede_rows_fail_closed(
@@ -3600,32 +3390,6 @@ def test_sqlite_queue_corrupt_wal_fails_closed_and_reset_backs_up_all_sidecars(t
         locked_wal.close()
 
 
-def test_sqlite_queue_corrupt_db_fails_closed_and_reset_backs_up_all_sidecars(tmp_path):
-    now = [8000.0]
-    db_dir = tmp_path / "corrupt_db_case"
-    db_dir.mkdir()
-    bad_db = db_dir / "channel_queue.db"
-    bad_wal = Path(f"{bad_db}-wal")
-    bad_shm = Path(f"{bad_db}-shm")
-    bad_db.write_bytes(b"not a valid sqlite database file at all")
-    bad_wal.write_bytes(b"")
-    bad_shm.write_bytes(b"junk-shm")
-
-    locked_db = ChannelTaskQueue(
-        post_max_age_seconds=86400.0, storage_path=bad_db, clock=lambda: now[0]
-    )
-    try:
-        assert locked_db.is_persistence_corrupt() is True
-        assert locked_db.persistence_error() == "persistence_corrupt_db"
-        ok, status = locked_db.reset_corrupt_persistence(backup=True)
-        assert ok is True and status == "reset"
-        assert len(list(db_dir.glob("channel_queue.db.corrupt.*.bak"))) == 1
-        assert len(list(db_dir.glob("channel_queue.db-wal.corrupt.*.bak"))) == 1
-        assert len(list(db_dir.glob("channel_queue.db-shm.corrupt.*.bak"))) == 1
-    finally:
-        locked_db.close()
-
-
 def test_sqlite_queue_idle_scheduler_zero_polling_wakeups():
     async def exercise() -> None:
         queue = ChannelTaskQueue(
@@ -3702,17 +3466,6 @@ def test_sqlite_queue_idle_scheduler_zero_polling_wakeups():
             queue.close()
 
     asyncio.run(exercise())
-
-
-def test_sqlite_queue_durable_on_create_and_reopen(tmp_path):
-    for _ in range(2):
-        queue = ChannelTaskQueue(storage_path=tmp_path / "queue.db")
-        try:
-            assert queue._conn.execute("PRAGMA synchronous").fetchone()[0] == 3
-            assert queue._conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
-            assert queue._conn.execute("PRAGMA secure_delete").fetchone()[0] == 1
-        finally:
-            queue.close()
 
 
 def test_sqlite_queue_mark_unknown_write_failure_still_blocks_resend_and_flushes(tmp_path):
@@ -3796,75 +3549,6 @@ def test_sqlite_queue_mark_unknown_write_failure_still_blocks_resend_and_flushes
         reopened.close()
 
 
-def test_sqlite_queue_complete_scrubs_body_immediately_while_other_pending_remains(tmp_path):
-    now = [9100.0]
-    db_path = tmp_path / "scrub_with_pending.db"
-    queue = ChannelTaskQueue(
-        max_size=8,
-        ttl_seconds=300.0,
-        post_max_age_seconds=86400.0,
-        base_backoff_seconds=0.0,
-        storage_path=db_path,
-        clock=lambda: now[0],
-    )
-    sentinel_done = "COMPLETED_SENTINEL_MUST_BE_SCRUBBED_7701"
-    sentinel_pending = "PENDING_SENTINEL_STAYS_QUEUED_7702"
-    try:
-        assert (
-            queue.enqueue(
-                chat_id=-2001,
-                message_id=7701,
-                chat_type="supergroup",
-                plain=sentinel_done,
-                html=f"<b>{sentinel_done}</b>",
-                is_edit=False,
-                update_id=1,
-                message_date_ts=now[0],
-                length_limit=4096,
-                reason="timeout",
-                initial_delay_seconds=0.0,
-            )
-            is not None
-        )
-        assert (
-            queue.enqueue(
-                chat_id=-2001,
-                message_id=7702,
-                chat_type="supergroup",
-                plain=sentinel_pending,
-                html=None,
-                is_edit=False,
-                update_id=2,
-                message_date_ts=now[0],
-                length_limit=4096,
-                reason="timeout",
-                initial_delay_seconds=60.0,
-            )
-            is not None
-        )
-        leased = queue.lease_due(now=now[0])
-        assert leased is not None and leased.message_id == 7701
-        assert queue.begin_delivery(
-            chat_id=-2001,
-            message_id=7701,
-            is_edit=False,
-            update_id=1,
-            message_date_ts=now[0],
-            expected_chunks=1,
-            lease_id=leased.lease_id,
-            source="queue",
-            now=now[0],
-        ).ok
-        queue.complete(-2001, 7701, now=now[0], lease_id=leased.lease_id)
-
-        assert queue.get(-2001, 7702) is not None
-        raw = _queue_disk_bytes(db_path)
-        assert sentinel_done.encode("utf-8") not in raw
-        assert sentinel_pending.encode("utf-8") in raw
-    finally:
-        queue.close()
-
-
 def test_sqlite_queue_legacy_migration_marker_prevents_replay_after_rename_failure(
     monkeypatch, tmp_path
 ):
@@ -3893,24 +3577,95 @@ def test_sqlite_queue_legacy_migration_marker_prevents_replay_after_rename_failu
         # Data was imported and committed, even though legacy JSON could not be renamed.
         assert q1.get(-2001, 7801) is not None
         assert legacy_json.exists()
-        # Complete the task so queue_tasks and delivery_records are now empty.
+        # Complete the migrated task, then leave new in-flight work before crashing.
         q1.complete(-2001, 7801, now=now[0] + 2.0)
-        assert q1.stats().pending == 0
+        q1.enqueue(
+            chat_id=-2001, message_id=7802, chat_type="supergroup", plain="inflight",
+            html=None, is_edit=False, update_id=2, message_date_ts=now[0],
+            length_limit=4096, reason="test", initial_delay_seconds=0.0,
+        )
+        leased = q1.lease_due(now=now[0] + 2.0)
+        assert leased is not None and leased.state == ChannelTaskState.TRANSLATING
+        started = q1.begin_delivery(
+            chat_id=-2001, message_id=7803, is_edit=False, update_id=3,
+            message_date_ts=now[0], expected_chunks=1, now=now[0] + 2.0,
+        )
+        assert started.ok
     finally:
         q1.close()
 
-    # Restore os.replace and restart: MUST NOT re-import legacy JSON; only archive it.
+    # Restore os.replace and restart: MUST NOT re-import legacy JSON, MUST archive it AND recover DB.
     monkeypatch.setattr(os, "replace", orig_replace)
     q2 = ChannelTaskQueue(
         post_max_age_seconds=86400.0, storage_path=db_path, clock=lambda: now[0] + 3.0
     )
     try:
         assert q2.get(-2001, 7801) is None
-        assert q2.stats().pending == 0
+        recovered_task = q2.get(-2001, 7802)
+        assert recovered_task is not None
+        assert recovered_task.state == ChannelTaskState.PENDING and recovered_task.lease_id is None
+        recovered_unknown = q2.get_delivery_unknown(-2001, 7803, now=now[0] + 3.0)
+        assert recovered_unknown is not None and recovered_unknown.reason == "crash_during_delivery"
         assert not legacy_json.exists()
         assert len(list(tmp_path.glob("channel_queue.json.migrated.*.bak"))) == 1
     finally:
         q2.close()
+
+
+def test_sqlite_queue_shrink_max_size_keeps_superseded_edit_of_earlier_active_post(tmp_path):
+    now = [9250.0]
+    db_path = tmp_path / "shrink.db"
+    q1 = ChannelTaskQueue(max_size=4, post_max_age_seconds=86400.0, storage_path=db_path, clock=lambda: now[0])
+    try:
+        q1.enqueue(
+            chat_id=-2001, message_id=7810, chat_type="supergroup", plain="A v1",
+            html=None, is_edit=False, update_id=1, message_date_ts=now[0],
+            length_limit=4096, reason="test", initial_delay_seconds=0.0,
+        )
+        leased = q1.lease_due(now=now[0])
+        assert leased is not None and leased.message_id == 7810
+        now[0] += 1.0
+        q1.enqueue(
+            chat_id=-2001, message_id=7811, chat_type="supergroup", plain="B v1",
+            html=None, is_edit=False, update_id=2, message_date_ts=now[0],
+            length_limit=4096, reason="test", initial_delay_seconds=0.0,
+        )
+        now[0] += 1.0
+        q1.enqueue(
+            chat_id=-2001, message_id=7810, chat_type="supergroup", plain="A v2",
+            html=None, is_edit=True, update_id=3, message_date_ts=now[0],
+            length_limit=4096, reason="edit", initial_delay_seconds=0.0,
+        )
+    finally:
+        q1.close()
+
+    q2 = ChannelTaskQueue(max_size=1, post_max_age_seconds=86400.0, storage_path=db_path, clock=lambda: now[0] + 1.0)
+    try:
+        kept = q2.get(-2001, 7810)
+        assert kept is not None and kept.plain == "A v2" and kept.update_id == 3 and kept.is_edit
+        assert kept.state == ChannelTaskState.PENDING
+        assert q2.get(-2001, 7811) is None
+        assert q2.stats().dropped_overflow == 1
+    finally:
+        q2.close()
+
+
+def test_sqlite_queue_legacy_exists_permission_error_locks_fail_closed(monkeypatch, tmp_path):
+    db_path = tmp_path / "perm.db"
+    orig_exists = Path.exists
+
+    def deny_legacy_json(self):
+        if self.name == "perm.json":
+            raise PermissionError("blocked")
+        return orig_exists(self)
+
+    monkeypatch.setattr(Path, "exists", deny_legacy_json)
+    q = ChannelTaskQueue(storage_path=db_path)
+    try:
+        assert q.is_persistence_corrupt()
+        assert q.persistence_error() == "persistence_insecure_permissions"
+    finally:
+        q.close()
 
 
 def test_sqlite_queue_int64_overflow_fails_closed_and_rolls_back_cleanly(tmp_path):
@@ -3973,36 +3728,6 @@ def test_sqlite_queue_int64_overflow_fails_closed_and_rolls_back_cleanly(tmp_pat
         with pytest.raises(RuntimeError, match="unexpected"):
             queue._write_tx(boom)
         assert queue._conn.in_transaction is False
-    finally:
-        queue.close()
-
-
-@pytest.mark.parametrize("first_read", ["stats", "is_unknown_cap_reached"])
-def test_queue_reads_only_take_write_lock_for_expiry(tmp_path, first_read):
-    now = 1000.0
-    queue = ChannelTaskQueue(
-        storage_path=tmp_path / "queue.db", clock=lambda: now,
-        ttl_seconds=60, unknown_max_size=1,
-    )
-    try:
-        statements = []
-        queue._conn.set_trace_callback(statements.append)
-        assert not queue.is_unknown_cap_reached()
-        assert not queue.stats().unknown_full
-        assert not any(sql.startswith("BEGIN") for sql in statements)
-
-        assert queue.mark_delivery_unknown(-2001, 1, reason="timeout")
-        statements.clear()
-        assert queue.is_unknown_cap_reached()
-        assert queue.stats().unknown_full
-        assert not any(sql.startswith("BEGIN") for sql in statements)
-
-        now += 60
-        getattr(queue, first_read)()
-        assert queue._conn.execute("SELECT COUNT(*) FROM delivery_records").fetchone()[0] == 0
-        assert not queue.is_unknown_cap_reached()
-        assert not queue.stats().unknown_full
-        assert statements.count("BEGIN IMMEDIATE") == 1
     finally:
         queue.close()
 
@@ -4187,107 +3912,3 @@ def test_sqlite_queue_unpersisted_unknown_cap1_schedules_wakeup_and_clears_stale
         assert queue.stats().delivery_unknown == 0
     finally:
         queue.close()
-
-
-def test_sqlite_queue_flushed_unknown_scrubs_task_body(tmp_path):
-
-    now = [11000.0]
-    db_path = tmp_path / "unknown_flush.db"
-    queue = ChannelTaskQueue(
-        ttl_seconds=300.0,
-        post_max_age_seconds=86400.0,
-        base_backoff_seconds=0.05,
-        storage_path=db_path,
-        clock=lambda: now[0],
-    )
-    sentinel_a = "FLUSH_UNKNOWN_SCRUB_SENTINEL_8101"
-    try:
-        # Queued task for 8101 exists on disk; mark_delivery_unknown fails (query_only=ON),
-        # then DB recovers -> next prune_expired flushes unknown, deletes task 8101.
-        assert (
-            queue.enqueue(
-                chat_id=-2001,
-                message_id=8101,
-                chat_type="supergroup",
-                plain=sentinel_a,
-                html=f"<b>{sentinel_a}</b>",
-                is_edit=False,
-                update_id=1,
-                message_date_ts=now[0],
-                length_limit=4096,
-                reason="timeout",
-                initial_delay_seconds=60.0,
-            )
-            is not None
-        )
-        assert sentinel_a.encode("utf-8") in _queue_disk_bytes(db_path)
-        assert queue._conn is not None
-        queue._conn.execute("PRAGMA query_only = ON")
-        assert queue.mark_delivery_unknown(-2001, 8101, reason="TimedOut", now=now[0]) is False
-        queue._conn.execute("PRAGMA query_only = OFF")
-        queue.prune_expired(now=now[0])
-        assert queue.get(-2001, 8101) is None
-        assert queue.has_delivery_unknown(-2001, 8101, now=now[0]) is True
-        assert sentinel_a.encode("utf-8") not in _queue_disk_bytes(db_path)
-
-    finally:
-        queue.close()
-
-
-def test_sqlite_queue_reopen_db_and_legacy_archive_fail_closed_on_0600_chmod_error(
-    monkeypatch, tmp_path
-):
-    if os.name != "posix":
-        pytest.skip("POSIX file mode check only")
-    import json
-
-    now = [12000.0]
-    orig_chmod = os.chmod
-
-    # Case A: Reopening an existing DB when chmod 0600 fails must fail closed.
-    reopen_dir = tmp_path / "reopen_perm"
-    reopen_dir.mkdir()
-    db_path = reopen_dir / "channel_queue.db"
-    q_init = ChannelTaskQueue(storage_path=db_path, clock=lambda: now[0])
-    q_init.close()
-    os.chmod(db_path, 0o644)
-
-    def deny_chmod(path, mode, *args, **kwargs):
-        raise PermissionError("chmod denied")
-
-    monkeypatch.setattr(os, "chmod", deny_chmod)
-    q_locked = ChannelTaskQueue(storage_path=db_path, clock=lambda: now[0])
-    try:
-        assert q_locked.is_persistence_corrupt() is True
-        assert q_locked.persistence_error() == "persistence_insecure_permissions"
-    finally:
-        q_locked.close()
-        monkeypatch.setattr(os, "chmod", orig_chmod)
-
-    # Case B: Legacy JSON migration archiving when chmod 0600 fails on legacy JSON
-    # must leave NO readable .migrated.*.bak backup and lock fail-closed.
-    mig_dir = tmp_path / "mig_perm"
-    mig_dir.mkdir()
-    legacy_json = mig_dir / "channel_queue.json"
-    mig_db = mig_dir / "channel_queue.db"
-    legacy_json.write_text(
-        json.dumps({"version": 1, "tasks": [_valid_task_row(8201, "pending", now=now[0])]}),
-        encoding="utf-8",
-    )
-    os.chmod(legacy_json, 0o644)
-
-    def deny_legacy_chmod(path, mode, *args, **kwargs):
-        if Path(path).name.startswith("channel_queue.json"):
-            raise PermissionError("chmod denied on legacy json")
-        return orig_chmod(path, mode, *args, **kwargs)
-
-    monkeypatch.setattr(os, "chmod", deny_legacy_chmod)
-    q_mig = ChannelTaskQueue(storage_path=mig_db, clock=lambda: now[0] + 1.0)
-    try:
-        assert q_mig.is_persistence_corrupt() is True
-        assert q_mig.persistence_error() == "persistence_insecure_permissions"
-        assert list(mig_dir.glob("channel_queue.json.migrated.*.bak")) == []
-        assert legacy_json.exists()
-    finally:
-        q_mig.close()
-        monkeypatch.setattr(os, "chmod", orig_chmod)

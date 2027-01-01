@@ -32,12 +32,13 @@ class Document:
             self.limit if self.markup or len(self.source) > LLM_INPUT_CHAR_LIMIT else 1
         )
 
-    def request(self, dictionary: bool) -> dict:
-        body = dict(
+    def request(self, dictionary: bool) -> dict[str, Any]:
+        done: list[dict[str, Any]] = []
+        body: dict[str, Any] = dict(
             source=self.source,
             to=self.direction,
             max_model_calls=self.limit,
-            done=[],
+            done=done,
             include_prompt_references=True,
         )
         if self.markup:
@@ -58,7 +59,7 @@ class Document:
                 )
                 for r in (s.get("prompt_references") or {}).get("items", [])
             ]
-            body["done"].append(
+            done.append(
                 dict(
                     start=s["start"],
                     end=s["end"],
@@ -111,6 +112,7 @@ class Document:
     def _restore(self, checked: str) -> str:
         # Replace backwards so a length change cannot shift a later source
         # offset. Empty strings and unaddressed structure groups stay local.
+        assert self.markup is not None
         visible = list(self.markup.visible_segments)
         structures = list(self.markup.structures)
         offsets = list(accumulate(map(len, visible), initial=0))

@@ -114,10 +114,12 @@ async def run_review(
         if getattr(term, "truncated", False):
             report.term_truncated = True
         for item in term.findings:
+            shifted_source = _shift(item.source_span, pair.source_core_start)
+            assert shifted_source is not None
             findings.append(
                 TermFinding(
                     verdict=item.verdict,
-                    source_span=_shift(item.source_span, pair.source_core_start),
+                    source_span=shifted_source,
                     target_span=_shift(item.target_span, pair.target_core_start),
                     candidates=item.candidates,
                     reason=getattr(item, "reason", None),

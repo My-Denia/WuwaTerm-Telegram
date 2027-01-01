@@ -31,26 +31,7 @@ class OriginalPostClaim:
 
 
 class ChannelReplyIndex:
-    """Maps a forwarded channel post to the bot's translation reply IDs.
-
-    When the linked channel edits a post, Telegram edits the auto-forwarded
-    copy in the group in place (same message_id) and the listener fires
-    again. This index lets that edit update existing reply chunks instead of
-    adding untracked duplicates. Entries are bounded by age (the channel
-    freshness window) and can be persisted; if an edit finds no entry, it is
-    skipped, degrading to "no update", never to a duplicate reply. The index
-    also keeps a sentinel for posts this process observed without replying, so
-    a later fresh edit can be treated as the first translatable version without
-    reopening the restart duplicate-reply window. A fresh edit of a post this
-    index never claimed is treated the same way when the post was published
-    after the index started. Both the reply entries and
-    those sentinels are persisted, so an edit that completes a caption after a
-    restart is still recognized as the same post.
-
-    The same file keeps the time of the last channel update and why recent
-    posts ended without a translation, so both survive a container rebuild.
-    Those rows hold no text and no ids.
-    """
+    """Maps a forwarded channel post to the bot's translation reply IDs in SQLite."""
 
     def __init__(
         self,
@@ -62,12 +43,8 @@ class ChannelReplyIndex:
     ):
         if max_entries < 1:
             raise ValueError("max_entries must be at least 1")
-        self.ttl_seconds = ttl_seconds
-        self.max_entries = max_entries
+        self.ttl_seconds, self.max_entries, self._clock = ttl_seconds, max_entries, clock
         self.queue = queue or ChannelTaskQueue(clock=clock, post_max_age_seconds=ttl_seconds)
-        self._clock = clock
-        # Every post claimed for translation since start, kept in memory even
-        # when its reply or sentinel is dropped: see is_unhandled.
         self._started_at = clock()
         self._claimed: dict[tuple[int, int], float] = {}
         rows = self.queue.read_state("SELECT value FROM queue_meta WHERE key='diagnostics'")
@@ -75,10 +52,6 @@ class ChannelReplyIndex:
         self._missed_posts: dict[object, dict] = {object(): r for r in trail.get("missed_posts", [])}
         self.last_channel_update: str | None = trail.get("last_channel_update")
         self._in_flight: dict[tuple[int, int], asyncio.Event] = {}
-        # token -> (value, expires_at): tokens only matter while an edit is
-        # in flight, so they share the entry TTL and are pruned on their own
-        # schedule - before that, edits skipped before any remember (content
-        # gates) accumulated tokens forever.
         self._latest_edit_tokens: dict[tuple[int, int], tuple[int, float]] = {}
         self._edit_delivery_locks: dict[tuple[int, int], asyncio.Lock] = {}
         self._next_edit_token = 0
@@ -260,45 +233,23 @@ class ChannelReplyIndex:
         return latest == token
 
     def _prune_edit_tokens(self, now: float) -> None:
-        self._latest_edit_tokens = {
-            key: value
-            for key, value in self._latest_edit_tokens.items()
-            if value[1] > now
-        }
+        self._latest_edit_tokens = {k: v for k, v in self._latest_edit_tokens.items() if v[1] > now}
         overflow = len(self._latest_edit_tokens) - self.max_entries
         if overflow > 0:
-            oldest = sorted(
-                self._latest_edit_tokens,
-                key=lambda key: (
-                    self._latest_edit_tokens[key][1],
-                    key[0],
-                    key[1],
-                ),
-            )
-            for key in oldest[:overflow]:
-                self._latest_edit_tokens.pop(key, None)
+            for k in sorted(self._latest_edit_tokens, key=lambda k: (self._latest_edit_tokens[k][1], k))[:overflow]:
+                self._latest_edit_tokens.pop(k, None)
 
     def edit_delivery_lock(self, chat_id: int, message_id: int) -> asyncio.Lock:
-        return self._edit_delivery_locks.setdefault(
-            (chat_id, message_id), asyncio.Lock()
-        )
+        return self._edit_delivery_locks.setdefault((chat_id, message_id), asyncio.Lock())
 
     def _prune_edit_state(self) -> None:
         if not self._latest_edit_tokens and not self._edit_delivery_locks:
             return
-        live_keys = {tuple(row) for row in self.queue.read_state(
+        live_keys = {tuple(r) for r in self.queue.read_state(
             "SELECT chat_id, message_id FROM reply_index WHERE reply_ids IS NOT NULL"
         )}
-        self._latest_edit_tokens = {
-            key: token
-            for key, token in self._latest_edit_tokens.items()
-            if key in live_keys
-        }
-        self._edit_delivery_locks = {
-            key: lock
-            for key, lock in self._edit_delivery_locks.items()
-            if key in live_keys or lock.locked()
-        }
+        self._latest_edit_tokens = {k: v for k, v in self._latest_edit_tokens.items() if k in live_keys}
+        self._edit_delivery_locks = {k: lk for k, lk in self._edit_delivery_locks.items() if k in live_keys or lk.locked()}
 
     def claim_original(
         self,

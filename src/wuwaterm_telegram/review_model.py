@@ -307,6 +307,7 @@ def parse_semantic_response(
                 f"{label}.suggestion.target_span",
             )
             _require(suggestion_span is not None, f"{label}.suggestion.target_span")
+            assert suggestion_span is not None
             replacement = raw_suggestion.get("replacement")
             _require(isinstance(replacement, str), f"{label}.suggestion.replacement")
             suggestion = Suggestion(

@@ -20,7 +20,7 @@ import json
 import secrets
 import time
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Any, Callable
 
 from wuwaterm_telegram.review_model import ReviewReport
 
@@ -132,10 +132,12 @@ class ReviewJobStore:
 
     def purge(self) -> int:
         removed = 0
-        for table in (self._jobs, self._translations):
+        tables: tuple[dict[int, list[Any]], ...] = (self._jobs, self._translations)
+        for table in tables:
             for chat_id in list(table):
-                kept = [x for x in table[chat_id] if not self._expired(x.created_at)]
-                removed += len(table[chat_id]) - len(kept)
+                items = table[chat_id]
+                kept = [x for x in items if not self._expired(x.created_at)]
+                removed += len(items) - len(kept)
                 if kept:
                     table[chat_id] = kept
                 else:

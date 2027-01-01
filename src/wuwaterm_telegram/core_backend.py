@@ -933,60 +933,48 @@ class HttpCoreBackend:
         meta = await self.probe_capabilities()
         return capability in meta.capabilities
 
-    async def _lookup_terms(
-        self,
-        query: str,
-        *,
-        execution_budget: OperationExecutionBudget | None = None,
-    ) -> list[CoreTermMatch]:
-        budget = _resolve_execution_budget(execution_budget)
+    async def _request(
+        self, method: str, path: str, *, budget: OperationExecutionBudget | None = None, **kwargs: Any
+    ) -> httpx.Response:
         try:
-            resp = await self._run_owned_request_with_budget(
-                lambda req_timeout: self._client.get(
-                    "/v1/terms", params={"q": query}, timeout=req_timeout
-                ),
-                budget=budget,
-            )
+            if budget is not None:
+                return await self._run_owned_request_with_budget(
+                    lambda req_timeout: self._client.request(method, path, timeout=req_timeout, **kwargs),
+                    budget=budget,
+                )
+            return await self._client.request(method, path, timeout=self._timeout_seconds, **kwargs)
         except LLMTranslationError as exc:
             raise CoreBackendError(exc.reason) from exc
         except httpx.TimeoutException as exc:
             raise CoreBackendError("timeout") from exc
         except httpx.HTTPError as exc:
             raise CoreBackendError("llm_unavailable") from exc
+
+    async def _lookup_terms(
+        self, query: str, *, execution_budget: OperationExecutionBudget | None = None
+    ) -> list[CoreTermMatch]:
+        resp = await self._request(
+            "GET", "/v1/terms", budget=_resolve_execution_budget(execution_budget), params={"q": query}
+        )
         if resp.status_code != 200:
             raise CoreBackendError(_extract_error_code(resp))
         return _decode(resp, _Terms).matches
 
     async def lookup_exact(
-        self,
-        query: str,
-        *,
-        to_chinese: bool = False,
-        execution_budget: OperationExecutionBudget | None = None,
+        self, query: str, *, to_chinese: bool = False, execution_budget: OperationExecutionBudget | None = None
     ) -> str | None:
-        # Wrapper cleanup can leave surrounding blank lines: strip the query
-        # copy before the multiline and length checks.
         query = query.strip()
-        if (
-            not query
-            or len(query) > HTTP_TERM_QUERY_MAX_CHARS
-            or "\n" in query
-            or "\r" in query
-        ):
+        if not query or len(query) > HTTP_TERM_QUERY_MAX_CHARS or "\n" in query or "\r" in query:
             return None
         try:
-            matches = await self._lookup_terms(
-                query, execution_budget=execution_budget
-            )
+            matches = await self._lookup_terms(query, execution_budget=execution_budget)
         except CoreBackendError as exc:
             if exc.code in _TERM_QUERY_ERROR_CODES:
                 return None
             raise
         for item in matches:
-            if item.reason == "exact":
-                official = item.zh if to_chinese else item.en
-                if official:
-                    return official
+            if item.reason == "exact" and (official := item.zh if to_chinese else item.en):
+                return official
         return None
 
     async def lookup_terms(self, query: str) -> list[CoreTermMatch]:
@@ -1001,60 +989,30 @@ class HttpCoreBackend:
             raise
 
     async def lookup_localized_terms(
-        self,
-        query: str,
-        *,
-        source_lang: str,
-        match: str = "candidates",
-        limit: int = HTTP_TERM_MATCH_LIMIT,
+        self, query: str, *, source_lang: str, match: str = "candidates", limit: int = HTTP_TERM_MATCH_LIMIT
     ) -> list[CoreLocalizedTerm]:
         query = query.strip()
         if not query or len(query) > HTTP_TERM_QUERY_MAX_CHARS:
             return []
         params: dict[str, str | int] = {
-            "q": query,
-            "source_lang": source_lang,
+            "q": query, "source_lang": source_lang,
             "limit": max(1, min(int(limit), HTTP_TERM_MATCH_LIMIT)),
             "match": "candidates" if match == "candidates" else "exact",
         }
-        try:
-            resp = await self._client.get(
-                "/v1/terms/localized", params=params, timeout=self._timeout_seconds
-            )
-        except httpx.TimeoutException as exc:
-            raise CoreBackendError("timeout") from exc
-        except httpx.HTTPError as exc:
-            raise CoreBackendError("llm_unavailable") from exc
+        resp = await self._request("GET", "/v1/terms/localized", params=params)
         if resp.status_code != 200:
             code = _extract_error_code(resp)
-            if code in {
-                "localized_terms_unavailable",
-                "invalid_request",
-                "input_too_long",
-            }:
+            if code in {"localized_terms_unavailable", "invalid_request", "input_too_long"}:
                 return []
             raise CoreBackendError(code)
         return _decode(resp, _Localized).matches
 
-    async def query_knowledge(
-        self, query: str, *, top_k: int = 3
-    ) -> CoreKnowledgeResult:
+    async def query_knowledge(self, query: str, *, top_k: int = 3) -> CoreKnowledgeResult:
         query = query.strip()
         if not query:
             return CoreKnowledgeResult(available=True, abstained=True)
-        body = {
-            "query": query,
-            "top_k": max(1, min(int(top_k), HTTP_KNOWLEDGE_MAX_TOP_K)),
-            "mode": "lexical",
-        }
-        try:
-            resp = await self._client.post(
-                "/v1/knowledge/query", json=body, timeout=self._timeout_seconds
-            )
-        except httpx.TimeoutException as exc:
-            raise CoreBackendError("timeout") from exc
-        except httpx.HTTPError as exc:
-            raise CoreBackendError("llm_unavailable") from exc
+        body = {"query": query, "top_k": max(1, min(int(top_k), HTTP_KNOWLEDGE_MAX_TOP_K)), "mode": "lexical"}
+        resp = await self._request("POST", "/v1/knowledge/query", json=body)
         if resp.status_code != 200:
             code = _extract_error_code(resp)
             if code == "knowledge_unavailable":
@@ -1064,22 +1022,10 @@ class HttpCoreBackend:
         return CoreKnowledgeResult(available=True, hits=result.hits, abstained=result.abstained)
 
     async def inspect_knowledge(
-        self,
-        query: str,
-        *,
-        direction: str | None = None,
-        context_excerpt: str | None = None,
-        include_examples: bool = True,
-        limit: int = HTTP_KNOWLEDGE_INSPECT_DEFAULT_EXAMPLES,
+        self, query: str, *, direction: str | None = None, context_excerpt: str | None = None,
+        include_examples: bool = True, limit: int = HTTP_KNOWLEDGE_INSPECT_DEFAULT_EXAMPLES,
     ) -> CoreKnowledgeInspect | None:
-        """Zero-LLM inspection via ``knowledge-inspect-v1``, or None to fall back.
-
-        None means Core cannot answer the question (missing capability or
-        rejected input). The caller keeps the dictionary
-        lookup unchanged. A knowledge base that is merely unavailable still
-        answers 200 with ``knowledge_status="unavailable"``, which is kept
-        and never rendered as "not recorded".
-        """
+        """Zero-LLM inspection via ``knowledge-inspect-v1``, or None to fall back."""
         query = query.strip()
         if not query or len(query) > HTTP_TERM_QUERY_MAX_CHARS:
             return None
@@ -1090,22 +1036,14 @@ class HttpCoreBackend:
         if CAP_KNOWLEDGE_INSPECT not in meta.capabilities:
             return None
         body: dict[str, Any] = {
-            "surface": query,
-            "include_examples": bool(include_examples),
+            "surface": query, "include_examples": bool(include_examples),
             "limit": max(1, min(int(limit), HTTP_KNOWLEDGE_INSPECT_MAX_EXAMPLES)),
         }
         if direction in {"en", "zh"}:
             body["direction"] = direction
         if context_excerpt:
             body["context_excerpt"] = context_excerpt[:400]
-        try:
-            resp = await self._client.post(
-                "/v1/knowledge/inspect", json=body, timeout=self._timeout_seconds
-            )
-        except httpx.TimeoutException as exc:
-            raise CoreBackendError("timeout") from exc
-        except httpx.HTTPError as exc:
-            raise CoreBackendError("llm_unavailable") from exc
+        resp = await self._request("POST", "/v1/knowledge/inspect", json=body)
         if resp.status_code != 200:
             code = _extract_error_code(resp)
             if code in {"invalid_request", "input_too_long", "knowledge_unavailable"}:
@@ -1113,34 +1051,22 @@ class HttpCoreBackend:
             raise CoreBackendError(code)
         return _decode(resp, _Inspect)
 
-    async def llm_available(
-        self,
-        *,
-        execution_budget: OperationExecutionBudget | None = None,
-    ) -> bool:
-        meta = await self.probe_capabilities(execution_budget=execution_budget)
-        return meta.llm_configured
+    async def llm_available(self, *, execution_budget: OperationExecutionBudget | None = None) -> bool:
+        return (await self.probe_capabilities(execution_budget=execution_budget)).llm_configured
 
     async def _translate_single_text(
-        self,
-        text: str,
-        *,
-        meta: CoreMeta,
-        to_chinese: bool | None = None,
-        allow_dictionary_fallback: bool = False,
-        before_llm_call=None,
+        self, text: str, *, meta: CoreMeta, to_chinese: bool | None = None,
+        allow_dictionary_fallback: bool = False, before_llm_call=None,
         execution_budget: OperationExecutionBudget | None = None,
     ) -> TranslationOutcome:
+        def _err(code: str, notice: str = TRANSLATION_UNAVAILABLE_NOTICE) -> TranslationOutcome:
+            return TranslationOutcome(kind=KIND_ERROR, text=notice, to_chinese=bool(to_chinese), error_code=code)
+
         budget = _resolve_execution_budget(execution_budget)
         try:
             _check_budget_before_call(budget, consume_slot=True)
         except LLMTranslationError as exc:
-            return TranslationOutcome(
-                kind=KIND_ERROR,
-                text=TRANSLATION_UNAVAILABLE_NOTICE,
-                to_chinese=bool(to_chinese),
-                error_code=exc.reason,
-            )
+            return _err(exc.reason)
 
         if before_llm_call is not None:
             result = before_llm_call()
@@ -1156,68 +1082,32 @@ class HttpCoreBackend:
         try:
             with _budget_call_attempt(budget):
                 resp = await self._run_owned_request_with_budget(
-                    lambda req_timeout: self._client.post(
-                        "/v1/translations", json=body, timeout=req_timeout
-                    ),
+                    lambda req_timeout: self._client.post("/v1/translations", json=body, timeout=req_timeout),
                     budget=budget,
                 )
         except LLMTranslationError as exc:
-            return TranslationOutcome(
-                kind=KIND_ERROR,
-                text=TRANSLATION_UNAVAILABLE_NOTICE,
-                to_chinese=bool(to_chinese),
-                error_code=exc.reason,
-            )
+            return _err(exc.reason)
         except httpx.TimeoutException:
-            return TranslationOutcome(
-                kind=KIND_ERROR,
-                text=TRANSLATION_UNAVAILABLE_NOTICE,
-                to_chinese=bool(to_chinese),
-                error_code="timeout",
-            )
+            return _err("timeout")
         except httpx.ConnectError:
-            return TranslationOutcome(
-                kind=KIND_ERROR,
-                text=TRANSLATION_UNAVAILABLE_NOTICE,
-                to_chinese=bool(to_chinese),
-                error_code="connect",
-            )
+            return _err("connect")
         except httpx.HTTPError:
-            return TranslationOutcome(
-                kind=KIND_ERROR,
-                text=TRANSLATION_UNAVAILABLE_NOTICE,
-                to_chinese=bool(to_chinese),
-                error_code="request",
-            )
+            return _err("request")
+
         if resp.status_code != 200:
             code = _extract_error_code(resp)
             if resp.status_code >= 500 and not (allow_dictionary_fallback and code == "llm_budget_exhausted"):
                 code = "upstream"
-            return TranslationOutcome(
-                kind=KIND_ERROR,
-                text=(BUDGET_EXHAUSTED_NOTICE if code == "llm_budget_exhausted"
-                      else TRANSLATION_UNAVAILABLE_NOTICE),
-                to_chinese=bool(to_chinese),
-                error_code=code,
-            )
+            return _err(code, BUDGET_EXHAUSTED_NOTICE if code == "llm_budget_exhausted" else TRANSLATION_UNAVAILABLE_NOTICE)
         try:
-            result = _decode(resp, _Translation)
+            decoded = _decode(resp, _Translation)
         except CoreBackendError:
-            result = None
-        if (result is None or (text.strip() and not result.text.strip())
-                or body.get("to", result.direction) != result.direction):
-            return TranslationOutcome(
-                kind=KIND_ERROR,
-                text=TRANSLATION_UNAVAILABLE_NOTICE,
-                to_chinese=bool(to_chinese),
-                error_code="invalid_response",
-            )
+            decoded = None
+        if decoded is None or (text.strip() and not decoded.text.strip()) or body.get("to", decoded.direction) != decoded.direction:
+            return _err("invalid_response")
         return TranslationOutcome(
-            kind=result.kind,
-            text=result.text,
-            to_chinese=(result.direction == "zh"),
-            dictionary_miss=result.dictionary_miss,
-            markup_used=False,
+            kind=decoded.kind, text=decoded.text, to_chinese=(decoded.direction == "zh"),
+            dictionary_miss=decoded.dictionary_miss, markup_used=False,
         )
 
     async def translate_text(

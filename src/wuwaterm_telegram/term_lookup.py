@@ -153,19 +153,19 @@ def _official_lines(
         )
         if len(lines) >= _MAX_OFFICIAL:
             return lines
-    for item in terms:
-        if item.reason != "exact" or not (item.zh or item.en):
+    for term in terms:
+        if term.reason != "exact" or not (term.zh or term.en):
             continue
-        key = (item.zh, item.en)
+        key = (term.zh, term.en)
         if key in seen:
             continue
         seen.add(key)
-        category = f" · 类别 <code>{_clip(item.category, 40)}</code>" if item.category else ""
+        category = f" · 类别 <code>{_clip(term.category, 40)}</code>" if term.category else ""
         lines.append(
-            f"• <b>{_clip(item.zh or item.en, _SURFACE_UNITS)}</b>"
-            f" / {_clip(item.en or item.zh, _SURFACE_UNITS)}\n"
-            f"  官方术语（中/英）: 中 {_clip(item.zh, _SURFACE_UNITS)}"
-            f" · 英 {_clip(item.en, _SURFACE_UNITS)}"
+            f"• <b>{_clip(term.zh or term.en, _SURFACE_UNITS)}</b>"
+            f" / {_clip(term.en or term.zh, _SURFACE_UNITS)}\n"
+            f"  官方术语（中/英）: 中 {_clip(term.zh, _SURFACE_UNITS)}"
+            f" · 英 {_clip(term.en, _SURFACE_UNITS)}"
             + category
         )
         if len(lines) >= _MAX_OFFICIAL:
@@ -197,18 +197,18 @@ def _candidate_lines(
         )
         if len(lines) >= _MAX_CANDIDATES:
             return lines
-    for item in terms:
-        if item.reason == "exact" or not (item.zh or item.en):
+    for term in terms:
+        if term.reason == "exact" or not (term.zh or term.en):
             continue
-        key = (item.zh, item.en)
+        key = (term.zh, term.en)
         if key in seen:
             continue
         seen.add(key)
-        kind = _clip(_REASON_LABELS.get(item.reason, item.reason or "相近"), _REASON_UNITS)
-        category = f" · <code>{_clip(item.category, 40)}</code>" if item.category else ""
+        kind = _clip(_REASON_LABELS.get(term.reason, term.reason or "相近"), _REASON_UNITS)
+        category = f" · <code>{_clip(term.category, 40)}</code>" if term.category else ""
         lines.append(
-            f"• {_clip(item.zh or item.en, _SURFACE_UNITS)}"
-            f" / {_clip(item.en or item.zh, _SURFACE_UNITS)} · {kind}{category}"
+            f"• {_clip(term.zh or term.en, _SURFACE_UNITS)}"
+            f" / {_clip(term.en or term.zh, _SURFACE_UNITS)} · {kind}{category}"
         )
         if len(lines) >= _MAX_CANDIDATES:
             return lines
