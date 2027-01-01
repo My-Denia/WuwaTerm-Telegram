@@ -127,7 +127,7 @@ docker compose -f deploy/docker-compose.yml exec -T wuwaterm-telegram \
   python -B -m wuwaterm_telegram.operations health
 ```
 
-The health command checks Core metadata and capabilities. With WUWATERM_POLL_HEALTH=1 it also checks SDK polling evidence under Linux, including stale or missing records. The default maximum age is 90 seconds, twice the 45-second long poll timeout.
+The health command checks Core metadata and capabilities. With WUWATERM_POLL_HEALTH=1 it also checks SDK polling evidence under Linux, including stale or missing records. The default maximum age is 90 seconds. With a 30-second long poll, one read timeout (35 seconds) followed by an empty poll (30 seconds) leaves about 25 seconds for retries and network overhead.
 
 ## Container
 
