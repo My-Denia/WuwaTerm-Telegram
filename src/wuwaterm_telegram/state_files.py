@@ -5,6 +5,10 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 
+def has_migration_archive(target: Path) -> bool:
+    return any(target.parent.glob(target.name + ".migrated.*.bak"))
+
+
 @contextmanager
 def staged_text(path: Path):
     """Publish only after a successful file sync. Callers handle directory durability."""

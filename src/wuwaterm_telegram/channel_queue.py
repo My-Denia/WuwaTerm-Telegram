@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -685,12 +685,14 @@ class ChannelTaskQueue:
     def _archive_state(self, conn: sqlite3.Connection) -> None:
         for kind, path in self._legacy_state.items():
             marker = conn.execute("SELECT value FROM queue_meta WHERE key=?", (kind,)).fetchone()
-            if marker and path.exists():
-                # Never archive a newer file restored after the import committed.
-                if hashlib.sha256(path.read_bytes()).hexdigest() == marker[0]:
-                    self._archive_migrated_legacy_json(path)
-                    if self._load_error:
-                        return
+            if not marker:
+                continue
+            # The transaction is durable. Retry only the matching source on restart.
+            try:
+                if path.exists() and hashlib.sha256(path.read_bytes()).hexdigest() == marker[0]:
+                    self._archive_json(path)
+            except OSError as exc:
+                LOGGER.warning("legacy %s archive failed error_type=%s", kind, safe_error_type(exc))
 
     def _open_and_recover(self) -> None:
         db_path = self.storage_path
@@ -720,17 +722,13 @@ class ChannelTaskQueue:
                 if parsed is None:
                     return
             self._conn = conn = self._connect_and_configure(db_path, is_new=not exists)
-            self._corrupt_source = "state_import"
             self._archive_state(conn)
-            if self._load_error:
-                return
-            self._corrupt_source = None
             if not self._persist_tasks:
                 return
             if legacy is not None:
                 if conn.execute("SELECT 1 FROM queue_meta WHERE key=? AND value='1'",
                                 (_LEGACY_MIGRATED_META_KEY,)).fetchone():
-                    self._archive_migrated_legacy_json(legacy)
+                    self._archive_legacy_queue(legacy)
                     if self._load_error:
                         return
                 elif not (conn.execute("SELECT 1 FROM queue_tasks LIMIT 1").fetchone()
@@ -826,19 +824,20 @@ class ChannelTaskQueue:
         self._recover_open_db()
         if self._load_error is not None:
             return
-        self._archive_migrated_legacy_json(legacy_path)
+        self._archive_legacy_queue(legacy_path)
 
-    def _archive_migrated_legacy_json(self, legacy_path: Path) -> None:
-        source = self._corrupt_source or "legacy_json"
-        # Enforce 0600 on source BEFORE renaming so a failed chmod never leaves a readable backup.
+    def _archive_legacy_queue(self, legacy_path: Path) -> None:
+        # Unlike settings and reply IDs, a legacy task file contains message bodies.
         try:
-            _enforce_mode_0600(legacy_path)
+            self._archive_json(legacy_path)
         except OSError as exc:
             self._lock_corrupt_persistence(
-                "persistence_insecure_permissions", safe_error_type(exc), source=source
+                "persistence_insecure_permissions", safe_error_type(exc), source="legacy_json"
             )
-            return
 
+    def _archive_json(self, legacy_path: Path) -> None:
+        # Never publish a backup before restricting its permissions.
+        _enforce_mode_0600(legacy_path)
         (_, backup_dst) = _unique_backup_paths([legacy_path], "migrated", int(self._clock()))[0]
         try:
             os.replace(legacy_path, backup_dst)
@@ -849,15 +848,10 @@ class ChannelTaskQueue:
         try:
             _enforce_mode_0600(backup_dst)
             sync_parent(backup_dst)
-        except OSError as exc:
-            try:
+        except OSError:
+            with suppress(OSError):
                 os.replace(backup_dst, legacy_path)
-            except OSError:
-                pass
-            self._lock_corrupt_persistence(
-                "persistence_insecure_permissions", safe_error_type(exc), source=source
-            )
-            return
+            raise
         LOGGER.info("channel_queue migrated legacy JSON state into SQLite")
 
     def _recover_open_db(self) -> None:
@@ -945,12 +939,16 @@ class ChannelTaskQueue:
             return
         self._counts.update(deltas)
 
+    def can_reset_corrupt_persistence(self) -> bool:
+        return (self.is_persistence_corrupt() and self.storage_path is not None
+                and self._corrupt_source != "state_import")
+
     def reset_corrupt_persistence(self, *, backup: bool = True) -> tuple[bool, str]:
         """Owner-explicit recovery: archive corrupt files (including -wal/-shm), then reset."""
         if self._load_error is None or self.storage_path is None:
             return False, "not_corrupt"
 
-        if self._corrupt_source == "state_import":
+        if not self.can_reset_corrupt_persistence():
             return False, "repair_legacy_state_and_restart"
         prev_error, prev_source = self._load_error, self._corrupt_source
         self._close_conn_only()

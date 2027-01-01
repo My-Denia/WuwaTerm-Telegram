@@ -77,6 +77,30 @@ def test_plan_matches_runtime_and_does_not_copy(monkeypatch, tmp_path, case):
     assert plan["channel-replies"]["migration"] == expected
 
 
+@pytest.mark.parametrize("mounted", [False, True])
+def test_plan_skips_archived_inputs(tmp_path, monkeypatch, mounted):
+    data, state = tmp_path / "data", tmp_path / "state"
+    data.mkdir()
+    state.mkdir()
+    legacy = data / "chat_settings.json"
+    legacy.write_text('{"allowed":[17]}')
+    archive = state / "chat_settings.json.migrated.123.1.bak"
+    archive.write_text('{"allowed":[]}')
+    (data / "channel_replies.json").write_text('{"version":1,"entries":[]}')
+    before = snapshot([legacy, archive])
+    monkeypatch.setenv("WUWATERM_STATE_DIR", "/app/state" if mounted else str(state))
+    args = ["--mount", mount("/app/data", data, True), "--mount", mount("/app/state", state)] if mounted else []
+    db = Path("/app/data/terms.db") if mounted else data / "terms.db"
+    result = run_ops("state-plan", "--db", db, *args)
+    assert result.returncode == 0, result.stderr
+    plan = json.loads(result.stdout)["kinds"]
+    assert plan["chat-settings"]["migration"] == "none"
+    assert plan["channel-replies"]["migration"] == "copy-if-absent"
+    monkeypatch.setenv("WUWATERM_STATE_DIR", str(state))
+    assert bot._chat_settings_path_from_env(data / "terms.db") == state / legacy.name
+    assert list(state.iterdir()) == [archive] and snapshot([legacy, archive]) == before
+
+
 def test_existing_target_is_preserved(monkeypatch, tmp_path):
     data, state = tmp_path / "data", tmp_path / "state"
     data.mkdir()
@@ -397,24 +421,23 @@ def _runtime_access_result(data, state, config, kind, monkeypatch):
     try:
         cfg = bot.BotConfig(channel_reply_index_path=actual(config["channel"]))
         db = data / "terms.db"
+        settings = bot._chat_settings_path_from_env(db)
+        replies = bot._channel_reply_index_path(cfg, db)
         queue = bot.ChannelTaskQueue(
             storage_path=bot._channel_queue_path(cfg, db),
-            legacy_settings=bot._chat_settings_path_from_env(db),
-            legacy_replies=bot._channel_reply_index_path(cfg, db),
+            legacy_settings=settings,
+            legacy_replies=replies,
         )
         if queue.is_persistence_corrupt():
             return False
         ChatSettings(queue).allow(17)
         ChannelReplyIndex(queue=queue).remember(17, 1, 2)
         queue.close()
-        # Preflight covers completing the migration, including archiving the input.
-        if config["channel"] and Path(actual(config["channel"])).exists():
-            return False
-        if config["settings"] and Path(actual(config["settings"])).exists():
-            return False
+        # The database can stay writable even if archiving a default or custom
+        # input failed. Preflight covers completing that last step too.
+        return not (settings if kind == "settings" else replies).exists()
     except (OSError, RuntimeError, ValueError):
         return False
-    return True
 
 
 @pytest.mark.skipif(os.name != "posix" or not hasattr(os, "O_PATH") or os.geteuid() == 0,

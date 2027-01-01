@@ -3650,6 +3650,38 @@ def test_status_owner_gets_sanitized_counts(monkeypatch, sample_db):
     assert re.search(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", reply) is None
 
 
+@pytest.mark.parametrize(("filename", "health"), [
+    (None, "ok"),
+    ("chat_settings.json", "corrupt (legacy_state_import_failed)"),
+    ("channel_queue.db", "corrupt (persistence_corrupt_db)"),
+])
+def test_status_shared_database_health_with_memory_queue(sample_db, tmp_path, filename, health):
+    if filename:
+        (tmp_path / filename).write_text("private broken input")
+    queue = ChannelTaskQueue(storage_path=tmp_path / "channel_queue.db", persist_tasks=False)
+    context = fake_context(sample_db, [], chat_settings=ChatSettings(queue))
+    context.application.bot_data[CHANNEL_QUEUE_KEY] = queue
+    context.application.bot_data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(queue=queue)
+    update, message = fake_update(chat_id=1, chat_type="private", user_id=11)
+    try:
+        asyncio.run(status_command(update, context))
+        status = message.replies[-1][0]
+        assert "Channel queue persistence: off" in status
+        assert f"Channel queue persistence health: {health}" in status
+        assert str(tmp_path) not in status and "private broken input" not in status
+        if filename:
+            assert "Channel reply persistence: locked" in status
+            context.args = ["unknown"]
+            asyncio.run(status_command(update, context))
+            guidance = message.replies[-1][0]
+            assert ("reset-corrupt" in guidance) == (filename == "channel_queue.db")
+            if filename == "chat_settings.json":
+                assert "restart" in guidance
+                assert queue.reset_corrupt_persistence() == (False, "repair_legacy_state_and_restart")
+    finally:
+        queue.close()
+
+
 def test_status_groups_diagnostics_and_leads_with_key_numbers(sample_db):
     update, message = fake_update(chat_id=1, chat_type="private", user_id=11)
     context = fake_context(sample_db, [])

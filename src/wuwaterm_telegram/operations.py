@@ -13,6 +13,7 @@ import re
 import stat
 import sys
 
+from .state_files import has_migration_archive
 from .state_paths import state_paths
 
 
@@ -222,7 +223,7 @@ def state_plan(db_path: Path, mount_args: list[str]) -> dict[str, object]:
         else:
             host_target, host_legacy = target, legacy
         action = "none"
-        if paths.migration_target is not None and host_legacy.exists():
+        if paths.migration_target is not None and not has_migration_archive(host_target) and host_legacy.exists():
             if (mapped.referent.host.exists() if resolver else host_target.exists()):
                 action = "validate-existing"
             elif ((mapped_legacy.container != mapped.referent.container) if mapped_legacy

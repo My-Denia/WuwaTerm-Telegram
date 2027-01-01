@@ -37,13 +37,33 @@ def release(tmp_path):
     return path
 
 
-def test_upgrade_and_restart_after_archive_failure(release, monkeypatch):
+@pytest.mark.parametrize("failure", ["rename", "source_mode", "archive_mode", "sync"])
+def test_upgrade_and_restart_after_archive_failure(release, monkeypatch, caplog, failure):
+    from wuwaterm_telegram import channel_queue
+
     originals = {p: p.read_bytes() for p in release.parent.glob("*.json")}
     with monkeypatch.context() as patch:
         def fail_archive(*args):
-            raise PermissionError
-        patch.setattr(os, "replace", fail_archive)
+            raise PermissionError("private failure details")
+
+        enforce_mode = channel_queue._enforce_mode_0600
+
+        def check_mode(path):
+            if ((failure == "source_mode" and path in originals)
+                    or (failure == "archive_mode" and path.suffix == ".bak")):
+                fail_archive()
+            enforce_mode(path)
+
+        if failure == "rename":
+            patch.setattr(os, "replace", fail_archive)
+        elif failure == "sync":
+            patch.setattr(channel_queue, "sync_parent", fail_archive)
+        else:
+            patch.setattr(channel_queue, "_enforce_mode_0600", check_mode)
         queue = ChannelTaskQueue(storage_path=release, clock=lambda: NOW)
+    assert not queue.is_persistence_corrupt()
+    assert "archive failed" in caplog.text
+    assert "private failure details" not in caplog.text and str(release.parent) not in caplog.text
     assert all(p.read_bytes() == raw for p, raw in originals.items())
     settings = ChatSettings(queue)
     assert settings.is_allowed(-12) and settings.is_public(-12)

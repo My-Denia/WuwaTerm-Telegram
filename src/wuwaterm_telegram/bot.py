@@ -47,7 +47,6 @@ from .channel_operations import (
     ChannelOperationRegistry,
 )
 from .channel_queue import (
-    ChannelQueueStats,
     ChannelTaskQueue,
     ChannelTaskState,
     DEFAULT_DELIVERY_UNKNOWN_MAX_SIZE,
@@ -100,7 +99,7 @@ from .runtime_keys import (
     RATE_LIMITER_KEY,
     REJECT_LIMITER_KEY,
 )
-from .state_files import sync_parent
+from .state_files import has_migration_archive, sync_parent
 from .settings import ChatSettings
 from .state_paths import state_paths
 from .telegram_html import (
@@ -1353,7 +1352,7 @@ def _state_file_path(
             if paths.legacy.exists() and not paths.effective.exists():
                 raise StateMigrationError("move the stopped queue database and its journals to the state directory")
             return paths.effective
-        if any(paths.effective.parent.glob(filename + ".migrated.*.bak")):
+        if has_migration_archive(paths.effective):
             return paths.effective
         _migrate_legacy_state_file(paths.legacy, paths.migration_target, label=label)
     return paths.effective
@@ -2239,7 +2238,7 @@ async def _unknown_deliveries_command(
     if queue.is_persistence_corrupt():
         err_code = queue.persistence_error() or "persistence_corrupt"
         if is_owner:
-            if err_code == "legacy_state_import_failed":
+            if not queue.can_reset_corrupt_persistence():
                 await reply_to_user(
                     update, "旧状态导入失败，投递已锁定。请检查旧文件后重启。 / "
                     "Legacy state import failed. Check both files and restart. Delivery stays locked."
@@ -2555,15 +2554,14 @@ def _status_text(
         for reason, count in skipped.items()
         if reason not in ("llm_budget", "queue_full")
     )
-    qstats = channel_queue.stats() if channel_queue is not None else ChannelQueueStats(
-        pending=0, in_flight=0, completed=0, failed=0, expired=0, superseded=0,
-        dropped_overflow=0, persistence_enabled=False, unknown_cap=config.channel_queue_unknown_max_size,
-    )
+    queue = channel_queue or reply_index.queue
+    qstats = queue.stats()
     queue_persist = "on" if qstats.persistence_enabled else "off"
-    if not qstats.persistence_enabled:
-        queue_persist_health = "not configured"
-    elif qstats.persistence_corrupt:
+    if qstats.persistence_corrupt:
         queue_persist_health = f"corrupt ({qstats.persistence_error})"
+        reply_index_persistence = "locked"
+    elif queue.storage_path is None:
+        queue_persist_health = "not configured"
     else:
         queue_persist_health = "ok"
     unknown_reasons = (
