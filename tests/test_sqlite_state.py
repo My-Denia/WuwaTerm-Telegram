@@ -266,3 +266,63 @@ def test_channel_timestamps_share_diagnostic_writes_and_flush_on_shutdown(tmp_pa
         restored = ChannelReplyIndex(queue=reopened)
         assert restored.last_channel_update == index.last_channel_update
         assert restored.missed_posts() == []
+
+
+def test_stop_does_not_detach_direct_reply_from_loop(tmp_path, monkeypatch):
+    import threading
+
+    async def run(queue):
+        index = ChannelReplyIndex(queue=queue)
+        index.begin_edit(-12, 11)
+        loop = asyncio.get_running_loop()
+        started, release = asyncio.Event(), threading.Event()
+        owners = []
+        monkeypatch.setattr(index, "_retain_edits", lambda _: owners.append(threading.get_ident()))
+
+        def save():
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(3)
+            index.remember(-12, 11, 41)
+
+        stop = asyncio.create_task(queue.stop())
+        await asyncio.sleep(0)
+        reply = asyncio.create_task(queue.run(save))
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            await stop
+        finally:
+            release.set()
+        await reply
+        assert owners == [threading.get_ident()]
+
+    with closing(ChannelTaskQueue(storage_path=tmp_path / "queue.db")) as queue:
+        asyncio.run(run(queue))
+
+
+def test_close_drains_submitted_work_and_is_repeatable(tmp_path):
+    import threading
+
+    async def run(queue):
+        loop = asyncio.get_running_loop()
+        started, release = asyncio.Event(), threading.Event()
+
+        def save():
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(3)
+            ChatSettings(queue).allow(-12)
+
+        write = asyncio.create_task(queue.run(save))
+        await asyncio.wait_for(started.wait(), 3)
+        close = asyncio.create_task(asyncio.to_thread(queue.close))
+        await asyncio.sleep(0.02)
+        release.set()
+        await asyncio.gather(close, write)
+        await queue.run(queue.close)
+        assert queue._conn is None
+
+    path = tmp_path / "queue.db"
+    asyncio.run(run(ChannelTaskQueue(storage_path=path)))
+    with closing(ChannelTaskQueue(storage_path=path)) as reopened:
+        assert ChatSettings(reopened).is_allowed(-12)
+        asyncio.run(reopened.run(reopened.close))
+        asyncio.run(reopened.run(reopened.close))

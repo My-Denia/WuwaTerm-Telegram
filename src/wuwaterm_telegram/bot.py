@@ -2315,7 +2315,7 @@ async def _translation_actor(
             or getattr(message, "sender_chat", None) is not None
         ):
             return False
-        if await settings.public(chat.id):
+        if await settings.public(chat.id) and not settings.revoked(chat.id):
             return TranslationActor("public_member", trusted=False, rate_limited=True)
         return admin
     chat = update.effective_chat
