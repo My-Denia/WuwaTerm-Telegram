@@ -1782,6 +1782,30 @@ def test_state_dir_keeps_runtime_state_writable_when_db_parent_is_read_only(
     assert not (data_dir / "channel_replies.json").exists()
 
 
+@pytest.mark.parametrize(("variable", "name"), [
+    (None, "channel_queue.json"),
+    (None, "chat_settings.json"),
+    (None, "channel_replies.json"),
+    ("WUWATERM_CHANNEL_QUEUE_PATH", "custom-queue.json"),
+    ("WUWATERM_SETTINGS_PATH", "custom-settings.json"),
+    ("WUWATERM_CHANNEL_REPLY_INDEX_PATH", "custom-replies.json"),
+])
+def test_new_state_dir_blocks_live_legacy_json(monkeypatch, sample_db, tmp_path, variable, name):
+    state = tmp_path / "new-state"
+    monkeypatch.setenv("WUWATERM_STATE_DIR", str(state))
+    legacy = sample_db.parent / name
+    if variable:
+        legacy = tmp_path / "custom" / name
+        legacy.parent.mkdir()
+        monkeypatch.setenv(variable, str(legacy))
+    legacy.write_text("{}")
+    with pytest.raises(StateMigrationError, match=r"v0\.21\.0"):
+        create_application("123:ABC", sample_db, config=BotConfig.from_env())
+    assert legacy.read_text() == "{}"
+    assert not (state / "channel_queue.db").exists()
+    assert not legacy.with_suffix(".db").exists()
+
+
 def test_state_dir_blocks_unmoved_db_adjacent_queue(monkeypatch, sample_db):
     data_dir = sample_db.parent
     state_dir = data_dir.with_name(f"{data_dir.name}-state")

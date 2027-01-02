@@ -167,6 +167,13 @@ class StateMigrationError(RuntimeError):
     """State must be migrated before the bot can start."""
 
 
+def check_legacy_json(*directories: Path, explicit: tuple[Path, ...] = ()) -> None:
+    names = ("channel_queue.json", "chat_settings.json", "channel_replies.json")
+    candidates = {directory / name for directory in directories for name in names}
+    if any(path.exists() for path in candidates.union(explicit)):
+        raise StateMigrationError("Legacy JSON state found. Migrate with v0.21.0 before upgrading.")
+
+
 def _db_files(db_path: Path) -> list[Path]:
     return [db_path, *(Path(f"{db_path}{s}") for s in ("-journal", "-wal", "-shm"))]
 
@@ -387,10 +394,7 @@ class ChannelTaskQueue:
             # SQLite places journals beside the resolved database on Unix.
             self.storage_path = path.resolve()
             if not self.storage_path.exists():
-                names = {"channel_queue.json", "chat_settings.json", "channel_replies.json", legacy.name}
-                for directory in {path.parent, self.storage_path.parent}:
-                    if any((directory / name).exists() for name in names):
-                        raise StateMigrationError("Legacy JSON state found. Migrate with v0.21.0 before upgrading.")
+                check_legacy_json(path.parent, self.storage_path.parent, explicit=(legacy,))
         self._persist_tasks = persist_tasks
         self._clock = clock
         self._conn: sqlite3.Connection | None = None

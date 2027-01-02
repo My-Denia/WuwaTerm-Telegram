@@ -54,6 +54,7 @@ from .channel_queue import (
     DEFAULT_QUEUE_TTL_SECONDS,
     DEFAULT_SHUTDOWN_DELIVERY_GRACE_SECONDS,
     StateMigrationError,
+    check_legacy_json,
 )
 from .channel_reply_index import ChannelReplyIndex
 from .channel_runtime import ChannelRuntime
@@ -1067,6 +1068,17 @@ def _channel_queue_path(config: BotConfig, db_path: str | Path) -> Path:
     if paths.migration_target is not None and paths.legacy != paths.effective:
         if paths.legacy.exists() and not paths.effective.exists():
             raise StateMigrationError("move the stopped queue database and its journals to the state directory")
+    target = paths.effective
+    if target.suffix.lower() == ".json":
+        target = target.with_suffix(".db")
+    if not target.exists():
+        # v0.21.0 could import settings and replies independently of the queue.
+        directories = {paths.legacy.parent, Path(db_path).parent}
+        if state_dir := _env_opt_str("WUWATERM_STATE_DIR"):
+            directories.add(Path(state_dir).expanduser())
+        overrides = ("WUWATERM_SETTINGS_PATH", "WUWATERM_CHANNEL_REPLY_INDEX_PATH")
+        files = tuple(Path(value).expanduser() for key in overrides if (value := _env_opt_str(key)))
+        check_legacy_json(*directories, explicit=files)
     return paths.effective
 
 
