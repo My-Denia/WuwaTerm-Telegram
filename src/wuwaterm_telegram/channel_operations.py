@@ -1,12 +1,13 @@
 """In-memory per-post operation registry and cancel-observable execution budget.
 
-All operation metadata (``operation_id`` and ``content_key``) stays strictly in
-process memory: it is never sent to WuwaTerm Core and never persisted to disk.
+All operation metadata stays strictly in process memory: never sent to Core or
+persisted to disk.
 """
 
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass
 import hashlib
 import json
@@ -16,25 +17,17 @@ from typing import Callable, Literal
 
 from .limits import OperationExecutionBudget
 
-
 CHANNEL_OPERATIONS_KEY = "wuwaterm_channel_operations"
-
 ChannelOperationKind = Literal["original", "edit", "resume"]
 ChannelOperationPhase = Literal["translating", "delivering"]
 
 
 def new_operation_id() -> str:
-    """Return a random process-local operation identifier for logs/cancellation."""
     return secrets.token_hex(12)
 
 
 def compute_content_key(plain: str, html_text: str | None) -> str:
-    """Return an in-memory SHA-256 digest covering both plain text and HTML."""
-    encoded = json.dumps(
-        [plain, html_text],
-        ensure_ascii=False,
-        separators=(",", ":"),
-    ).encode("utf-8")
+    encoded = json.dumps([plain, html_text], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -61,126 +54,78 @@ class ChannelOperationRegistry:
     def clock(self) -> Callable[[], float]:
         return self._clock
 
+    def _has(self, operation: ChannelOperation) -> bool:
+        return any(existing is operation for existing in self._ops.get(operation.post_key, ()))
+
     def register(self, operation: ChannelOperation) -> None:
         bucket = self._ops.setdefault(operation.post_key, [])
-        if any(existing is operation for existing in bucket):
-            return
-        bucket.append(operation)
-        self._release_events[operation.operation_id] = asyncio.Event()
+        if not any(existing is operation for existing in bucket):
+            bucket.append(operation)
+            self._release_events[operation.operation_id] = asyncio.Event()
 
     def release(self, operation: ChannelOperation) -> bool:
-        """Remove ``operation`` only by object identity so old tasks never drop new ones."""
         bucket = self._ops.get(operation.post_key)
         removed = False
         if bucket is not None:
-            for index, existing in enumerate(bucket):
+            for idx, existing in enumerate(bucket):
                 if existing is operation:
-                    del bucket[index]
+                    del bucket[idx]
                     removed = True
                     break
             if not bucket:
                 self._ops.pop(operation.post_key, None)
-        event = self._release_events.pop(operation.operation_id, None)
-        if event is not None:
+        if (event := self._release_events.pop(operation.operation_id, None)) is not None:
             event.set()
         return removed
 
     def enter_delivering(self, operation: ChannelOperation) -> bool:
-        """Atomically verify non-cancellation and switch phase to ``delivering``.
-
-        No ``await`` occurs between the cancellation check and phase switch, so
-        an edit arriving afterwards cannot abort an operation that has started
-        delivery.
-        """
-        if operation.budget.is_cancelled:
-            return False
-        bucket = self._ops.get(operation.post_key)
-        if bucket is None or not any(existing is operation for existing in bucket):
+        if operation.budget.is_cancelled or not self._has(operation):
             return False
         operation.phase = "delivering"
         return True
 
     def abort_superseded(
-        self,
-        post_key: tuple[int, int],
-        *,
-        new_update_id: int | None,
-        new_content_key: str,
-        reason: str = "superseded_by_edit",
-        allowed_kinds: frozenset[ChannelOperationKind] | None = None,
+        self, post_key: tuple[int, int], *, new_update_id: int | None, new_content_key: str,
+        reason: str = "superseded_by_edit", allowed_kinds: frozenset[ChannelOperationKind] | None = None,
     ) -> list[ChannelOperation]:
-        """Abort translating operations for ``post_key`` superseded by a newer edit."""
         if new_update_id is None or not new_content_key:
             return []
-        bucket = self._ops.get(post_key)
-        if not bucket:
-            return []
-        aborted: list[ChannelOperation] = []
-        for op in list(bucket):
-            if op.phase != "translating":
-                continue
-            if op.kind == "resume":
-                continue
-            if allowed_kinds is not None and op.kind not in allowed_kinds:
-                continue
-            if op.update_id is None or new_update_id <= op.update_id:
-                continue
-            if op.content_key == new_content_key:
-                continue
-            if op.budget.is_cancelled:
-                continue
+        aborted = [
+            op for op in list(self._ops.get(post_key, ()))
+            if op.phase == "translating" and op.kind != "resume" and not op.budget.is_cancelled
+            and (allowed_kinds is None or op.kind in allowed_kinds)
+            and op.update_id is not None and new_update_id > op.update_id
+            and op.content_key != new_content_key
+        ]
+        for op in aborted:
             op.budget.cancel(reason)
-            aborted.append(op)
         return aborted
 
-    async def wait_released(
-        self, operation: ChannelOperation, *, timeout: float | None = None
-    ) -> bool:
-        event = self._release_events.get(operation.operation_id)
-        if event is None:
+    async def wait_released(self, operation: ChannelOperation, *, timeout: float | None = None) -> bool:
+        if (event := self._release_events.get(operation.operation_id)) is None:
             return True
         if timeout is None:
             await event.wait()
             return True
-        try:
+        with suppress(asyncio.TimeoutError):
             await asyncio.wait_for(event.wait(), timeout=timeout)
             return True
-        except asyncio.TimeoutError:
-            return False
+        return False
 
     def is_delivering(self, operation: ChannelOperation) -> bool:
-        """True when ``operation`` is still registered and in ``delivering`` phase."""
-        if operation.phase != "delivering":
-            return False
-        bucket = self._ops.get(operation.post_key)
-        return bucket is not None and any(existing is operation for existing in bucket)
+        return operation.phase == "delivering" and self._has(operation)
 
-    def abort_translating(
-        self, *, reason: str = "shutdown"
-    ) -> list[ChannelOperation]:
-        """Cancel all active operations still in ``translating`` phase."""
-        aborted: list[ChannelOperation] = []
-        for bucket in list(self._ops.values()):
-            for op in list(bucket):
-                if op.phase != "translating":
-                    continue
-                if op.budget.is_cancelled:
-                    continue
-                op.budget.cancel(reason)
-                aborted.append(op)
+    def abort_translating(self, *, reason: str = "shutdown") -> list[ChannelOperation]:
+        aborted = [op for b in list(self._ops.values()) for op in list(b) if op.phase == "translating" and not op.budget.is_cancelled]
+        for op in aborted:
+            op.budget.cancel(reason)
         return aborted
 
     def get_delivering(self) -> list[ChannelOperation]:
-        """Return all active operations currently in ``delivering`` phase."""
-        delivering: list[ChannelOperation] = []
-        for bucket in self._ops.values():
-            for op in bucket:
-                if op.phase == "delivering":
-                    delivering.append(op)
-        return delivering
+        return [op for b in self._ops.values() for op in b if op.phase == "delivering"]
 
     def get_active(self, post_key: tuple[int, int]) -> list[ChannelOperation]:
         return list(self._ops.get(post_key, ()))
 
     def active_count(self) -> int:
-        return sum(len(bucket) for bucket in self._ops.values())
+        return sum(len(b) for b in self._ops.values())
