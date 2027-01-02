@@ -17,6 +17,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 import threading
@@ -271,8 +272,22 @@ class TaskExecutionOutcome:
 
 
 TaskExecutor = Callable[[ChannelTask], Coroutine[Any, Any, TaskExecutionOutcome]]
-_Wipes = list[tuple[tuple[int, int, str], ChannelTaskState]]
+_Wipe = tuple[tuple[int, int, str], ChannelTaskState, ChannelTask | None, str]
+_Promote = tuple[int, int, ChannelTask | None, float]
+_Wipes = list[_Wipe]
+_Promotes = list[_Promote]
 _Work = tuple[DeliveryRecord | None, dict[str, Any] | None, dict[str, Any] | None]
+
+
+class _HandleOps:
+    __slots__ = ("wiped", "promoted")
+
+    def __init__(self) -> None:
+        self.wiped: _Wipes = []
+        self.promoted: _Promotes = []
+_CHECK_RE = re.compile(r"\bCHECK\s*\(", re.IGNORECASE)
+_SQL_STRING_RE = re.compile(r"('(?:''|[^'])*')")
+_SQL_OP_SPACE_RE = re.compile(r"\s*([(),=<>!]+)\s*")
 
 
 def _dumps(obj: dict[str, Any]) -> str:
@@ -305,14 +320,80 @@ def _load_work(row: sqlite3.Row | None) -> _Work:
     return rec, act, sup
 
 
+def _extract_checks(ddl: str) -> set[str]:
+    checks: set[str] = set()
+    i, n = 0, len(ddl)
+    while (match := _CHECK_RE.search(ddl, i)) is not None:
+        start, depth, j, in_quote = match.end(), 1, match.end(), False
+        while j < n and depth > 0:
+            ch = ddl[j]
+            if ch == "'":
+                in_quote = not in_quote
+            elif not in_quote:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+            j += 1
+        if depth != 0:
+            raise ValueError("invalid queue schema")
+        expr = ddl[start : j - 1]
+        norm = "".join(
+            p if p.startswith("'") else _SQL_OP_SPACE_RE.sub(r"\1", " ".join(p.split())).lower()
+            for p in _SQL_STRING_RE.split(expr)
+        )
+        checks.add(norm)
+        i = j
+    return checks
+
+
+_DOMAIN_CHECKS: dict[str, str] = {
+    "chat_settings": "public NOT IN (0, 1) OR allowed NOT IN (0, 1)",
+    "channel_posts": (
+        "(reply_expected_chunks IS NOT NULL AND reply_expected_chunks < 1) "
+        "OR (delivery_state IS NOT NULL AND delivery_state NOT IN ('delivering', 'delivery_unknown')) "
+        "OR (task_state IS NOT NULL AND task_state NOT IN ('pending', 'translating', 'delivering'))"
+    ),
+    "queue_tasks": (
+        "slot NOT IN ('active', 'supersede') OR is_edit NOT IN (0, 1) OR length_limit < 1 OR attempts < 0 "
+        "OR NOT ((slot = 'active' AND state IN ('pending', 'translating', 'delivering')) "
+        "OR (slot = 'supersede' AND state = 'pending'))"
+    ),
+    "delivery_records": (
+        "state NOT IN ('delivering', 'delivery_unknown') OR is_edit NOT IN (0, 1) "
+        "OR length_limit < 1 OR (expected_chunks IS NOT NULL AND expected_chunks < 1)"
+    ),
+    "reply_index": "expected_chunks IS NOT NULL AND expected_chunks <= 0",
+}
+
+
 def _validate_schema(conn: sqlite3.Connection, expected_sql: str) -> None:
     with closing(sqlite3.connect(":memory:")) as expected:
         expected.executescript(expected_sql)
-        tables = {r["name"] for r in conn.execute("PRAGMA main.table_list") if r["strict"]}
-        for name, in expected.execute("SELECT name FROM sqlite_schema WHERE type='table'"):
+        expected_ddls = {
+            name: sql
+            for name, sql in expected.execute("SELECT name, sql FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        }
+        actual_tables = {
+            r["name"]: bool(r["strict"])
+            for r in conn.execute("PRAGMA main.table_list")
+            if r["schema"] == "main" and not r["name"].startswith("sqlite_")
+        }
+        if set(actual_tables) != set(expected_ddls) or not all(actual_tables.values()):
+            raise ValueError("invalid queue schema")
+        actual_ddls = {
+            r["name"]: r["sql"] or ""
+            for r in conn.execute("SELECT name, sql FROM main.sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        }
+        for name, exp_ddl in expected_ddls.items():
             q = f"PRAGMA main.table_xinfo({name})"
-            if name not in tables or list(map(tuple, conn.execute(q))) != expected.execute(q).fetchall():
+            if list(map(tuple, conn.execute(q))) != expected.execute(q).fetchall():
                 raise ValueError("invalid queue schema")
+            if _extract_checks(actual_ddls.get(name, "")) != _extract_checks(exp_ddl):
+                raise ValueError("invalid queue schema")
+            if (bad_where := _DOMAIN_CHECKS.get(name)) is not None:
+                if conn.execute(f"SELECT 1 FROM main.{name} WHERE {bad_where} LIMIT 1").fetchone() is not None:
+                    raise ValueError("invalid queue schema")
 
 
 class ChannelTaskQueue:
@@ -481,7 +562,10 @@ class ChannelTaskQueue:
     def _migrate_v2_to_v3(self, conn: sqlite3.Connection) -> None:
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            for stmt in filter(str.strip, _POSTS_DDL.split(";")):
+            if conn.execute("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='channel_posts'").fetchone() is not None:
+                raise ValueError("conflicting channel_posts table in v2 database")
+            posts_ddl = _POSTS_DDL.replace("CREATE TABLE IF NOT EXISTS channel_posts", "CREATE TABLE channel_posts", 1)
+            for stmt in filter(str.strip, posts_ddl.split(";")):
                 conn.execute(stmt)
             conn.execute(
                 "INSERT INTO main.channel_posts (chat_id, message_id, reply_ids, reply_expected_chunks, reply_expires_at) "
@@ -505,6 +589,7 @@ class ChannelTaskQueue:
                 self._save_work(conn, *key, deliveries.get(key), actives.get(key), supersedes.get(key), table="main.channel_posts")
             for old in ("reply_index", "delivery_records", "queue_tasks"):
                 conn.execute(f"DROP TABLE {old}")
+            _validate_schema(conn, _SCHEMA_V3_SQL)
             conn.execute(f"PRAGMA user_version={QUEUE_SCHEMA_VERSION}")
         LOGGER.info("channel_queue migrated SQLite schema v2 -> v%s", QUEUE_SCHEMA_VERSION)
 
@@ -677,10 +762,38 @@ class ChannelTaskQueue:
         except (sqlite3.Error, OSError, OverflowError):
             return True
 
-    def _write_tx(self, fn: Callable[[sqlite3.Connection], _T], *, now: float | None = None, prune: bool = False) -> tuple[bool, _T | None]:
+    def _queue_wipe(self, ops: _HandleOps, key: tuple[int, int, str], state: ChannelTaskState, reason: str = "") -> None:
+        ops.wiped.append((key, state, self._live_tasks.get(key), reason))
+
+    def _queue_promote(self, ops: _HandleOps, cid: int, mid: int, updated_at: float) -> None:
+        ops.promoted.append((cid, mid, self._live_tasks.get((cid, mid, "supersede")), updated_at))
+
+    def _apply_handle_ops(self, ops: _HandleOps) -> None:
+        for key, st, handle, reason in ops.wiped:
+            target = handle if handle is not None else self._live_tasks.get(key)
+            if target is not None:
+                if self._live_tasks.get(key) is target:
+                    self._live_tasks.pop(key, None)
+                if reason:
+                    target.last_reason = reason
+                _wipe_task(target, st)
+        for cid, mid, handle, updated_at in ops.promoted:
+            sup_key, act_key = (cid, mid, "supersede"), (cid, mid, "active")
+            target = handle if handle is not None else self._live_tasks.get(sup_key)
+            if target is not None:
+                if self._live_tasks.get(sup_key) is target:
+                    self._live_tasks.pop(sup_key, None)
+                target.state, target.lease_id, target.updated_at = ChannelTaskState.PENDING, None, updated_at
+                self._live_tasks[act_key] = target
+
+    def _write_tx(
+        self, fn: Callable[[sqlite3.Connection], _T], *, now: float | None = None,
+        prune: bool = False, ops: _HandleOps | None = None,
+    ) -> tuple[bool, _T | None]:
         conn, ts, expired = self._usable(), self._now(now), 0
-        wiped: _Wipes = []
+        tx_ops = ops if ops is not None else _HandleOps()
         ram_wiped: list[tuple[int, int]] = []
+        prune_wipe_end = 0
         try:
             if conn is None:
                 raise sqlite3.DatabaseError("queue unavailable")
@@ -688,10 +801,13 @@ class ChannelTaskQueue:
                 conn.execute("BEGIN IMMEDIATE")
                 for key, rec in self._unpersisted_unknowns.items():
                     _, act, sup = _load_work(self._fetch_work_row(conn, *key))
-                    wiped.extend((((*key, s), ChannelTaskState.DELIVERY_UNKNOWN) for s, x in (("active", act), ("supersede", sup)) if x is not None))
+                    for slot, item in (("active", act), ("supersede", sup)):
+                        if item is not None:
+                            self._queue_wipe(tx_ops, (*key, slot), ChannelTaskState.DELIVERY_UNKNOWN)
                     self._save_work(conn, *key, None if rec.expires_at <= ts else rec, None, None)
                 if prune:
-                    expired = self._prune_expired_in_tx(conn, now=ts, wiped=wiped, body_wiped_delivering=ram_wiped)
+                    expired = self._prune_expired_in_tx(conn, now=ts, ops=tx_ops, body_wiped_delivering=ram_wiped)
+                    prune_wipe_end = len(tx_ops.wiped)
                 result = fn(conn)
         except (sqlite3.Error, OSError, OverflowError) as exc:
             self._persist_failures += 1
@@ -701,11 +817,11 @@ class ChannelTaskQueue:
         flushed = bool(self._unpersisted_unknowns)
         self._unpersisted_unknowns.clear()
         if prune:
-            self._counts["expired"] += sum(st == ChannelTaskState.EXPIRED for _, st in wiped)
+            self._counts["expired"] += sum(st == ChannelTaskState.EXPIRED for _, st, _, _ in tx_ops.wiped[:prune_wipe_end])
             for cid, mid in ram_wiped:
                 if (h := self._live_tasks.get((cid, mid, "active"))) is not None:
                     h.plain, h.html, h.document = "", None, None
-        self._wipe_handles(wiped)
+        self._apply_handle_ops(tx_ops)
         if flushed or expired:
             if expired:
                 LOGGER.info("channel_queue action=expired count=%s", expired)
@@ -717,26 +833,24 @@ class ChannelTaskQueue:
 
     def _post_tx(
         self, cid: int, mid: int,
-        fn: Callable[[sqlite3.Connection, DeliveryRecord | None, dict[str, Any] | None, dict[str, Any] | None, _Wipes], tuple[bool, DeliveryRecord | None, dict[str, Any] | None, dict[str, Any] | None, _T]],
+        fn: Callable[[sqlite3.Connection, DeliveryRecord | None, dict[str, Any] | None, dict[str, Any] | None, _HandleOps], tuple[bool, DeliveryRecord | None, dict[str, Any] | None, dict[str, Any] | None, _T]],
         *, now: float | None = None, prune: bool = False, wake_on_change: bool = False,
     ) -> tuple[bool, _T | None]:
-        wiped: _Wipes = []
+        ops = _HandleOps()
         saved = False
 
         def _tx(conn: sqlite3.Connection) -> _T:
             nonlocal saved
             rec, act, sup = _load_work(self._fetch_work_row(conn, cid, mid))
-            changed, rec, act, sup, value = fn(conn, rec, act, sup, wiped)
+            changed, rec, act, sup, value = fn(conn, rec, act, sup, ops)
             if changed:
                 self._save_work(conn, cid, mid, rec, act, sup)
                 saved = True
             return value
 
-        ok, value = self._write_tx(_tx, now=now, prune=prune)
-        if ok:
-            self._wipe_handles(wiped)
-            if wake_on_change and saved:
-                self._signal_wakeup()
+        ok, value = self._write_tx(_tx, now=now, prune=prune, ops=ops)
+        if ok and wake_on_change and saved:
+            self._signal_wakeup()
         return ok, value
 
     def _hydrate_task(self, fields: dict[str, Any], *, slot: str = "active", keep_memory_body: bool = False) -> ChannelTask:
@@ -749,11 +863,6 @@ class ChannelTaskQueue:
                 del upd["plain"], upd["html"]
             vars(task).update(upd)
         return task
-
-    def _wipe_handles(self, wiped: _Wipes) -> None:
-        for key, st in wiped:
-            if (handle := self._live_tasks.pop(key, None)) is not None:
-                _wipe_task(handle, st)
 
     def _effective_deliveries(self, now: float) -> dict[tuple[int, int], DeliveryRecord]:
         assert self._conn is not None
@@ -1001,19 +1110,23 @@ class ChannelTaskQueue:
             prior_rec.length_limit if prior_rec else length_limit,
         )
 
-        def mut(_c, _rec, act, sup, wiped):
+        def mut(_c, _rec, act, sup, ops):
             sup_blocked = sup is not None
             if act is not None and (lease_id is None or act["lease_id"] == lease_id):
-                wiped.append(((*key, "active"), ChannelTaskState.DELIVERY_UNKNOWN))
+                self._queue_wipe(ops, (*key, "active"), ChannelTaskState.DELIVERY_UNKNOWN)
                 act = None
             if sup_blocked:
-                wiped.append(((*key, "supersede"), ChannelTaskState.DELIVERY_UNKNOWN))
+                self._queue_wipe(ops, (*key, "supersede"), ChannelTaskState.DELIVERY_UNKNOWN)
             return True, (None if unknown.expires_at <= ts else unknown), act, None, sup_blocked
 
         ok, sup_blocked = self._post_tx(chat_id, message_id, mut, now=ts)
         if not ok:
             self._unpersisted_unknowns[key] = unknown
-            self._wipe_handles([(k, ChannelTaskState.DELIVERY_UNKNOWN) for k in self._live_tasks if k[:2] == key])
+            fallback = _HandleOps()
+            for k, handle in list(self._live_tasks.items()):
+                if k[:2] == key:
+                    fallback.wiped.append((k, ChannelTaskState.DELIVERY_UNKNOWN, handle, ""))
+            self._apply_handle_ops(fallback)
         elif sup_blocked:
             LOGGER.warning("channel_queue action=supersede_blocked_by_unknown chat=%s message=%s reason=%s", redact_id(chat_id), redact_id(message_id), reason)
         if unknown.expires_at > ts:
@@ -1058,7 +1171,7 @@ class ChannelTaskQueue:
         delay = self.base_backoff_seconds if initial_delay_seconds is None else max(0.0, float(initial_delay_seconds))
         expires_at = self._compute_deadline(now, message_date_ts)
 
-        def mut(conn: sqlite3.Connection, rec, act, sup, wiped):
+        def mut(conn: sqlite3.Connection, rec, act, sup, ops):
             if rec and rec.state == ChannelTaskState.DELIVERY_UNKNOWN:
                 return False, rec, act, sup, ("rejected_delivery_unknown", "active", None)
             if expires_at <= now:
@@ -1086,7 +1199,7 @@ class ChannelTaskQueue:
                 return False, rec, act, sup, ("ignored_stale_inflight_version", ("supersede" if sup else "active"), (sup or act))
             if sup is not None:
                 next_at = max(next_at, sup["next_attempt_at"])
-                wiped.append(((chat_id, message_id, "supersede"), ChannelTaskState.COMPLETED))
+                self._queue_wipe(ops, (chat_id, message_id, "supersede"), ChannelTaskState.COMPLETED)
             sup = self._new_task_dict(chat_id, message_id, chat_type, plain, html, bool(is_edit or act["is_edit"]), update_id, message_date_ts, length_limit, now, next_at, expires_at, reason)
             return True, rec, act, sup, ("buffered_during_inflight", "supersede", sup)
 
@@ -1114,13 +1227,13 @@ class ChannelTaskQueue:
         ):
             return False
 
-        def mut(_c, rec, act, sup, wiped):
+        def mut(_c, rec, act, sup, ops):
             changed = False
             if act is not None and act["state"] == ChannelTaskState.PENDING and (update_id is None or act["update_id"] is None or act["update_id"] <= update_id):
-                wiped.append(((chat_id, message_id, "active"), ChannelTaskState.COMPLETED))
+                self._queue_wipe(ops, (chat_id, message_id, "active"), ChannelTaskState.COMPLETED)
                 act, changed = None, True
             if sup is not None and (update_id is None or sup["update_id"] is None or sup["update_id"] <= update_id):
-                wiped.append(((chat_id, message_id, "supersede"), ChannelTaskState.COMPLETED))
+                self._queue_wipe(ops, (chat_id, message_id, "supersede"), ChannelTaskState.COMPLETED)
                 sup, changed = None, True
             return changed, rec, act, sup, changed
 
@@ -1138,7 +1251,7 @@ class ChannelTaskQueue:
         _, _, sup = _load_work(self._fetch_work_row(conn, chat_id, message_id))
         return self._hydrate_task(sup, slot="supersede") if sup is not None else None
 
-    def _prune_expired_in_tx(self, conn: sqlite3.Connection, *, now: float, wiped: _Wipes, body_wiped_delivering: list[tuple[int, int]]) -> int:
+    def _prune_expired_in_tx(self, conn: sqlite3.Connection, *, now: float, ops: _HandleOps, body_wiped_delivering: list[tuple[int, int]]) -> int:
         expired_count = 0
         for row in conn.execute(f"SELECT * FROM {self._wt} WHERE {_PRUNE_WHERE}", (now, now, now)).fetchall():
             cid, mid = row["chat_id"], row["message_id"]
@@ -1150,13 +1263,13 @@ class ChannelTaskQueue:
                     act["plain"], act["html"] = "", None
                     body_wiped_delivering.append((cid, mid))
                 else:
-                    wiped.append(((cid, mid, "active"), ChannelTaskState.EXPIRED))
+                    self._queue_wipe(ops, (cid, mid, "active"), ChannelTaskState.EXPIRED)
                     act, expired_count = None, expired_count + 1
             if sup is not None and sup["expires_at"] <= now:
-                wiped.append(((cid, mid, "supersede"), ChannelTaskState.EXPIRED))
+                self._queue_wipe(ops, (cid, mid, "supersede"), ChannelTaskState.EXPIRED)
                 sup, expired_count = None, expired_count + 1
             if act is None and sup is not None:
-                rec, act, sup, _, sup_exp = self._resolve_promote(cid, mid, rec, sup, now=now, wiped=wiped)
+                rec, act, sup, _, sup_exp = self._resolve_promote(cid, mid, rec, sup, now=now, ops=ops)
                 expired_count += int(sup_exp)
             self._save_work(conn, cid, mid, rec, act, sup)
         return expired_count
@@ -1169,7 +1282,7 @@ class ChannelTaskQueue:
             return 0
         return self._last_pruned if self._write_tx(lambda _: None, now=ts, prune=True)[0] else 0
 
-    def _resolve_promote(self, cid: int, mid: int, rec: DeliveryRecord | None, sup: dict[str, Any] | None, *, now: float, wiped: _Wipes):
+    def _resolve_promote(self, cid: int, mid: int, rec: DeliveryRecord | None, sup: dict[str, Any] | None, *, now: float, ops: _HandleOps):
         if sup is None:
             return rec, None, None, False, False
         if rec is not None:
@@ -1177,16 +1290,15 @@ class ChannelTaskQueue:
                 LOGGER.info("channel_queue action=supersede_deferred_while_delivering chat=%s message=%s", redact_id(cid), redact_id(mid))
                 return rec, None, sup, False, False
             if rec.expires_at > now:
-                wiped.append(((cid, mid, "supersede"), ChannelTaskState.DELIVERY_UNKNOWN))
+                self._queue_wipe(ops, (cid, mid, "supersede"), ChannelTaskState.DELIVERY_UNKNOWN)
                 LOGGER.warning("channel_queue action=supersede_blocked_by_unknown chat=%s message=%s", redact_id(cid), redact_id(mid))
                 return rec, None, None, False, False
             rec = None
         if sup["expires_at"] <= now:
-            wiped.append(((cid, mid, "supersede"), ChannelTaskState.EXPIRED))
+            self._queue_wipe(ops, (cid, mid, "supersede"), ChannelTaskState.EXPIRED)
             return rec, None, None, False, True
         sup["updated_at"] = now
-        if (sup_handle := self._live_tasks.pop((cid, mid, "supersede"), None)) is not None:
-            self._live_tasks[(cid, mid, "active")] = sup_handle
+        self._queue_promote(ops, cid, mid, now)
         LOGGER.info("channel_queue action=promoted_supersede chat=%s message=%s", redact_id(cid), redact_id(mid))
         return rec, sup, None, True, False
 
@@ -1194,10 +1306,10 @@ class ChannelTaskQueue:
         if self._usable() is None:
             return False
 
-        def mut(_c, rec, act, sup, wiped):
+        def mut(_c, rec, act, sup, ops):
             if act is not None or sup is None:
                 return False, rec, act, sup, (False, False)
-            rec, act, sup, promoted, expired = self._resolve_promote(*key, rec, sup, now=now, wiped=wiped)
+            rec, act, sup, promoted, expired = self._resolve_promote(*key, rec, sup, now=now, ops=ops)
             return True, rec, act, sup, (promoted, expired)
 
         ok, res = self._post_tx(*key, mut, now=now)
@@ -1250,7 +1362,7 @@ class ChannelTaskQueue:
                 raise OSError("could not commit delivered reply")
             return
         ts, key = self._now(now), (chat_id, message_id)
-        wiped: _Wipes = []
+        ops = _HandleOps()
         keep_unknown = terminal_state == ChannelTaskState.EXPIRED or key in self._unpersisted_unknowns
 
         def _tx(conn: sqlite3.Connection) -> tuple[int | None, bool, bool]:
@@ -1259,14 +1371,18 @@ class ChannelTaskQueue:
                 raise sqlite3.DatabaseError("delivery superseded")
             if check_del and lease_id is None:
                 if act is not None and act["state"] == ChannelTaskState.PENDING and (expected_uid is None or act["update_id"] is None or act["update_id"] <= expected_uid):
-                    wiped.append(((*key, "active"), ChannelTaskState.COMPLETED))
+                    self._queue_wipe(ops, (*key, "active"), ChannelTaskState.COMPLETED)
                     act = None
                 if save_reply is not None:
                     save_reply(conn)
-                self._save_work(conn, *key, None, act, sup, reply=reply_data)
+                rec_after: DeliveryRecord | None = None
+                sup_exp = False
+                if act is None and sup is not None:
+                    rec_after, act, sup, _, sup_exp = self._resolve_promote(*key, None, sup, now=ts, ops=ops)
+                self._save_work(conn, *key, rec_after, act, sup, reply=reply_data)
                 if after_save is not None:
                     after_save(conn)
-                return None, True, False
+                return None, True, sup_exp
             has_active = act is not None and (lease_id is None or act["lease_id"] == lease_id)
             if not has_active and lease_id is not None:
                 if must_commit:
@@ -1279,29 +1395,26 @@ class ChannelTaskQueue:
             if clear_del:
                 rec = None
             if has_active:
-                wiped.append(((*key, "active"), terminal_state))
+                self._queue_wipe(ops, (*key, "active"), terminal_state, reason)
                 act = None
             promoted, sup_exp = False, False
             if act is None and sup is not None:
-                rec, act, sup, promoted, sup_exp = self._resolve_promote(*key, rec, sup, now=ts, wiped=wiped)
+                rec, act, sup, promoted, sup_exp = self._resolve_promote(*key, rec, sup, now=ts, ops=ops)
             self._save_work(conn, *key, rec, act, sup, reply=reply_data)
             if after_save is not None:
                 after_save(conn)
             return attempts, bool(promoted or clear_del), sup_exp
 
-        ok, result = self._write_tx(_tx, now=ts)
+        ok, result = self._write_tx(_tx, now=ts, ops=ops)
         if not ok or result is None:
             if must_commit:
                 raise OSError("could not commit delivered reply")
             return
         attempts, wake, sup_expired = result
         if attempts is not None:
-            if reason and (*key, "active") in self._live_tasks:
-                self._live_tasks[(*key, "active")].last_reason = reason
             self._counts[terminal_state.value] += 1
             LOGGER.info("channel_queue action=%s chat=%s message=%s attempts=%s reason=%s",
                         terminal_state.value, redact_id(chat_id), redact_id(message_id), attempts, reason or "ok")
-        self._wipe_handles(wiped)
         if sup_expired:
             self._counts["expired"] += 1
         if wake:
@@ -1324,12 +1437,12 @@ class ChannelTaskQueue:
             return
         requeued, wake, attempts, delay, terminal = None, False, 0, 0.0, None
 
-        def mut(_c, rec, act, sup, wiped):
+        def mut(_c, rec, act, sup, ops):
             nonlocal requeued, wake, attempts, delay, terminal
             has_act = act is not None and (lease_id is None or act["lease_id"] == lease_id)
             if rec and rec.state == ChannelTaskState.DELIVERY_UNKNOWN:
                 if has_act:
-                    wiped.append(((*key, "active"), ChannelTaskState.DELIVERY_UNKNOWN))
+                    self._queue_wipe(ops, (*key, "active"), ChannelTaskState.DELIVERY_UNKNOWN)
                     return True, rec, None, sup, None
                 return False, rec, act, sup, None
             if lease_id is not None and not has_act:
@@ -1339,10 +1452,10 @@ class ChannelTaskQueue:
             if sup is not None:
                 sup["next_attempt_at"] = max(sup["next_attempt_at"], ts + min_delay_seconds)
                 if has_act:
-                    wiped.append(((*key, "active"), ChannelTaskState.COMPLETED))
+                    self._queue_wipe(ops, (*key, "active"), ChannelTaskState.COMPLETED)
                     act = None
                 if act is None:
-                    rec, act, sup, promoted, _ = self._resolve_promote(*key, rec, sup, now=ts, wiped=wiped)
+                    rec, act, sup, promoted, _ = self._resolve_promote(*key, rec, sup, now=ts, ops=ops)
                     wake |= promoted
                 return True, rec, act, sup, None
             if not has_act or act is None:
@@ -1358,9 +1471,7 @@ class ChannelTaskQueue:
                 requeued = act
                 return True, rec, act, sup, None
             terminal = ChannelTaskState.EXPIRED if ts + delay >= expires_at else ChannelTaskState.FAILED
-            wiped.append(((*key, "active"), terminal))
-            if (live := self._live_tasks.get((*key, "active"))) is not None:
-                live.last_reason = reason
+            self._queue_wipe(ops, (*key, "active"), terminal, reason)
             return True, rec, None, sup, None
 
         if not self._post_tx(chat_id, message_id, mut, now=ts)[0]:
