@@ -3,33 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from importlib import metadata
 import inspect
 import json
 import logging
 import os
 import time
-from collections import Counter
-from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
-from importlib import metadata
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Callable, Literal, TypedDict
+from typing import TYPE_CHECKING, Callable, Literal
 
 import httpx
 from telegram import Message, Update
-from telegram.error import (
-    BadRequest,
-    Forbidden,
-    NetworkError,
-    RetryAfter,
-    TelegramError,
-    TimedOut,
-)
+from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import ContextTypes
 
-
-from .document import Document
-from .channel_checks import OutputCheckResult, check_channel_translation
+from .channel_checks import check_channel_translation
 from .channel_operations import (
     CHANNEL_OPERATIONS_KEY,
     ChannelOperation,
@@ -38,32 +29,14 @@ from .channel_operations import (
     compute_content_key,
     new_operation_id,
 )
-from .channel_queue import (
-    ChannelTask,
-    ChannelTaskQueue,
-    DeliveryStartResult,
-    TaskExecutionOutcome,
-)
+from .channel_queue import ChannelTask, ChannelTaskQueue, DeliveryStartResult, PostSnapshot, TaskExecutionOutcome
 from .channel_reply_index import ChannelReplyIndex, OriginalPostClaim
 from .channel_runtime import ChannelRuntime
-from .core_backend import (
-    CAP_DOCUMENT,
-    HTTP_TERM_QUERY_MAX_CHARS,
-    CoreBackendError,
-    HttpCoreBackend,
-)
+from .core_backend import CAP_DOCUMENT, HTTP_TERM_QUERY_MAX_CHARS, CoreBackendError, HttpCoreBackend
+from .document import Document
 from .limits import OperationExecutionBudget
-from .outcome import (
-    LLMTranslationError,
-    TRANSLATION_UNAVAILABLE_NOTICE,
-)
-from .prose import (
-    count_cjk,
-    count_latin,
-    normalize_prose_text,
-    source_to_chinese,
-    strip_telegram_wrapper_noise,
-)
+from .outcome import LLMTranslationError, TRANSLATION_UNAVAILABLE_NOTICE
+from .prose import count_cjk, count_latin, normalize_prose_text, source_to_chinese, strip_telegram_wrapper_noise
 from .redaction import redact_id, safe_error_type, safe_text_len
 from .runtime_keys import (
     CHANNEL_CAPACITY_NOTIFIER_KEY,
@@ -83,11 +56,11 @@ from .telegram_html import (
     telegram_html_has_tags,
     telegram_html_visible_text,
 )
+
 if TYPE_CHECKING:
     from .bot import BotConfig
 
 
-# Queued and explicit replays carry the same bot and application plus queue metadata.
 _ChannelContext = ContextTypes.DEFAULT_TYPE | SimpleNamespace
 
 LOGGER = logging.getLogger(__name__)
@@ -95,19 +68,21 @@ LONG_OUTPUT_MODE_SUFFIX = "plain-split"
 LONG_HTML_OUTPUT_MODE_SUFFIX = "html-split"
 FLOOD_RETRY_MAX_SLEEP_SECONDS = 60.0
 TRANSIENT_RETRY_DELAY = 1.5
-# Capacity rejections the owner should hear about. Content gates (language,
-# length, staleness, authorization) stay silent by design - they are policy,
-# not degradation.
 CAPACITY_SKIP_REASONS = frozenset({"queue_full", "llm_budget"})
-MANUAL_INTERVENTION_REASONS = frozenset(
-    {
-        "delivery_unknown_blocked",
-        "delivery_unknown_cap",
-        "queue_persistence_corrupt",
-    }
-)
+MANUAL_INTERVENTION_REASONS = frozenset({"delivery_unknown_blocked", "delivery_unknown_cap", "queue_persistence_corrupt"})
 CHANNEL_MANUAL_NOTIFIER_KEY = "wuwaterm_channel_manual_notifier"
-# Pre-send hook rejection -> (event stage, event reason, post outcome kind).
+TELEGRAM_UNREACHABLE = "telegram_unreachable"
+CAPACITY_NOTIFY_COOLDOWN_SECONDS = 600.0
+CAPACITY_NOTIFY_FAILURE_RETRY_SECONDS = 60.0
+EDIT_BUDGET_HEADROOM_CALLS = 2
+DEFAULT_CHANNEL_OPERATION_MAX_SECONDS = 900.0
+_ABORTED_SLOT_RELEASE_WAIT_SECONDS = 0.5
+_PRESEND_TRANSPORT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError)
+
+ChannelOutcomeKind = Literal[
+    "delivered", "already_handled", "expired", "retryable_failure", "uncertain_delivery", "permanent_skip",
+]
+
 _PRE_SEND_REJECT_MAP: dict[str, tuple[str, str, ChannelOutcomeKind]] = {
     "lease_invalid": ("skipped", "lease_invalid", "expired"),
     "expired": ("skipped", "expired", "expired"),
@@ -118,148 +93,50 @@ _PRE_SEND_REJECT_MAP: dict[str, tuple[str, str, ChannelOutcomeKind]] = {
     "delivery_unknown_blocked": ("delivery", "delivery_unknown_blocked", "uncertain_delivery"),
     "uncertain_delivery": ("delivery", "uncertain_delivery", "uncertain_delivery"),
 }
-# ``_emit_unchecked`` results that mean no Bot API call happened.
 _PRE_SEND_REJECT_REASONS = frozenset({"gated", "aborted", *_PRE_SEND_REJECT_MAP})
-# A send or edit whose connection never opened: Telegram never saw it.
-TELEGRAM_UNREACHABLE = "telegram_unreachable"
-# Transient failure reasons eligible for bounded background queue recovery: this
-# adapter's own capacity and transport reasons plus Core's HTTP error codes.
-RECOVERABLE_CHANNEL_REASONS = frozenset(
-    {
-        "document_unavailable",
-        "translation_incomplete",
-        "edit_yield",
-        "queue_full",
-        "llm_budget",
-        "operation_budget",
-        "timeout",
-        "rate_limited",
-        "upstream",
-        "connect",
-        "request",
-        "network",
-        "upstream_error",
-        "service_unavailable",
-        "translation_unavailable",
-        "connection_error",
-        "output_check_blocked",
-        TELEGRAM_UNREACHABLE,
-    }
-)
-
-
-# Why a post ended without a translation. A reason listed here is a rule doing
-# its job, and its label is what the owner reads in /status.
+RECOVERABLE_CHANNEL_REASONS = frozenset({
+    "document_unavailable", "translation_incomplete", "edit_yield", "queue_full", "llm_budget",
+    "operation_budget", "timeout", "rate_limited", "upstream", "connect", "request", "network",
+    "upstream_error", "service_unavailable", "translation_unavailable", "connection_error",
+    "output_check_blocked", TELEGRAM_UNREACHABLE,
+})
 RULE_SKIP_LABELS = {
-    "no_text": "没有文字",
-    "language_threshold": "中文或英文字数太少",
-    "too_long": "超过长度上限",
-    "disabled": "自动翻译没开",
-    "not_authorized": "群没有授权",
-    "stale": "帖子过期",
-    "expired": "帖子过期",
-    "gated": "发送前过期或授权取消",
-    "authorization_changed": "授权被取消",
-    "authorization_changed_after_wait": "授权被取消",
-    "authorization_changed_before_llm": "授权被取消",
+    "no_text": "没有文字", "language_threshold": "中文或英文字数太少", "too_long": "超过长度上限",
+    "disabled": "自动翻译没开", "not_authorized": "群没有授权", "stale": "帖子过期", "expired": "帖子过期",
+    "gated": "发送前过期或授权取消", "authorization_changed": "授权被取消",
+    "authorization_changed_after_wait": "授权被取消", "authorization_changed_before_llm": "授权被取消",
     "authorization_changed_before_delivery": "授权被取消",
-    "edit_untracked": "改的是没有记录的旧帖",
-    "edit_untracked_no_date": "改的是没有记录的旧帖",
+    "edit_untracked": "改的是没有记录的旧帖", "edit_untracked_no_date": "改的是没有记录的旧帖",
 }
-_CAPACITY_MISS_REASONS = frozenset(
-    {
-        "llm_budget",
-        "queue_full",
-        "rate_limited",
-        "operation_budget",
-        "edit_yield",
-        "stale_after_wait",
-        "stale_before_llm",
-    }
-)
-# Delivery trouble whose outcome kind is not already ``uncertain_delivery``.
-_DELIVERY_MISS_REASONS = frozenset(
-    {
-        "BadRequest",
-        "RetryAfter",
-        "edit_target_unavailable",
-        "delivery_persist_failed",
-        "delivery_unknown_cap",
-        "queue_persistence_corrupt",
-        TELEGRAM_UNREACHABLE,
-    }
-)
-# Checked in order: an animation also carries ``document``.
-_MEDIA_ATTRIBUTES = (
-    "photo",
-    "video",
-    "animation",
-    "document",
-    "audio",
-    "voice",
-    "video_note",
-    "sticker",
-    "poll",
-)
-
-
-# Durable task state each replayed post outcome maps onto.
+_CAPACITY_MISS_REASONS = frozenset({
+    "llm_budget", "queue_full", "rate_limited", "operation_budget", "edit_yield", "stale_after_wait", "stale_before_llm",
+})
+_DELIVERY_MISS_REASONS = frozenset({
+    "BadRequest", "RetryAfter", "edit_target_unavailable", "delivery_persist_failed",
+    "delivery_unknown_cap", "queue_persistence_corrupt", TELEGRAM_UNREACHABLE,
+})
+_MEDIA_ATTRIBUTES = ("photo", "video", "animation", "document", "audio", "voice", "video_note", "sticker", "poll")
 _TASK_STATE_BY_OUTCOME = {
-    "delivered": "completed",
-    "already_handled": "completed",
-    "expired": "expired",
-    "retryable_failure": "retry",
+    "delivered": "completed", "already_handled": "completed", "expired": "expired", "retryable_failure": "retry",
 }
-
-
-ChannelOutcomeKind = Literal[
-    "delivered",
-    "already_handled",
-    "expired",
-    "retryable_failure",
-    "uncertain_delivery",
-    "permanent_skip",
-]
 
 
 @dataclass(frozen=True)
 class ChannelPostOutcome:
-    """Explicit per-post outcome for queue recovery and observability."""
-
     kind: ChannelOutcomeKind
     reason: str = ""
     retry_after_seconds: float = 0.0
 
 
-# One DM per window no matter how large the burst; the message carries the
-# suppressed count instead.
-CAPACITY_NOTIFY_COOLDOWN_SECONDS = 600.0
-# After a failed DM attempt the next skip retries sooner than the full
-# cooldown, so a transient Telegram blip cannot silence the alert for the
-# whole window; still bounded so a persistent failure (e.g. owner never
-# started the bot) does not cost one API call per dropped post.
-CAPACITY_NOTIFY_FAILURE_RETRY_SECONDS = 60.0
-# Headroom an edit must leave unused so a burst of edits cannot starve the
-# next new post: a yielded edit only delays refreshing an already-delivered
-# translation, a rejected new post means no translation appears at all.
-EDIT_BUDGET_HEADROOM_CALLS = 2
-DEFAULT_CHANNEL_OPERATION_MAX_SECONDS = 900.0
-_ABORTED_SLOT_RELEASE_WAIT_SECONDS = 0.5
-
-
 class CapacitySkipNotifier:
-    """Rate-limited owner DM bookkeeping for capacity-driven channel skips."""
+    """Rate-limited owner DM bookkeeping for capacity/manual-intervention skips."""
 
     def __init__(
-        self,
-        *,
-        cooldown_seconds: float = CAPACITY_NOTIFY_COOLDOWN_SECONDS,
+        self, *, cooldown_seconds: float = CAPACITY_NOTIFY_COOLDOWN_SECONDS,
         failure_retry_seconds: float = CAPACITY_NOTIFY_FAILURE_RETRY_SECONDS,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._cooldown_seconds = cooldown_seconds
-        self._failure_retry_seconds = failure_retry_seconds
-        self._clock = clock
+        self._cooldown_seconds, self._failure_retry_seconds, self._clock = cooldown_seconds, failure_retry_seconds, clock
         self._last_attempt_at: float | None = None
         self._last_attempt_ok = True
         self._pending_counts: Counter[str] = Counter()
@@ -267,10 +144,8 @@ class CapacitySkipNotifier:
     def note_skip(self, reason: str) -> tuple[bool, dict[str, int]]:
         self._pending_counts[reason] += 1
         now = self._clock()
-        if self._last_attempt_at is not None:
-            cooldown = self._cooldown_seconds if self._last_attempt_ok else self._failure_retry_seconds
-            if now - self._last_attempt_at < cooldown:
-                return False, dict(self._pending_counts)
+        if self._last_attempt_at is not None and now - self._last_attempt_at < (self._cooldown_seconds if self._last_attempt_ok else self._failure_retry_seconds):
+            return False, dict(self._pending_counts)
         self._last_attempt_at = now
         return True, dict(self._pending_counts)
 
@@ -278,102 +153,61 @@ class CapacitySkipNotifier:
         self._last_attempt_ok = sent
         if sent and counted:
             for reason, amount in counted.items():
-                remaining = self._pending_counts.get(reason, 0) - amount
-                if remaining > 0:
-                    self._pending_counts[reason] = remaining
+                if (rem := self._pending_counts.get(reason, 0) - amount) > 0:
+                    self._pending_counts[reason] = rem
                 else:
                     self._pending_counts.pop(reason, None)
 
 
 def _get_or_init(context: _ChannelContext, key: str, cls: type, factory: Callable[[], object]):
     obj = context.application.bot_data.get(key)
-    if isinstance(obj, cls):
-        return obj
-    obj = factory()
-    context.application.bot_data[key] = obj
+    if not isinstance(obj, cls):
+        obj = context.application.bot_data[key] = factory()
     return obj
 
 
-def _notifier(context: _ChannelContext, key: str) -> CapacitySkipNotifier:
-    return _get_or_init(context, key, CapacitySkipNotifier, CapacitySkipNotifier)
-
-
-async def _notify_owner(
-    context: _ChannelContext, config: "BotConfig", key: str, reason: str, compose, *, failure_label: str,
-) -> None:
-    """DM the owner at most once per cooldown window; never raise into the handler."""
+async def _notify_owner(context: _ChannelContext, config: "BotConfig", reason: str, *, manual: bool = False) -> None:
     owner_user_id = getattr(config, "owner_user_id", None)
-    if not owner_user_id:
+    if reason not in (MANUAL_INTERVENTION_REASONS if manual else CAPACITY_SKIP_REASONS) or not owner_user_id:
         return
-    notifier = _notifier(context, key)
+    notifier = _get_or_init(context, CHANNEL_MANUAL_NOTIFIER_KEY if manual else CHANNEL_CAPACITY_NOTIFIER_KEY, CapacitySkipNotifier, CapacitySkipNotifier)
     should_notify, counts = notifier.note_skip(reason)
     if not should_notify:
         return
-    breakdown = "、".join(f"{name} ×{n}" for name, n in sorted(counts.items()))
+    total, breakdown = sum(counts.values()), "、".join(f"{n} ×{c}" for n, c in sorted(counts.items()))
+    text = (
+        f"频道自动翻译有 {total} 次投递因存在未知投递记录、未知上限已满或持久化文件损坏被暂停"
+        f"（{breakdown}），系统不会自动重发。请用 /status 查看统计，或用 /status unknown 查看并显式处置。"
+        if manual else
+        f"频道自动翻译因容量限制跳过了 {total} 条帖子（{breakdown}）。"
+        "频道内不会显示任何提示，请关注交付情况；可用 /status 查看计数，需要更高吞吐时调大 "
+        "WUWATERM_CHANNEL_LLM_CALLS_PER_MINUTE 或 WUWATERM_CHANNEL_MAX_PENDING。"
+    )
     try:
-        await context.bot.send_message(chat_id=owner_user_id, text=compose(sum(counts.values()), breakdown))
+        await context.bot.send_message(chat_id=owner_user_id, text=text)
     except Exception as exc:
         notifier.mark_result(False)
-        LOGGER.info("%s: %s", failure_label, safe_error_type(exc))
+        LOGGER.info("channel %s notice to owner failed: %s", "manual-intervention" if manual else "capacity", safe_error_type(exc))
         return
     notifier.mark_result(True, counted=counts)
 
 
-async def _notify_owner_capacity_skip(context: _ChannelContext, config: "BotConfig", reason: str) -> None:
-    if reason not in CAPACITY_SKIP_REASONS:
-        return
-    await _notify_owner(
-        context, config, CHANNEL_CAPACITY_NOTIFIER_KEY, reason,
-        lambda total, breakdown: (
-            f"频道自动翻译因容量限制跳过了 {total} 条帖子（{breakdown}）。"
-            "频道内不会显示任何提示，请关注交付情况；可用 /status 查看计数，需要更高吞吐时调大 "
-            "WUWATERM_CHANNEL_LLM_CALLS_PER_MINUTE 或 WUWATERM_CHANNEL_MAX_PENDING。"
-        ),
-        failure_label="channel capacity notice to owner failed",
-    )
-
-
-async def _notify_owner_manual_intervention(context: _ChannelContext, config: "BotConfig", reason: str) -> None:
-    if reason not in MANUAL_INTERVENTION_REASONS:
-        return
-    await _notify_owner(
-        context, config, CHANNEL_MANUAL_NOTIFIER_KEY, reason,
-        lambda total, breakdown: (
-            f"频道自动翻译有 {total} 次投递因存在未知投递记录、未知上限已满或持久化文件损坏被暂停"
-            f"（{breakdown}），系统不会自动重发。请用 /status 查看统计，或用 /status unknown 查看并显式处置。"
-        ),
-        failure_label="channel manual-intervention notice to owner failed",
-    )
-
-
 def _channel_now(queue: ChannelTaskQueue | None = None) -> float:
-    """Wall-clock timestamp aligned with queue's injected clock or channel.datetime."""
-    if queue is not None and queue._clock is not time.time:
-        return float(queue._clock())
-    return datetime.now(timezone.utc).timestamp()
+    return float(queue._clock()) if (queue is not None and queue._clock is not time.time) else datetime.now(timezone.utc).timestamp()
 
 
-class _DeliveryFields(TypedDict):
-    is_edit: bool
-    update_id: int | None
-    message_date_ts: float | None
-    expected_chunks: int | None
-    lease_id: int | None
-    source: str
-    chat_type: str
-    length_limit: int
-    now: float
+def _message_is_fresh(message, max_age_seconds: int) -> bool:
+    return (msg_date := getattr(message, "date", None)) is None or (datetime.now(timezone.utc) - msg_date).total_seconds() <= max_age_seconds
+
+
+def _is_stale(context: _ChannelContext, config: "BotConfig", message) -> bool:
+    deadline = getattr(context, "_queue_expires_at", None)
+    return (deadline is not None and getattr(context, "_queue_clock", time.time)() >= deadline) or not _message_is_fresh(message, config.channel_max_age_seconds)
 
 
 @dataclass
 class _DeliverySession:
-    """Unified pre-send hook for new posts, edits, deletes, HTML fallback & dictionary hits.
-
-    Every Bot API send/edit/delete call — including flood-wait retries — passes
-    through ``prepare_send`` so freshness, authorization, T1 operation phase,
-    edit version, queue lease, unknown-record cap, and write-ahead ``DELIVERING``
-    persistence are verified uniformly before any Telegram request goes out.
-    """
+    """Unified pre-send hook combining authorization, freshness, phase, and write-ahead persist."""
 
     context: _ChannelContext
     config: "BotConfig"
@@ -406,87 +240,79 @@ class _DeliverySession:
         self.last_reject_reason = reason
         return False, reason
 
-    async def prepare_send(
-        self, *, action: str, text: str, mode: str, expected_chunks: int | None = None,
-    ) -> tuple[bool, str]:
-        """Pre-send hook called right before every Bot API request."""
+    def _log_gate_skip(self, reason: str, text: str, mode: str) -> tuple[bool, str]:
+        _channel_event(self.runtime, stage="skipped", reason=reason, message=self.message, chat_id=self.chat_id, is_edit=self.is_edit, text_len=safe_text_len(text), mode=mode)
+        return self._refuse("gated")
+
+    async def _check_gates(self, settings: ChatSettings, *, same_db: bool, text: str, mode: str) -> tuple[bool, str] | None:
+        if _is_stale(self.context, self.config, self.message):
+            return self._log_gate_skip("stale_before_delivery", text, mode)
+        if self.chat_id is None or settings.revoked(self.chat_id) or (not same_db and not await settings.allowed(self.chat_id)):
+            return self._log_gate_skip("authorization_changed_before_delivery", text, mode)
+        if self.is_edit and not self.any_api_attempted and self.edit_work_token is not None and not self.reply_index.is_latest_edit(self.chat_id, self.message.message_id, self.edit_work_token):
+            return self._refuse("stale_edit")
+        return None
+
+    async def prepare_send(self, *, action: str, text: str, mode: str, expected_chunks: int | None = None) -> tuple[bool, str]:
         if self.any_chunk_uncertain:
             return self._refuse("uncertain_delivery")
-        if not await _passes_final_delivery_gate(
-            self.context, message=self.message, chat_id=self.chat_id, is_edit=self.is_edit, text=text, mode=mode,
-        ):
-            return self._refuse("gated")
-        if self._stale_edit():
-            return self._refuse("stale_edit")
+        settings: ChatSettings = self.context.application.bot_data[CHAT_SETTINGS_KEY]
+        same_db = self.queue is not None and settings.queue is self.queue
+        if (blocked := await self._check_gates(settings, same_db=same_db, text=text, mode=mode)) is not None:
+            return blocked
         try:
             if self.queue is not None:
-                if refusal := await self.queue.run(self._persist_before_send, action, expected_chunks):
-                    return self._refuse(refusal)
-                # The write can outlive a grant, edit token or deadline.
-                if not await _passes_final_delivery_gate(
-                    self.context, message=self.message, chat_id=self.chat_id, is_edit=self.is_edit, text=text, mode=mode,
-                ):
-                    return self._refuse("gated")
-                if self._stale_edit():
-                    return self._refuse("stale_edit")
+                check_allowed = (lambda: settings.is_allowed(self.chat_id)) if same_db else None
+                if refusal := await self.queue.run(self._persist_before_send, action, expected_chunks, check_allowed=check_allowed):
+                    return self._log_gate_skip(refusal, text, mode) if refusal == "authorization_changed_before_delivery" else self._refuse(refusal)
+                if (blocked := await self._check_gates(settings, same_db=same_db, text=text, mode=mode)) is not None:
+                    return blocked
             if self.operation is not None:
-                phase_ok = (
-                    self.op_registry.enter_delivering(self.operation)
-                    if self.operation.phase == "translating"
-                    else self.op_registry.is_delivering(self.operation)
-                )
-                if not phase_ok:
+                ok = self.op_registry.enter_delivering(self.operation) if self.operation.phase == "translating" else self.op_registry.is_delivering(self.operation)
+                if not ok:
                     return self._refuse("aborted")
             self.any_api_attempted = True
             return True, "ok"
         finally:
-            # run() drains a submitted write even on cancellation. Roll it
-            # back before releasing the edit lock or handing the lease back.
             if not self.any_api_attempted and self.start is not None:
                 await self.storage.run(self.undo_delivery)
-
-    def _stale_edit(self) -> bool:
-        return (self.is_edit and not self.any_api_attempted and self.edit_work_token is not None
-                and not self.reply_index.is_latest_edit(self.chat_id, self.message.message_id, self.edit_work_token))
 
     def undo_delivery(self) -> None:
         assert self.start is not None
         self.storage.undo_delivery(self.start)
         self.start = None
 
-    def _queue_record_fields(
-        self, *, is_edit: bool, expected_chunks: int | None, lease_id: int | None, source: str, now: float,
-    ) -> _DeliveryFields:
+    def _record_kwargs(self, *, expected_chunks: int | None, now: float) -> dict:
         msg_date = getattr(self.message, "date", None)
         return {
-            "is_edit": is_edit, "update_id": self.update_id,
+            "is_edit": self.is_edit, "update_id": self.update_id,
             "message_date_ts": msg_date.timestamp() if msg_date is not None else None,
-            "expected_chunks": expected_chunks, "lease_id": lease_id, "source": source,
+            "expected_chunks": expected_chunks, "lease_id": self.lease_id,
+            "source": "queue" if self.from_queue else "direct",
             "chat_type": self.chat_type, "length_limit": self.length_limit, "now": now,
         }
 
-    def _persist_before_send(self, action: str, expected_chunks: int | None, now: float | None = None) -> str:
+    def _persist_before_send(
+        self, action: str, expected_chunks: int | None, now: float | None = None,
+        *, check_allowed: Callable[[], bool] | None = None,
+    ) -> str:
         if self.queue is None or self.chat_id is None:
             return ""
-        msg_id = self.message.message_id
-        now = _channel_now(self.queue) if now is None else now
-        if self.lease_id is not None and not self.queue.is_delivery_lease_valid(
-            self.chat_id, msg_id, lease_id=self.lease_id, now=now
-        ):
+        msg_id, ts = self.message.message_id, _channel_now(self.queue) if now is None else now
+        if self.lease_id is not None and not self.queue.is_delivery_lease_valid(self.chat_id, msg_id, lease_id=self.lease_id, now=ts):
             return "lease_invalid"
         if self.start is not None:
+            if check_allowed is not None and not check_allowed():
+                return "authorization_changed_before_delivery"
             record = self.start.record
             assert record is not None
             if expected_chunks is None or expected_chunks == record.expected_chunks or action not in {"send", "edit"}:
                 return ""
-            return "" if self.queue.update_delivery_expected_chunks(record, expected_chunks, now) else "persist_failed"
+            return "" if self.queue.update_delivery_expected_chunks(record, expected_chunks, ts) else "persist_failed"
         start = self.queue.begin_delivery(
-            chat_id=self.chat_id, message_id=msg_id,
-            allow_known_edit=self.allow_known_edit, allow_explicit_resend=self.allow_explicit_resend,
-            **self._queue_record_fields(
-                is_edit=self.is_edit, expected_chunks=expected_chunks, lease_id=self.lease_id,
-                source="queue" if self.from_queue else "direct", now=now,
-            ),
+            chat_id=self.chat_id, message_id=msg_id, allow_known_edit=self.allow_known_edit,
+            allow_explicit_resend=self.allow_explicit_resend, check_allowed=check_allowed,
+            **self._record_kwargs(expected_chunks=expected_chunks, now=ts),
         )
         if not start.ok:
             return start.reason
@@ -498,10 +324,7 @@ class _DeliverySession:
         if self.queue is not None and self.chat_id is not None:
             self.queue.mark_delivery_unknown(
                 self.chat_id, self.message.message_id, reason=reason or "delivery_unknown",
-                **self._queue_record_fields(
-                    is_edit=self.is_edit, expected_chunks=self.start.record.expected_chunks if self.start and self.start.record else None,
-                    lease_id=self.lease_id, source="queue" if self.from_queue else "direct", now=_channel_now(self.queue),
-                ),
+                **self._record_kwargs(expected_chunks=self.start.record.expected_chunks if self.start and self.start.record else None, now=_channel_now(self.queue)),
             )
 
     def record_chunks(self, reply_ids: tuple[int, ...], total: int, *, complete: bool) -> None:
@@ -518,9 +341,7 @@ class _DeliverySession:
     def finish_clean(self) -> None:
         if not self.from_queue and self.start is not None and not self.any_chunk_uncertain:
             assert self.queue is not None and self.chat_id is not None
-            self.queue.finish_direct_delivery(
-                self.chat_id, self.message.message_id, now=_channel_now(self.queue),
-            )
+            self.queue.finish_direct_delivery(self.chat_id, self.message.message_id, now=_channel_now(self.queue))
             self.start = None
 
 
@@ -537,7 +358,6 @@ async def _gate_allows(retry_gate) -> bool:
 
 
 async def send_with_flood_retry(send_callable, *, retry_gate=None):
-    """Run one Telegram send/edit; retry once for short 429 flood waits only."""
     try:
         return await send_callable()
     except RetryAfter as exc:
@@ -553,27 +373,18 @@ async def send_with_flood_retry(send_callable, *, retry_gate=None):
         return await send_callable()
 
 
-_PRESEND_TRANSPORT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError)
-
-
 def is_presend_network_error(exc: TelegramError) -> bool:
-    """Whether a failed send provably never reached Telegram (connection never opened)."""
     if not isinstance(exc, NetworkError) or isinstance(exc, (BadRequest, Forbidden)):
         return False
-    current = exc.__cause__
+    cur = exc.__cause__
     for _ in range(8):
-        if current is None:
-            return False
-        if isinstance(current, _PRESEND_TRANSPORT_ERRORS):
-            return True
-        if isinstance(current, httpx.HTTPError):
-            return False
-        current = current.__cause__
+        if cur is None or isinstance(cur, httpx.HTTPError):
+            return isinstance(cur, _PRESEND_TRANSPORT_ERRORS)
+        cur = cur.__cause__
     return False
 
 
 async def send_with_presend_retry(send_callable, *, retry_gate):
-    """Send one result message: at most one flood wait and one pre-send retry."""
     retried = False
 
     async def send():
@@ -592,11 +403,7 @@ async def send_with_presend_retry(send_callable, *, retry_gate):
     return await send_with_flood_retry(send, retry_gate=retry_gate)
 
 
-async def _send_guarded(
-    session: _DeliverySession, *, action: str, text: str, mode: str,
-    send_callable, expected_chunks: int | None = None,
-) -> tuple[str, object | None]:
-    """Run one Bot API call behind the pre-send hook and flood retry."""
+async def _send_guarded(session: _DeliverySession, *, action: str, text: str, mode: str, send_callable, expected_chunks: int | None = None) -> tuple[str, object | None]:
     async def gate() -> bool:
         return (await session.prepare_send(action=action, text=text, mode=mode, expected_chunks=expected_chunks))[0]
 
@@ -608,87 +415,32 @@ async def _send_guarded(
 def _channel_runtime(context: _ChannelContext, config: "BotConfig") -> ChannelRuntime:
     return _get_or_init(
         context, CHANNEL_RUNTIME_KEY, ChannelRuntime,
-        lambda: ChannelRuntime(
-            max_active=config.llm_max_concurrency,
-            max_pending=config.channel_max_pending,
-            llm_calls_per_minute=config.channel_llm_calls_per_minute,
-        ),
+        lambda: ChannelRuntime(max_active=config.llm_max_concurrency, max_pending=config.channel_max_pending, llm_calls_per_minute=config.channel_llm_calls_per_minute),
     )
 
 
 def _channel_queue(context: _ChannelContext) -> ChannelTaskQueue:
-    return _get_or_init(
-        context, CHANNEL_QUEUE_KEY, ChannelTaskQueue,
-        lambda: context.application.bot_data[CHANNEL_REPLY_INDEX_KEY].queue,
-    )
+    return _get_or_init(context, CHANNEL_QUEUE_KEY, ChannelTaskQueue, lambda: context.application.bot_data[CHANNEL_REPLY_INDEX_KEY].queue)
 
 
 def _channel_operations(context: _ChannelContext) -> ChannelOperationRegistry:
     return _get_or_init(context, CHANNEL_OPERATIONS_KEY, ChannelOperationRegistry, ChannelOperationRegistry)
 
 
-def _extract_raw_channel_content(
-    message, config: "BotConfig"
-) -> tuple[str, str | None, int, bool]:
-    """Return ``(plain, normalized_html, length_limit, had_raw_html)``."""
-    if message.text:
-        plain = message.text
-        raw_html = message.text_html
-        length_limit = config.channel_text_limit
-    elif message.caption:
-        plain = message.caption
-        raw_html = message.caption_html
-        length_limit = config.channel_caption_limit
-    else:
-        return "", None, config.channel_text_limit, False
-    if not raw_html:
-        return plain, None, length_limit, False
-    return plain, normalize_telegram_html(raw_html), length_limit, True
-
-
-def _compute_channel_operation_timeout_seconds(
-    context: _ChannelContext, config: "BotConfig", message, *, planned_calls: int, per_call_timeout: float,
-) -> float:
-    """Convert wall-clock deadlines to relative seconds for monotonic budgets."""
+def _compute_channel_operation_timeout_seconds(context: _ChannelContext, config: "BotConfig", message, *, planned_calls: int, per_call_timeout: float) -> float:
     max_op_cap = float(getattr(config, "channel_operation_max_seconds", DEFAULT_CHANNEL_OPERATION_MAX_SECONDS))
     candidates = [min(max(0.0, float(per_call_timeout)) * max(1, int(planned_calls)), max(0.0, max_op_cap))]
     wall_clock = getattr(context, "_queue_clock", None)
     if (queue_expires_at := getattr(context, "_queue_expires_at", None)) is not None:
-        now_queue = float(wall_clock()) if wall_clock is not None else time.time()
-        candidates.append(max(0.0, float(queue_expires_at) - now_queue))
+        candidates.append(max(0.0, float(queue_expires_at) - (float(wall_clock()) if wall_clock is not None else time.time())))
     if (message_date := getattr(message, "date", None)) is not None:
         now_post = float(wall_clock()) if wall_clock is not None else datetime.now(timezone.utc).timestamp()
         candidates.append(max(0.0, message_date.timestamp() + float(config.channel_max_age_seconds) - now_post))
     return max(0.0, min(candidates))
 
 
-def _unavailable_error(reason: str) -> LLMTranslationError:
-    """The flow-control translation error used for budget and policy rejections."""
-    return LLMTranslationError(TRANSLATION_UNAVAILABLE_NOTICE, reason=reason)
-
-
-def _release_unentered_admission(admission) -> None:
-    """Release pending slot & reserved budget tokens if ``__aenter__`` never ran."""
-    if getattr(admission, "_entered", False):
-        return
-    runtime = getattr(admission, "_runtime", None)
-    reservation_id = getattr(admission, "_reservation_id", None)
-    if runtime is not None and reservation_id is not None:
-        runtime._cancel_wait(reservation_id)
-
-
-async def _enter_admission_with_budget(
-    admission,
-    budget: OperationExecutionBudget,
-) -> None:
-    """Enter ``admission`` while allowing budget cancellation/expiry during wait.
-
-    Guarantees that on any exception (budget already cancelled/expired before
-    entering, cancellation before/during ``__aenter__``, or cancellation racing
-    with acquisition), the reservation is released exactly once.
-    """
-    aenter_started = False
-    entered = False
+async def _enter_admission_with_budget(admission, budget: OperationExecutionBudget) -> bool:
+    aenter_started = entered = False
 
     async def _acquire() -> None:
         nonlocal aenter_started, entered
@@ -696,9 +448,10 @@ async def _enter_admission_with_budget(
         await admission.__aenter__()
         entered = True
 
+    semaphore = getattr(getattr(admission, "_runtime", None), "_semaphore", None)
+    waited = bool(semaphore is not None and semaphore.locked())
     try:
-        semaphore = getattr(getattr(admission, "_runtime", None), "_semaphore", None)
-        if semaphore is not None and not semaphore.locked():
+        if not waited:
             budget.check_not_stopped()
             await _acquire()
         else:
@@ -706,98 +459,29 @@ async def _enter_admission_with_budget(
     except BaseException:
         if entered or getattr(admission, "_entered", False):
             await admission.__aexit__(None, None, None)
-        elif not aenter_started:
-            _release_unentered_admission(admission)
+        elif not aenter_started and not getattr(admission, "_entered", False):
+            runtime, res_id = getattr(admission, "_runtime", None), getattr(admission, "_reservation_id", None)
+            if runtime is not None and res_id is not None:
+                runtime._cancel_wait(res_id)
         raise
+    return waited
 
 
 def _edit_lacks_headroom(runtime: ChannelRuntime, required_calls: int) -> bool:
-    return runtime.budget_remaining() < min(
-        required_calls + EDIT_BUDGET_HEADROOM_CALLS, runtime.llm_calls_per_minute
-    )
-
-
-def _try_abort_superseded_operations(state: "_PostState") -> list[ChannelOperation]:
-    """Abort translating operations for ``(state.chat_id, state.message_id)`` when eligible."""
-    if (
-        state.chat_id is None
-        or state.update_id is None
-    ):
-        return []
-    post_key = (state.chat_id, state.message_id)
-    active_ops = state.op_registry.get_active(post_key)
-    if not active_ops:
-        return []
-    # Let an admitted edit finish when its replacement must wait for capacity.
-    # The queue buffers the newer version. A takeover of an original post
-    # still runs as a new post and does not yield.
-    allowed_kinds: frozenset[ChannelOperationKind] = frozenset({"original", "edit"})
-    if any(op.kind == "edit" for op in active_ops):
-        pipeline_plain = strip_telegram_wrapper_noise(state.raw_plain)
-        required_calls = Document(pipeline_plain, state.raw_html, None).required_calls
-        if _edit_lacks_headroom(state.runtime, required_calls):
-            allowed_kinds = frozenset({"original"})
-    aborted = state.op_registry.abort_superseded(
-        post_key,
-        new_update_id=state.update_id,
-        new_content_key=compute_content_key(state.raw_plain, state.raw_html),
-        reason="superseded_by_edit",
-        allowed_kinds=allowed_kinds,
-    )
-    for op in aborted:
-        LOGGER.info(
-            "channel_operation action=abort_superseded op_id=%s chat=%s incoming_message=%s kind=%s",
-            op.operation_id,
-            redact_id(state.chat_id),
-            redact_id(state.message_id),
-            op.kind,
-        )
-    state.aborted_ops.extend(aborted)
-    return aborted
-
-
-def _queue_deadline_expired(context: _ChannelContext) -> bool:
-    deadline = getattr(context, "_queue_expires_at", None)
-    if deadline is None:
-        return False
-    clock = getattr(context, "_queue_clock", time.time)
-    return clock() >= deadline
+    return runtime.budget_remaining() < min(required_calls + EDIT_BUDGET_HEADROOM_CALLS, runtime.llm_calls_per_minute)
 
 
 def _channel_event(
-    runtime: ChannelRuntime,
-    *,
-    stage: str,
-    reason: str,
-    message=None,
-    chat_id: int | None = None,
-    is_edit: bool = False,
-    direction: str = "unknown",
-    text_len: int = 0,
-    mode: str = "none",
-    update_type: str | None = None,
+    runtime: ChannelRuntime, *, stage: str, reason: str, message=None, chat_id: int | None = None,
+    is_edit: bool = False, direction: str = "unknown", text_len: int = 0, mode: str = "none", update_type: str | None = None,
 ) -> None:
     runtime.record(stage, reason)
-    snapshot = runtime.snapshot()
-    log = (
-        LOGGER.warning
-        if stage in {"llm", "delivery"} and reason not in {"started", "success"}
-        else LOGGER.info
-    )
+    snap = runtime.snapshot()
+    log = LOGGER.warning if stage in {"llm", "delivery"} and reason not in {"started", "success"} else LOGGER.info
     log(
-        "channel_translation stage=%s reason=%s chat=%s incoming_message=%s "
-        "edit=%s direction=%s text_len=%s mode=%s active=%s pending=%s high_water=%s%s",
-        stage,
-        reason,
-        redact_id(chat_id),
-        redact_id(getattr(message, "message_id", None)),
-        is_edit,
-        direction,
-        text_len,
-        mode,
-        snapshot.active,
-        snapshot.pending,
-        snapshot.high_water,
+        "channel_translation stage=%s reason=%s chat=%s incoming_message=%s edit=%s direction=%s text_len=%s mode=%s active=%s pending=%s high_water=%s%s",
+        stage, reason, redact_id(chat_id), redact_id(getattr(message, "message_id", None)),
+        is_edit, direction, text_len, mode, snap.active, snap.pending, snap.high_water,
         f" update={update_type}" if update_type else "",
     )
 
@@ -807,7 +491,6 @@ def _iso_utc(value: datetime) -> str:
 
 
 def _record_channel_sample(state: "_PostState", *, text: str, parse_mode: str | None, mode: str) -> None:
-    """Append one delivered channel translation to the evaluation sample log."""
     if not (path := state.config.channel_samples_path):
         return
     try:
@@ -826,27 +509,19 @@ def _record_channel_sample(state: "_PostState", *, text: str, parse_mode: str | 
             "core_version": meta.service_version if meta is not None else "unknown",
             "bot_version": metadata.version("wuwaterm-telegram"),
         }
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as handle:
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
     except Exception as exc:
         LOGGER.warning("channel_sample_write_failed chat=%s incoming_message=%s error=%s",
                        redact_id(state.chat_id), redact_id(state.message_id), safe_error_type(exc))
 
 
-def _message_is_fresh(message, max_age_seconds: int) -> bool:
-    message_date = getattr(message, "date", None)
-    return message_date is None or (datetime.now(timezone.utc) - message_date).total_seconds() <= max_age_seconds
-
-
 async def channel_post_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Translate automatic forwards from the linked channel, in-thread."""
     context.application.bot_data[CHANNEL_REPLY_INDEX_KEY].note_channel_update(_iso_utc(datetime.now(timezone.utc)))
     await _handle_channel_post(update, context)
 
 
 async def _note_missed_post(update: Update | SimpleNamespace, context: _ChannelContext, outcome: ChannelPostOutcome) -> None:
-    """Keep or clear the record of why a post ended without a translation."""
     message, chat = update.effective_message, update.effective_chat
     if message is None or chat is None or outcome.kind == "already_handled":
         return
@@ -860,63 +535,35 @@ async def _note_missed_post(update: Update | SimpleNamespace, context: _ChannelC
     previous = reply_index.missed_post(key)
     if previous and outcome.kind == "expired":
         return
-    if outcome.reason in RULE_SKIP_LABELS:
-        category = "rule"
-    elif outcome.reason in _CAPACITY_MISS_REASONS:
-        category = "capacity"
-    elif outcome.kind == "uncertain_delivery" or outcome.reason in _DELIVERY_MISS_REASONS:
-        category = "delivery"
-    else:
-        category = "failed"
-    media = (
-        (previous["media"] if previous else "unknown")
-        if getattr(context, "_from_channel_queue", False)
-        else next((n for n in _MEDIA_ATTRIBUTES if getattr(message, n, None)), "text")
+    category = (
+        "rule" if outcome.reason in RULE_SKIP_LABELS
+        else "capacity" if outcome.reason in _CAPACITY_MISS_REASONS
+        else "delivery" if (outcome.kind == "uncertain_delivery" or outcome.reason in _DELIVERY_MISS_REASONS)
+        else "failed"
     )
+    media = (previous["media"] if previous else "unknown") if getattr(context, "_from_channel_queue", False) else next((n for n in _MEDIA_ATTRIBUTES if getattr(message, n, None)), "text")
     await reply_index.note_missed_post(key, {
         "at": _iso_utc(getattr(message, "date", None) or datetime.now(timezone.utc)),
-        "outcome": category, "reason": outcome.reason,
-        "length": len(message.text or message.caption or ""),
+        "outcome": category, "reason": outcome.reason, "length": len(message.text or message.caption or ""),
         "edit": getattr(message, "edit_date", None) is not None, "media": media,
     })
 
 
 @dataclass
-class _PostState:
-    """Working state for one channel post or edit.
+class _PostState(_DeliverySession):
+    """Per-post execution state extending ``_DeliverySession`` without duplicating fields."""
 
-    ``is_edit`` stays mutable: a fresh edit with no tracked reply is treated as
-    the first translatable version of that post.
-    """
-
-    context: _ChannelContext
-    config: "BotConfig"
-    runtime: ChannelRuntime
-    http_backend: HttpCoreBackend
-    reply_index: ChannelReplyIndex
-    queue: ChannelTaskQueue
-    op_registry: ChannelOperationRegistry
-    message: Message | _QueuedChannelMessage
-    chat_id: int | None
-    chat_type: str
-    is_edit: bool
-    started_as_edit: bool
-    initial_text: str
-    update_id: int | None
-    from_queue: bool
-    queue_lease_id: int | None
-    explicit_resend: bool
-    raw_plain: str
-    raw_html: str | None
-    length_limit: int = 0
+    http_backend: HttpCoreBackend = field(kw_only=True)
+    started_as_edit: bool = field(kw_only=True)
+    initial_text: str = field(kw_only=True)
+    raw_plain: str = field(kw_only=True)
+    raw_html: str | None = field(kw_only=True)
     had_raw_html: bool = False
     existing_reply_id: int | None = None
-    edit_work_token: int | None = None
     original_claim: OriginalPostClaim | None = None
-    operation: ChannelOperation | None = None
-    delivery_session: _DeliverySession | None = None
     resuming_partial: bool = False
-    allow_known_edit: bool = False
+    delivered: bool = False
+    snapshot: PostSnapshot | None = None
     aborted_ops: list[ChannelOperation] = field(default_factory=list)
     plain: str = ""
     html_text: str | None = None
@@ -924,7 +571,6 @@ class _PostState:
     to_chinese: bool = False
     pipeline_plain: str = ""
     required_calls: int = 0
-    # Set by _plan_operation before lookup, admission or delivery.
     document: Document = field(init=False, repr=False)
     op_budget: OperationExecutionBudget = field(init=False, repr=False)
 
@@ -932,121 +578,51 @@ class _PostState:
     def message_id(self) -> int:
         return self.message.message_id
 
-    def event(self, stage: str, reason: str, **overrides) -> None:
-        """Record one runtime metric plus its sanitized log line."""
-        fields = {
-            "message": self.message,
-            "chat_id": self.chat_id,
-            "is_edit": self.is_edit,
-            "direction": self.direction,
-            "text_len": safe_text_len(self.plain or self.initial_text),
-            "mode": "none",
-            **overrides,
-        }
-        _channel_event(self.runtime, stage=stage, reason=reason, **fields)
+    @property
+    def settings(self) -> ChatSettings:
+        return self.context.application.bot_data[CHAT_SETTINGS_KEY]
 
-    def exit(
-        self, stage: str, reason: str, kind: ChannelOutcomeKind, **overrides
-    ) -> ChannelPostOutcome:
-        """Record one event and return the outcome that ends this update."""
+    def event(self, stage: str, reason: str, **overrides) -> None:
+        _channel_event(
+            self.runtime, stage=stage, reason=reason,
+            **{"message": self.message, "chat_id": self.chat_id, "is_edit": self.is_edit,
+               "direction": self.direction, "text_len": safe_text_len(self.plain or self.initial_text),
+               "mode": "none", **overrides},
+        )
+
+    def exit(self, stage: str, reason: str, kind: ChannelOutcomeKind, **overrides) -> ChannelPostOutcome:
         self.event(stage, reason, **overrides)
         return ChannelPostOutcome(kind, reason)
 
     async def recover(self, stage: str, reason: str, **overrides) -> ChannelPostOutcome:
-        """Record a transient failure, queue the post, and classify the outcome."""
-        # A lookup or probe passes Core's own 5xx code; the translate call
-        # already reports every 5xx as ``upstream``.
         if reason in {"llm_unavailable", "internal"}:
             reason = "upstream"
         elif stage == "llm" and reason == "invalid_response":
             reason = "translation_incomplete"
         self.event(stage, reason, **overrides)
         await self.enqueue_for_recovery(reason)
-        kind: ChannelOutcomeKind = (
-            "retryable_failure" if reason in RECOVERABLE_CHANNEL_REASONS else "permanent_skip"
-        )
-        return ChannelPostOutcome(kind, reason)
+        return ChannelPostOutcome("retryable_failure" if reason in RECOVERABLE_CHANNEL_REASONS else "permanent_skip", reason)
 
     def expired(self) -> bool:
-        return _queue_deadline_expired(self.context) or not _message_is_fresh(
-            self.message, self.config.channel_max_age_seconds
-        )
-
-    async def unknown_record(self):
-        """The active DELIVERY_UNKNOWN tombstone for this post, if any."""
-        if self.chat_id is None:
-            return None
-        return await self.queue.run(self.queue.get_delivery_unknown,
-            self.chat_id, self.message_id, now=_channel_now(self.queue)
-        )
-
-    def new_session(self) -> _DeliverySession:
-        """Build the unified pre-send hook for this post's delivery attempt."""
-        return _DeliverySession(
-            context=self.context,
-            config=self.config,
-            runtime=self.runtime,
-            queue=self.queue,
-            reply_index=self.reply_index,
-            op_registry=self.op_registry,
-            operation=self.operation,
-            message=self.message,
-            chat_id=self.chat_id,
-            chat_type=self.chat_type,
-            is_edit=self.is_edit or self.resuming_partial,
-            update_id=self.update_id,
-            length_limit=self.length_limit,
-            edit_work_token=self.edit_work_token,
-            lease_id=self.queue_lease_id if self.from_queue else None,
-            from_queue=self.from_queue,
-            allow_known_edit=self.allow_known_edit,
-            allow_explicit_resend=self.explicit_resend,
-        )
-
-    def warn_unknown_blocked(self, headline: str, *, unknown_reason: str = "") -> None:
-        """Log the sanitized manual-intervention warning for a blocked delivery."""
-        LOGGER.warning(
-            "%s chat=%s incoming_message=%s%s",
-            headline,
-            redact_id(self.chat_id),
-            redact_id(self.message_id),
-            f" unknown_reason={unknown_reason}" if unknown_reason else "",
-        )
-
-    def begin_edit_token(self) -> int:
-        """Stamp a fresh edit version so only the newest edit may deliver."""
-        assert self.chat_id is not None
-        return self.reply_index.begin_edit(self.chat_id, self.message_id, self.update_id)
+        return _is_stale(self.context, self.config, self.message)
 
     async def authorized(self) -> bool:
-        return await _passes_channel_delivery_gate(self.context, self.chat_id)
+        return self.chat_id is not None and await self.settings.allowed(self.chat_id)
 
     async def enqueue_for_recovery(self, reason: str, retry_after_seconds: float = 0.0) -> None:
-        """Queue this post for bounded background recovery (ineligible: no-op)."""
-        if self.chat_id is None or self.from_queue or reason not in RECOVERABLE_CHANNEL_REASONS:
+        if self.chat_id is None or self.from_queue or reason not in RECOVERABLE_CHANNEL_REASONS or self.queue is None:
             return
-        message_date = getattr(self.message, "date", None)
-        await self.queue.run(self.queue.enqueue,
-            chat_id=self.chat_id,
-            message_id=self.message_id,
-            chat_type=self.chat_type,
-            plain=self.plain,
-            html=self.html_text,
-            is_edit=self.is_edit,
-            update_id=self.update_id,
-            message_date_ts=message_date.timestamp() if message_date is not None else None,
-            length_limit=self.length_limit,
-            reason=reason,
+        msg_date = getattr(self.message, "date", None)
+        await self.queue.run(
+            self.queue.enqueue, chat_id=self.chat_id, message_id=self.message_id, chat_type=self.chat_type,
+            plain=self.plain, html=self.html_text, is_edit=self.is_edit, update_id=self.update_id,
+            message_date_ts=msg_date.timestamp() if msg_date is not None else None,
+            length_limit=self.length_limit, reason=reason,
             document=self.document if self.required_calls > 1 else None,
-            initial_delay_seconds=max(
-                self.queue.base_backoff_seconds,
-                retry_after_seconds,
-                self.http_backend.retry_after_seconds(),
-            ),
+            initial_delay_seconds=max(self.queue.base_backoff_seconds, retry_after_seconds, self.http_backend.retry_after_seconds()),
         )
 
     async def after_wait_gates(self) -> ChannelPostOutcome | None:
-        """Recheck the two volatile gates that expire work waiting in line."""
         if self.expired():
             return self.exit("skipped", "stale_after_wait", "expired")
         if not await self.authorized():
@@ -1054,26 +630,68 @@ class _PostState:
         return None
 
 
+def _try_abort_superseded_operations(state: _PostState) -> list[ChannelOperation]:
+    if state.chat_id is None or state.update_id is None:
+        return []
+    post_key = (state.chat_id, state.message_id)
+    if not (active_ops := state.op_registry.get_active(post_key)):
+        return []
+    allowed_kinds: frozenset[ChannelOperationKind] = frozenset({"original", "edit"})
+    if any(op.kind == "edit" for op in active_ops) and _edit_lacks_headroom(state.runtime, Document(strip_telegram_wrapper_noise(state.raw_plain), state.raw_html, None).required_calls):
+        allowed_kinds = frozenset({"original"})
+    aborted = state.op_registry.abort_superseded(
+        post_key, new_update_id=state.update_id, new_content_key=compute_content_key(state.raw_plain, state.raw_html),
+        reason="superseded_by_edit", allowed_kinds=allowed_kinds,
+    )
+    for op in aborted:
+        LOGGER.info("channel_operation action=abort_superseded op_id=%s chat=%s incoming_message=%s kind=%s",
+                    op.operation_id, redact_id(state.chat_id), redact_id(state.message_id), op.kind)
+    state.aborted_ops.extend(aborted)
+    return aborted
+
+
+async def _inspect(state: _PostState) -> PostSnapshot:
+    assert state.chat_id is not None and state.queue is not None
+    if state.reply_index.queue is state.queue:
+        state.snapshot = await state.queue.run(state.queue.inspect_post, state.chat_id, state.message_id, now=_channel_now(state.queue))
+        return state.snapshot
+    now = _channel_now(state.queue)
+    unknown = await state.queue.run(state.queue.get_delivery_unknown, state.chat_id, state.message_id, now=now)
+    cap = await state.queue.run(state.queue.is_unknown_cap_reached, chat_id=state.chat_id, message_id=state.message_id, now=now)
+    row = await state.reply_index.queue.run(state.reply_index._row, state.chat_id, state.message_id, None)
+    state.snapshot = PostSnapshot(True, tuple(json.loads(row[0])) if row and row[0] else (), row[1] if row else None, row is not None and row[0] is None, unknown, cap)
+    return state.snapshot
+
+
 async def _claim_post(state: _PostState) -> ChannelPostOutcome | None:
-    """Resolve duplicate, in-flight and edit-vs-new-post ownership."""
-    chat_id = state.chat_id
-    if state.explicit_resend and chat_id is not None:
-        return await _claim_explicit_resend(state)
-    if state.started_as_edit:
-        return await _claim_edit(state)
+    chat_id, snap = state.chat_id, state.snapshot
     if chat_id is None:
         return None
-    if await state.unknown_record() is not None:
-        state.warn_unknown_blocked(
-            "channel post blocked by delivery_unknown (manual intervention required)"
-        )
+    assert snap is not None
+    if state.allow_explicit_resend:
+        if snap.reply_ids and snap.reply_expected_chunks is None:
+            state.existing_reply_id, state.is_edit, state.allow_known_edit = snap.reply_ids[0], True, True
+            return None
+        state.is_edit = False
+        claim = await state.reply_index.claim_original(chat_id, state.message_id, resume_observed=True, resume_partial=True, snapshot=snap)
+        if claim.role == "waiter":
+            await state.reply_index.wait_for_original(claim)
+            return ChannelPostOutcome("already_handled", "duplicate_in_flight")
+        if claim.role == "done":
+            if not snap.reply_ids:
+                return ChannelPostOutcome("already_handled", "duplicate")
+            state.existing_reply_id, state.is_edit, state.allow_known_edit = snap.reply_ids[0], True, True
+        elif claim.role in {"producer", "partial_producer"}:
+            state.original_claim = claim
+            if claim.role == "partial_producer":
+                state.resuming_partial, state.existing_reply_id = True, (snap.reply_ids[0] if snap.reply_ids else None)
+        return None
+    if state.started_as_edit:
+        return await _claim_edit(state)
+    if snap.delivery_unknown is not None:
+        LOGGER.warning("channel post blocked by delivery_unknown (manual intervention required) chat=%s incoming_message=%s", redact_id(chat_id), redact_id(state.message_id))
         return state.exit("delivery", "delivery_unknown_blocked", "uncertain_delivery")
-    claim = await state.reply_index.claim_original(
-        chat_id,
-        state.message_id,
-        resume_observed=state.from_queue,
-        resume_partial=state.from_queue,
-    )
+    claim = await state.reply_index.claim_original(chat_id, state.message_id, resume_observed=state.from_queue, resume_partial=state.from_queue, snapshot=snap)
     if claim.role == "done":
         return state.exit("skipped", "duplicate", "already_handled")
     if claim.role == "partial":
@@ -1083,104 +701,54 @@ async def _claim_post(state: _PostState) -> ChannelPostOutcome | None:
         return state.exit("skipped", "duplicate_in_flight", "already_handled")
     state.original_claim = claim
     if claim.role == "partial_producer":
-        state.resuming_partial = True
-        state.existing_reply_id = await state.reply_index.queue.run(state.reply_index.get, chat_id, state.message_id)
-    return None
-
-
-async def _claim_explicit_resend(state: _PostState) -> ChannelPostOutcome | None:
-    """Admin-explicit resend of a post tracked as DELIVERY_UNKNOWN."""
-    reply_index, chat_id, message_id = state.reply_index, state.chat_id, state.message_id
-    assert chat_id is not None
-    state.existing_reply_id = await reply_index.queue.run(reply_index.get, chat_id, message_id)
-    if state.existing_reply_id is not None and not await reply_index.queue.run(reply_index.is_partial_delivery, chat_id, message_id):
-        state.is_edit = True
-        state.allow_known_edit = True
-        return None
-    state.is_edit = False
-    claim = await reply_index.claim_original(chat_id, message_id, resume_observed=True, resume_partial=True)
-    if claim.role == "waiter":
-        await reply_index.wait_for_original(claim)
-        return ChannelPostOutcome("already_handled", "duplicate_in_flight")
-    if claim.role == "partial_producer":
-        state.resuming_partial = True
-        state.original_claim = claim
-        state.existing_reply_id = await reply_index.queue.run(reply_index.get, chat_id, message_id)
-    elif claim.role == "done":
-        state.existing_reply_id = await reply_index.queue.run(reply_index.get, chat_id, message_id)
-        if state.existing_reply_id is None:
-            return ChannelPostOutcome("already_handled", "duplicate")
-        state.is_edit = True
-        state.allow_known_edit = True
-    if claim.role == "producer":
-        state.original_claim = claim
+        state.resuming_partial, state.existing_reply_id = True, (snap.reply_ids[0] if snap.reply_ids else None)
     return None
 
 
 async def _claim_edit(state: _PostState) -> ChannelPostOutcome | None:
-    """Resolve an edit: supersede, wait for the in-flight reply, then edit in place."""
-    reply_index, chat_id, message_id = state.reply_index, state.chat_id, state.message_id
+    reply_index, chat_id, message_id, snap = state.reply_index, state.chat_id, state.message_id, state.snapshot
+    assert chat_id is not None and snap is not None
     while True:
-        if chat_id is not None:
+        _try_abort_superseded_operations(state)
+        state.existing_reply_id = snap.reply_ids[0] if snap.reply_ids else None
+        waited = await reply_index.wait_in_flight(chat_id, message_id)
+        if not waited and state.existing_reply_id is None:
+            await asyncio.sleep(0)
             _try_abort_superseded_operations(state)
-            state.existing_reply_id = await reply_index.queue.run(reply_index.get, chat_id, message_id)
             waited = await reply_index.wait_in_flight(chat_id, message_id)
-            if not waited and state.existing_reply_id is None:
-                await asyncio.sleep(0)
-                _try_abort_superseded_operations(state)
-                waited = await reply_index.wait_in_flight(chat_id, message_id)
-            if waited:
-                state.is_edit = True
-                expired = await state.after_wait_gates()
-                if expired is not None:
-                    return expired
-                state.existing_reply_id = await reply_index.queue.run(reply_index.get, chat_id, message_id)
-
-        # DELIVERY_UNKNOWN is checked before editing a partial reply or treating an edit as new.
-        unknown_rec = await state.unknown_record()
-        is_partial = await reply_index.queue.run(reply_index.is_partial_delivery, chat_id, message_id) if chat_id is not None else False
-        if unknown_rec is not None:
-            if state.existing_reply_id is not None and not is_partial:
-                state.is_edit = True
-                state.allow_known_edit = True
+        if waited:
+            state.is_edit = True
+            if (expired := await state.after_wait_gates()) is not None:
+                return expired
+            snap = await _inspect(state)
+            state.existing_reply_id = snap.reply_ids[0] if snap.reply_ids else None
+        if snap.delivery_unknown is not None:
+            if state.existing_reply_id is not None and snap.reply_expected_chunks is None:
+                state.is_edit, state.allow_known_edit = True, True
                 return None
-            state.warn_unknown_blocked(
-                "channel edit blocked by delivery_unknown (manual intervention "
-                "required; use /status unknown to inspect, resend, or discard)",
-                unknown_reason=unknown_rec.reason,
-            )
+            LOGGER.warning("channel edit blocked by delivery_unknown (manual intervention required; use /status unknown to inspect, resend, or discard) chat=%s incoming_message=%s unknown_reason=%s",
+                           redact_id(chat_id), redact_id(message_id), snap.delivery_unknown.reason)
             state.event("delivery", "delivery_unknown_blocked", is_edit=True)
-            await _notify_owner_manual_intervention(
-                state.context, state.config, "delivery_unknown_blocked"
-            )
+            await _notify_owner(state.context, state.config, "delivery_unknown_blocked", manual=True)
             return ChannelPostOutcome("uncertain_delivery", "delivery_unknown_blocked")
-
         if state.existing_reply_id is not None:
             state.is_edit = True
             return None
-        published = getattr(state.message, "date", None)
-        if published is None:
+        if (published := getattr(state.message, "date", None)) is None:
             return state.exit("skipped", "edit_untracked_no_date", "permanent_skip", is_edit=True)
-        # The first sight of a post may already carry edit_date, so an edit is
-        # new when the post was seen without a reply or was never handled.
-        if chat_id is None or not (
-            await reply_index.queue.run(reply_index.was_observed_without_reply, chat_id, message_id)
-            or reply_index.is_unhandled(chat_id, message_id, published.timestamp())
-        ):
+        if not (snap.observed_without_reply or reply_index.is_unhandled(chat_id, message_id, published.timestamp())):
             return state.exit("skipped", "edit_untracked", "permanent_skip", is_edit=True)
-        claim = await reply_index.claim_original(chat_id, message_id, resume_observed=True, resume_partial=False)
+        claim = await reply_index.claim_original(chat_id, message_id, resume_observed=True, resume_partial=False, snapshot=snap)
         if claim.role == "producer":
-            LOGGER.info(
-                "channel autotranslate treating fresh edit as new post incoming_message=%s",
-                redact_id(message_id),
-            )
-            state.is_edit = False
-            state.original_claim = claim
+            LOGGER.info("channel autotranslate treating fresh edit as new post incoming_message=%s", redact_id(message_id))
+            state.is_edit, state.original_claim = False, claim
             return None
         if claim.role == "waiter":
+            snap = await _inspect(state)
             continue
         if claim.role == "done":
-            state.existing_reply_id = await reply_index.queue.run(reply_index.get, chat_id, message_id)
+            snap = await _inspect(state)
+            state.existing_reply_id = snap.reply_ids[0] if snap.reply_ids else None
             if state.existing_reply_id is not None:
                 state.is_edit = True
                 return None
@@ -1190,94 +758,7 @@ async def _claim_edit(state: _PostState) -> ChannelPostOutcome | None:
         raise AssertionError(f"unhandled claim role {claim.role!r}")
 
 
-def _classify_post(state: _PostState) -> ChannelPostOutcome | None:
-    """Decide direction and length rejection from extracted post content."""
-    state.plain = state.raw_plain
-    state.html_text = state.raw_html
-    if not state.plain:
-        state.event("skipped", "no_text", text_len=0)
-        return ChannelPostOutcome("permanent_skip", "no_text")
-    if not state.had_raw_html:
-        state.event("received", "no_html_plain_fallback")
-    pipeline_plain = strip_telegram_wrapper_noise(state.plain)
-    state.pipeline_plain = pipeline_plain
-    # Classification and direction use the folded view released adapters
-    # always used: NFKC can turn full-width Latin into ASCII or compatibility
-    # ideographs into CJK, which would change the language threshold and the
-    # direction. Length, segmentation, dictionary and translation use the
-    # text actually sent, above.
-    classified_plain = normalize_prose_text(pipeline_plain)
-    cjk = count_cjk(classified_plain)
-    if classified_plain and (
-        cjk >= state.config.channel_min_cjk
-        or (cjk == 0 and count_latin(classified_plain) >= state.config.channel_min_latin)
-    ):
-        state.to_chinese = source_to_chinese(classified_plain)
-    else:
-        return state.exit("skipped", "language_threshold", "permanent_skip")
-    state.direction = "to_zh" if state.to_chinese else "to_en"
-    if len(state.plain) > state.length_limit:
-        return state.exit("skipped", "too_long", "permanent_skip")
-    # A marker only the folded view recognises is still in the text sent.
-    if strip_telegram_wrapper_noise(classified_plain) != classified_plain:
-        LOGGER.info(
-            "channel_input wrapper_marker_left chat=%s incoming_message=%s",
-            redact_id(state.chat_id),
-            redact_id(state.message_id),
-        )
-    return None
-
-
-def _plan_operation(state: _PostState) -> None:
-    """Plan LLM calls and register this post's operation and budget."""
-    task = getattr(state.context, "_queue_task", None)
-    state.document = (task and task.document) or Document(
-        state.pipeline_plain, state.html_text, state.to_chinese
-    )
-    if task and state.document.required_calls > 1:
-        task.document = state.document
-    state.required_calls = state.document.required_calls
-    http_backend = state.http_backend
-    per_call_timeout = http_backend.timeout_seconds
-    op_registry = state.op_registry
-    op_clock = op_registry.clock
-    if (
-        op_clock is time.monotonic
-        and getattr(http_backend, "_clock", time.monotonic) is not time.monotonic
-    ):
-        op_clock = http_backend._clock
-    state.op_budget = OperationExecutionBudget(
-        max_total_calls=state.required_calls,
-        timeout_seconds=_compute_channel_operation_timeout_seconds(
-            state.context,
-            state.config,
-            state.message,
-            planned_calls=state.required_calls,
-            per_call_timeout=per_call_timeout,
-        ),
-        clock=op_clock,
-    )
-    if state.chat_id is None:
-        return
-    state.operation = ChannelOperation(
-        operation_id=new_operation_id(),
-        post_key=(state.chat_id, state.message_id),
-        update_id=state.update_id,
-        kind=(
-            "resume"
-            if state.resuming_partial
-            else ("edit" if state.is_edit else "original")
-        ),
-        content_key=compute_content_key(state.plain, state.html_text),
-        budget=state.op_budget,
-    )
-    op_registry.register(state.operation)
-
-
-def _budget_cancelled(
-    state: _PostState, *, stage: str = "llm", mode: str = "none"
-) -> ChannelPostOutcome:
-    """Outcome for a post whose operation budget was cancelled mid-flight."""
+def _budget_cancelled(state: _PostState, *, stage: str = "llm", mode: str = "none") -> ChannelPostOutcome:
     cancel_reason = state.op_budget.cancel_reason or "cancelled"
     if cancel_reason == "superseded_by_edit":
         state.event("skipped", "superseded_by_edit", mode=mode)
@@ -1286,286 +767,53 @@ def _budget_cancelled(
     return ChannelPostOutcome("permanent_skip", cancel_reason)
 
 
-async def _backend_failure(
-    state: _PostState, exc: CoreBackendError, *, mode: str
-) -> ChannelPostOutcome:
-    if exc.code == "cancelled":
-        return _budget_cancelled(state, mode=mode)
-    return await state.recover("llm", exc.code, mode=mode)
-
-
-async def _lookup_official(
-    state: _PostState,
-) -> tuple[str | None, ChannelPostOutcome | None]:
-    """Dictionary-first: an exact term hit needs no LLM call."""
-    # Wrapper cleanup can leave surrounding blank lines. Strip the query copy
-    # before the multiline and length checks so a wrapped term still reaches
-    # the dictionary instead of the translator.
+async def _lookup_official(state: _PostState) -> tuple[str | None, ChannelPostOutcome | None]:
     query = state.pipeline_plain.strip()
-    http_backend = state.http_backend
-
-    if not (
-        len(query) <= HTTP_TERM_QUERY_MAX_CHARS
-        and "\n" not in query
-        and "\r" not in query
-    ):
-        return None, await _require_llm(state)
+    if len(query) <= HTTP_TERM_QUERY_MAX_CHARS and "\n" not in query and "\r" not in query:
+        try:
+            if official := await state.http_backend.lookup_exact(query, to_chinese=state.to_chinese, execution_budget=state.op_budget):
+                return official, None
+        except CoreBackendError as exc:
+            if exc.code not in {"invalid_request", "input_too_long"}:
+                return None, (_budget_cancelled(state, mode="http-lookup") if exc.code == "cancelled" else await state.recover("llm", exc.code, mode="http-lookup"))
     try:
-        official = await http_backend.lookup_exact(
-            query, to_chinese=state.to_chinese, execution_budget=state.op_budget
-        )
+        remote_llm_ok = await state.http_backend.llm_available(execution_budget=state.op_budget)
     except CoreBackendError as exc:
-        if exc.code in {"invalid_request", "input_too_long"}:
-            return None, await _require_llm(state)
-        return None, await _backend_failure(state, exc, mode="http-lookup")
-    if official:
-        return official, None
-    return None, await _require_llm(state)
+        return None, (_budget_cancelled(state, mode="http-probe") if exc.code == "cancelled" else await state.recover("llm", exc.code, mode="http-probe"))
+    if state.required_calls > 1 and state.http_backend.cached_meta is not None and CAP_DOCUMENT not in state.http_backend.cached_meta.capabilities:
+        return None, await state.recover("llm", "document_unavailable")
+    return None, (None if remote_llm_ok else state.exit("skipped", "llm_not_configured", "permanent_skip"))
 
 
-async def _require_llm(state: _PostState) -> ChannelPostOutcome | None:
-    """Fail closed when no LLM is reachable; ``None`` when translation may run."""
-    http_backend = state.http_backend
-    try:
-        remote_llm_ok = await http_backend.llm_available(execution_budget=state.op_budget)
-    except CoreBackendError as exc:
-        return await _backend_failure(state, exc, mode="http-probe")
-    if (state.required_calls > 1 and http_backend.cached_meta is not None
-            and CAP_DOCUMENT not in http_backend.cached_meta.capabilities):
-        return await state.recover("llm", "document_unavailable")
-    return None if remote_llm_ok else state.exit("skipped", "llm_not_configured", "permanent_skip")
-
-
-async def _deliver(
-    state: _PostState, *, text: str, parse_mode: str | None, mode: str
-) -> ChannelPostOutcome:
-    """Emit one translation through the delivery session, then settle its state."""
-    session = state.delivery_session
-    assert session is not None
+async def _deliver(state: _PostState, *, text: str, parse_mode: str | None, mode: str) -> ChannelPostOutcome:
+    state.is_edit = state.is_edit or state.resuming_partial
     outcome = await _emit(
-        state.context,
-        reply_index=state.reply_index,
-        message=state.message,
-        chat_id=state.chat_id,
-        chat_type=state.chat_type,
-        is_edit=session.is_edit,
-        existing_reply_id=state.existing_reply_id,
-        edit_work_token=state.edit_work_token,
-        text=text,
-        parse_mode=parse_mode,
-        mode=mode,
-        delivery_session=session,
+        state.context, reply_index=state.reply_index, message=state.message, chat_id=state.chat_id,
+        chat_type=state.chat_type, is_edit=state.is_edit, existing_reply_id=state.existing_reply_id,
+        edit_work_token=state.edit_work_token, text=text, parse_mode=parse_mode, mode=mode, delivery_session=state,
     )
-    outcome = await _settle_delivery(state, outcome)
+    if state.started_as_edit and not state.is_edit and outcome.kind == "delivered" and state.chat_id is not None and state.update_id is not None:
+        state.reply_index.begin_edit(state.chat_id, state.message_id, state.update_id)
+    if outcome.kind == "uncertain_delivery":
+        if not state.any_chunk_uncertain and outcome.reason not in {"delivery_unknown_blocked", "partial_delivery"}:
+            await state.storage.run(state.mark_uncertain, outcome.reason or "uncertain_delivery")
+    elif state.start is not None and not state.from_queue:
+        await state.storage.run(state.undo_delivery if (outcome.kind != "delivered" and state.start.prior is not None) else state.finish_clean)
+    if outcome.reason in {"delivery_unknown_cap", "queue_persistence_corrupt"}:
+        await _notify_owner(state.context, state.config, outcome.reason, manual=True)
+    if state.chat_id is not None and not state.from_queue and outcome.kind == "retryable_failure" and not state.allow_explicit_resend and not state.any_chunk_uncertain and outcome.reason != "delivery_persist_failed":
+        await state.enqueue_for_recovery(outcome.reason if outcome.reason == TELEGRAM_UNREACHABLE else "rate_limited", outcome.retry_after_seconds)
     if outcome.kind == "delivered":
+        state.delivered = True
         _record_channel_sample(state, text=text, parse_mode=parse_mode, mode=mode)
     return outcome
 
 
-async def _settle_delivery(
-    state: _PostState, outcome: ChannelPostOutcome
-) -> ChannelPostOutcome:
-    """Settle reply index, delivery markers, and recovery for one attempt."""
-    session = state.delivery_session
-    assert session is not None
-    chat_id = state.chat_id
-    if (
-        state.started_as_edit
-        and not state.is_edit
-        and outcome.kind == "delivered"
-        and chat_id is not None
-        and state.update_id is not None
-    ):
-        state.begin_edit_token()
-    if outcome.kind == "uncertain_delivery":
-        if not session.any_chunk_uncertain and outcome.reason not in {
-            "delivery_unknown_blocked",
-            "partial_delivery",
-        }:
-            await session.storage.run(session.mark_uncertain, outcome.reason or "uncertain_delivery")
-    elif session.start is not None and not session.from_queue:
-        if outcome.kind != "delivered" and session.start.prior is not None:
-            await session.storage.run(session.undo_delivery)
-        else:
-            await session.storage.run(session.finish_clean)
-
-    if outcome.reason in {"delivery_unknown_cap", "queue_persistence_corrupt"}:
-        await _notify_owner_manual_intervention(state.context, state.config, outcome.reason)
-
-    if chat_id is None or state.from_queue:
-        return outcome
-    if (
-        outcome.kind == "retryable_failure"
-        and not state.explicit_resend
-        and not session.any_chunk_uncertain
-        and outcome.reason != "delivery_persist_failed"
-    ):
-        await state.enqueue_for_recovery(
-            outcome.reason if outcome.reason == TELEGRAM_UNREACHABLE else "rate_limited",
-            outcome.retry_after_seconds,
-        )
-    return outcome
-
-
-async def _start_admission(state: _PostState) -> tuple[object, ChannelPostOutcome | None]:
-    """Reserve an LLM slot; retry once when superseded work frees capacity."""
-    runtime = state.runtime
-    admission, rejection_reason = runtime.reserve(state.required_calls)
-    if admission is None and rejection_reason == "queue_full" and state.aborted_ops:
-        for aborted_op in state.aborted_ops:
-            await state.op_registry.wait_released(
-                aborted_op, timeout=_ABORTED_SLOT_RELEASE_WAIT_SECONDS
-            )
-        if state.op_budget.is_cancelled:
-            return None, _budget_cancelled(state, stage="skipped")
-        gated = await state.after_wait_gates()
-        if gated is not None:
-            return None, gated
-        admission, rejection_reason = runtime.reserve(state.required_calls)
-    if admission is not None:
-        return admission, None
-    resolved_rejection = rejection_reason or "admission_rejected"
-    state.event("skipped", resolved_rejection)
-    await state.enqueue_for_recovery(resolved_rejection)
-    await _notify_owner_capacity_skip(state.context, state.config, resolved_rejection)
-    return None, ChannelPostOutcome("retryable_failure", resolved_rejection)
-
-
-async def _translate(
-    state: _PostState, admission
-) -> tuple[tuple[str, str | None, str] | None, ChannelPostOutcome | None]:
-    """Enter admission, translate with budget cancel, and record the LLM events."""
-    op_budget = state.op_budget
-    try:
-        await _enter_admission_with_budget(admission, op_budget)
-    except LLMTranslationError as exc:
-        reason = getattr(exc, "reason", "translation_unavailable")
-        if reason == "cancelled":
-            return None, _budget_cancelled(state, mode="admission-wait")
-        if reason == "timeout" and state.expired():
-            state.event("skipped", "stale_after_wait")
-            return None, ChannelPostOutcome("expired", "stale_after_wait")
-        return None, await state.recover("llm", reason, mode="admission-wait")
-
-    started_calls = 0
-
-    def guard_request() -> None:
-        """Recheck volatile policy after the shared LLM-slot wait."""
-        nonlocal started_calls
-        if state.expired():
-            raise _unavailable_error("stale_before_llm")
-        if state.context.application.bot_data[CHAT_SETTINGS_KEY].revoked(state.chat_id):
-            raise _unavailable_error("authorization_changed_before_llm")
-        if started_calls:
-            return  # A unit event rechecks policy without spending another reservation.
-        if state.required_calls == 1:
-            admission.mark_call_started()
-        if state.edit_work_token is None and state.is_edit and state.chat_id is not None:
-            state.edit_work_token = state.begin_edit_token()
-        started_calls += 1
-        state.event(
-            "llm", "started", mode="document" if state.required_calls > 1 else "plain"
-        )
-
-    try:
-        gated = await state.after_wait_gates()
-        if gated is not None:
-            return None, gated
-        try:
-            with op_budget.activate():
-                translated = await _translate_channel_input(
-                    state.document, state.http_backend, guard_request, op_budget
-                )
-                if translated is None:
-                    return None, None
-        except CoreBackendError as exc:
-            return None, await _backend_failure(state, exc, mode="document")
-        except LLMTranslationError as exc:
-            return None, await _translation_failed(state, exc, started_calls)
-        state.event("llm", "success", mode=translated[2])
-        return translated, None
-    finally:
-        if state.required_calls > 1 and started_calls:
-            for _ in range(state.document.used):
-                admission.mark_call_started()
-        await admission.__aexit__(None, None, None)
-
-
-async def _translation_failed(
-    state: _PostState, exc: LLMTranslationError, started_calls: int
-) -> ChannelPostOutcome:
-    """Classify one failed translation attempt into its post outcome."""
-    reason = getattr(exc, "reason", "translation_unavailable")
-    if reason == "cancelled":
-        return _budget_cancelled(state)
-    if reason == "timeout" and state.expired():
-        stale_reason = "stale_before_llm" if started_calls == 0 else "stale"
-        state.event("skipped", stale_reason)
-        return ChannelPostOutcome("expired", stale_reason)
-    gated = reason in {"stale_before_llm", "authorization_changed_before_llm"}
-    if gated:
-        return state.exit("skipped", reason, "expired")
-    return await state.recover("llm", reason)
-
-
-def _check_translation(
-    state: _PostState, translated: str, parse_mode: str | None, mode: str
-) -> tuple[str, str | None, str, OutputCheckResult]:
-    """Normalize HTML output and run the deterministic output checks."""
-    if parse_mode == "HTML":
-        translated, valid = normalize_and_validate_telegram_html(translated)
-        if not valid:
-            state.event("llm", "invalid_html")
-            translated = strip_telegram_html(translated)
-            parse_mode = None
-            mode = "plain-after-invalid-html"
-    output_check = check_channel_translation(
-        state.document.source,
-        translated,
-        parse_mode=parse_mode,
-        to_chinese=state.to_chinese,
-    )
-    state.runtime.record("output_check", output_check.severity)
-    for rule_id in output_check.rule_counts:
-        state.runtime.record("output_check_rule", rule_id)
-    return translated, parse_mode, mode, output_check
-
-
-async def _deliver_translation(
-    state: _PostState, translated: str, parse_mode: str | None, mode: str
-) -> ChannelPostOutcome:
-    """Deliver one translated post, degrading HTML to plain when Telegram rejects it."""
-    if parse_mode != "HTML":
-        return await _deliver(state, text=translated, parse_mode=None, mode=mode)
-    plain_translated, fits = telegram_html_visible_text(translated)
-    if not fits and not telegram_html_has_tags(translated):
-        return await _deliver(state, text=plain_translated, parse_mode=None, mode=mode)
-    try:
-        return await _deliver(state, text=translated, parse_mode="HTML", mode=mode)
-    except BadRequest:
-        if not await state.authorized():
-            state.event("skipped", "authorization_changed_before_delivery")
-            return await _settle_delivery(
-                state,
-                ChannelPostOutcome("expired", "authorization_changed_before_delivery"),
-            )
-        return await _deliver(
-            state,
-            text=plain_translated,
-            parse_mode=None,
-            mode="plain-after-badrequest",
-        )
-
-
-async def _handle_channel_post(
-    update: Update | SimpleNamespace, context: _ChannelContext
-) -> ChannelPostOutcome:
+async def _handle_channel_post(update: Update | SimpleNamespace, context: _ChannelContext) -> ChannelPostOutcome:
     try:
         outcome = await _process_channel_post(update, context)
     except Exception:
-        await _note_missed_post(
-            update, context, ChannelPostOutcome("permanent_skip", "internal_error")
-        )
+        await _note_missed_post(update, context, ChannelPostOutcome("permanent_skip", "internal_error"))
         raise
     await _note_missed_post(update, context, outcome)
     return outcome
@@ -1575,281 +823,286 @@ async def _process_channel_post(update: Update | SimpleNamespace, context: _Chan
     bot_data = context.application.bot_data
     config: BotConfig = bot_data[CONFIG_KEY]
     runtime = _channel_runtime(context, config)
-    message = update.effective_message
-    if message is None:
+    if (message := update.effective_message) is None:
         _channel_event(runtime, stage="skipped", reason="no_message")
         return ChannelPostOutcome("permanent_skip", "no_message")
     chat = update.effective_chat
     chat_id = chat.id if chat else None
     raw_update_id = getattr(update, "update_id", None)
-    raw_plain, raw_html, length_limit, had_raw_html = _extract_raw_channel_content(message, config)
-    is_edit = getattr(message, "edit_date", None) is not None
+    if message.text:
+        raw_plain, raw_html_src, length_limit = message.text, message.text_html, config.channel_text_limit
+    elif message.caption:
+        raw_plain, raw_html_src, length_limit = message.caption, message.caption_html, config.channel_caption_limit
+    else:
+        raw_plain, raw_html_src, length_limit = "", None, config.channel_text_limit
+    raw_html, had_raw_html = (normalize_telegram_html(raw_html_src), True) if raw_html_src else (None, False)
+    is_edit, from_queue = getattr(message, "edit_date", None) is not None, bool(getattr(context, "_from_channel_queue", False))
     state = _PostState(
-        context=context, config=config, runtime=runtime, http_backend=bot_data[CORE_BACKEND_KEY],
-        reply_index=bot_data[CHANNEL_REPLY_INDEX_KEY], queue=_channel_queue(context),
-        op_registry=_channel_operations(context), message=message, chat_id=chat_id,
-        chat_type=chat.type if chat else "unknown", is_edit=is_edit, started_as_edit=is_edit,
-        initial_text=message.text or message.caption or "",
-        update_id=raw_update_id if isinstance(raw_update_id, int) else None,
-        from_queue=bool(getattr(context, "_from_channel_queue", False)),
-        queue_lease_id=getattr(context, "_queue_lease_id", None),
-        explicit_resend=bool(getattr(context, "_explicit_unknown_resend", False)),
-        raw_plain=raw_plain, raw_html=raw_html, length_limit=length_limit, had_raw_html=had_raw_html,
+        context=context, config=config, runtime=runtime, queue=_channel_queue(context),
+        reply_index=bot_data[CHANNEL_REPLY_INDEX_KEY], op_registry=_channel_operations(context),
+        operation=None, message=message, chat_id=chat_id, chat_type=chat.type if chat else "unknown",
+        is_edit=is_edit, update_id=raw_update_id if isinstance(raw_update_id, int) else None,
+        length_limit=length_limit, lease_id=getattr(context, "_queue_lease_id", None) if from_queue else None,
+        from_queue=from_queue, allow_explicit_resend=bool(getattr(context, "_explicit_unknown_resend", False)),
+        http_backend=bot_data[CORE_BACKEND_KEY], started_as_edit=is_edit,
+        initial_text=message.text or message.caption or "", raw_plain=raw_plain, raw_html=raw_html, had_raw_html=had_raw_html,
     )
-    update_type = next((k for k in ("edited_message", "message") if getattr(update, k, None) is not None), "replay")
-    state.event("received", "update", update_type=update_type)
+    state.event("received", "update", update_type=next((k for k in ("edited_message", "message") if getattr(update, k, None) is not None), "replay"))
 
     if not config.channel_autotranslate:
         return state.exit("skipped", "disabled", "permanent_skip")
     if state.expired():
         return state.exit("skipped", "stale", "expired")
-    if chat_id is None or not await bot_data[CHAT_SETTINGS_KEY].allowed(chat_id):
+    if chat_id is None:
         return state.exit("skipped", "not_authorized", "expired")
-    if state.queue.is_persistence_corrupt():
-        LOGGER.error("channel autotranslate blocked: queue persistence corrupt error=%s chat=%s incoming_message=%s",
-                     state.queue.persistence_error(), redact_id(chat_id), redact_id(state.message_id))
-        state.event("delivery", "queue_persistence_corrupt")
-        await _notify_owner_manual_intervention(context, config, "queue_persistence_corrupt")
-        return ChannelPostOutcome("permanent_skip", "queue_persistence_corrupt")
+
+    settings = state.settings
+    assert state.queue is not None
+    if settings.queue is state.queue and state.reply_index.queue is state.queue and not state.queue.is_persistence_corrupt():
+        snap = await state.queue.run(state.queue.inspect_post, chat_id, state.message_id, now=_channel_now(state.queue), check_allowed=settings.is_allowed)
+        if not snap.allowed or settings.revoked(chat_id):
+            return state.exit("skipped", "not_authorized", "expired")
+        state.snapshot = snap
+    else:
+        if not await settings.allowed(chat_id):
+            return state.exit("skipped", "not_authorized", "expired")
+        if state.queue.is_persistence_corrupt():
+            LOGGER.error("channel autotranslate blocked: queue persistence corrupt error=%s chat=%s incoming_message=%s",
+                         state.queue.persistence_error(), redact_id(chat_id), redact_id(state.message_id))
+            state.event("delivery", "queue_persistence_corrupt")
+            await _notify_owner(context, config, "queue_persistence_corrupt", manual=True)
+            return ChannelPostOutcome("permanent_skip", "queue_persistence_corrupt")
+        await _inspect(state)
 
     try:
         if (claimed := await _claim_post(state)) is not None:
             return claimed
-        if (rejected := _classify_post(state)) is not None:
+        state.plain, state.html_text = state.raw_plain, state.raw_html
+        rejected: ChannelPostOutcome | None = None
+        if not state.plain:
+            state.event("skipped", "no_text", text_len=0)
+            rejected = ChannelPostOutcome("permanent_skip", "no_text")
+        else:
+            if not state.had_raw_html:
+                state.event("received", "no_html_plain_fallback")
+            state.pipeline_plain = strip_telegram_wrapper_noise(state.plain)
+            classified = normalize_prose_text(state.pipeline_plain)
+            cjk = count_cjk(classified)
+            if not (classified and (cjk >= config.channel_min_cjk or (cjk == 0 and count_latin(classified) >= config.channel_min_latin))):
+                rejected = state.exit("skipped", "language_threshold", "permanent_skip")
+            else:
+                state.to_chinese = source_to_chinese(classified)
+                state.direction = "to_zh" if state.to_chinese else "to_en"
+                if len(state.plain) > state.length_limit:
+                    rejected = state.exit("skipped", "too_long", "permanent_skip")
+                elif strip_telegram_wrapper_noise(classified) != classified:
+                    LOGGER.info("channel_input wrapper_marker_left chat=%s incoming_message=%s", redact_id(chat_id), redact_id(state.message_id))
+        if rejected is not None:
             if state.started_as_edit and not state.from_queue:
                 await state.queue.run(state.queue.cancel_pending, chat_id, state.message_id, update_id=state.update_id)
             return rejected
-        _plan_operation(state)
+
+        task = getattr(context, "_queue_task", None)
+        state.document = (task and task.document) or Document(state.pipeline_plain, state.html_text, state.to_chinese)
+        if task and state.document.required_calls > 1:
+            task.document = state.document
+        state.required_calls = state.document.required_calls
+        op_clock = state.op_registry.clock
+        if op_clock is time.monotonic and getattr(state.http_backend, "_clock", time.monotonic) is not time.monotonic:
+            op_clock = state.http_backend._clock
+        state.op_budget = OperationExecutionBudget(
+            max_total_calls=state.required_calls,
+            timeout_seconds=_compute_channel_operation_timeout_seconds(context, config, message, planned_calls=state.required_calls, per_call_timeout=state.http_backend.timeout_seconds),
+            clock=op_clock,
+        )
+        state.operation = ChannelOperation(
+            operation_id=new_operation_id(), post_key=(chat_id, state.message_id), update_id=state.update_id,
+            kind="resume" if state.resuming_partial else ("edit" if state.is_edit else "original"),
+            content_key=compute_content_key(state.plain, state.html_text), budget=state.op_budget,
+        )
+        state.op_registry.register(state.operation)
+
         official, rejected = await _lookup_official(state)
         if rejected is not None:
             return rejected
-        return await (_deliver_dictionary(state, official) if official else _translate_and_deliver(state))
+        if official:
+            if settings.revoked(chat_id):
+                return state.exit("skipped", "authorization_changed", "expired")
+            if state.is_edit:
+                state.edit_work_token = state.reply_index.begin_edit(chat_id, state.message_id, state.update_id)
+            state.event("dictionary", "exact_hit", mode="dictionary")
+            return await _deliver(state, text=official, parse_mode=None, mode="dictionary")
+        return await _translate_and_deliver(state)
     except asyncio.CancelledError:
-        session = state.delivery_session
-        if session and session.any_api_attempted and session.start and not session.any_chunk_uncertain:
-            await session.storage.run(session.mark_uncertain, "cancelled_during_delivery")
+        if state.any_api_attempted and state.start and not state.any_chunk_uncertain:
+            await state.storage.run(state.mark_uncertain, "cancelled_during_delivery")
         raise
     finally:
         if state.operation is not None:
             state.op_registry.release(state.operation)
-        if state.original_claim is not None and chat_id is not None:
+        if state.original_claim is not None:
             try:
-                session = state.delivery_session
-                if (
-                    not (session and session.any_chunk_uncertain)
-                    and await state.unknown_record() is None
-                    and await state.reply_index.queue.run(state.reply_index.get, chat_id, message.message_id) is None
-                ):
+                if not state.delivered and not state.any_chunk_uncertain:
                     await state.reply_index.queue.run(state.reply_index.remember_observed_without_reply, chat_id, message.message_id)
             finally:
                 state.reply_index.finish_original(state.original_claim)
 
 
-async def _deliver_dictionary(
-    state: _PostState, official: str
-) -> ChannelPostOutcome:
-    """Deliver an exact dictionary hit as plain text, without any LLM call."""
-    if not await state.authorized():
-        return state.exit("skipped", "authorization_changed", "expired")
-    if state.is_edit and state.chat_id is not None:
-        state.edit_work_token = state.begin_edit_token()
-    state.event("dictionary", "exact_hit", mode="dictionary")
-    state.delivery_session = state.new_session()
-    return await _deliver(state, text=official, parse_mode=None, mode="dictionary")
-
-
 async def _translate_and_deliver(state: _PostState) -> ChannelPostOutcome:
-    """Translate with the LLM, check the output, and deliver the result."""
-    rejected = await _pre_translation_gates(state)
-    if rejected is not None:
-        return rejected
-    while True:
-        admission, rejected = await _start_admission(state)
-        if rejected is not None:
-            return rejected
-        translated, rejected = await _translate(state, admission)
-        if rejected is not None:
-            return rejected
-        if translated is not None:
-            break
-    text, parse_mode, mode = translated
-    if state.op_budget.is_cancelled:
-        return _budget_cancelled(state, stage="skipped")
-    text, parse_mode, mode, output_check = _check_translation(
-        state, text, parse_mode, mode
-    )
-    if output_check.action == "block":
-        state.event(
-            "output_check",
-            "blocked",
-            text_len=safe_text_len(text),
-            mode=output_check.rule_summary(),
-        )
-        await state.enqueue_for_recovery("output_check_blocked")
-        return ChannelPostOutcome("retryable_failure", "output_check_blocked")
-    if output_check.action == "deliver_with_warning":
-        LOGGER.info(
-            "channel_output_check severity=warning rules=%s chat=%s incoming_message=%s",
-            output_check.rule_summary(),
-            redact_id(state.chat_id),
-            redact_id(state.message_id),
-        )
-    if not await state.authorized():
-        return state.exit("skipped", "authorization_changed_before_delivery", "expired")
-    if state.op_budget.is_cancelled:
-        return _budget_cancelled(state, stage="skipped")
-    state.delivery_session = state.new_session()
-    return await _deliver_translation(state, text, parse_mode, mode)
-
-
-async def _pre_translation_gates(state: _PostState) -> ChannelPostOutcome | None:
-    """The two admission gates checked before any LLM call is reserved."""
-    queue = state.queue
-    if (
-        state.chat_id is not None
-        and not state.explicit_resend
-        and not state.allow_known_edit
-        and await queue.run(queue.is_unknown_cap_reached,
-            chat_id=state.chat_id,
-            message_id=state.message_id,
-            now=_channel_now(queue),
-        )
-    ):
+    assert state.chat_id is not None
+    if not state.allow_explicit_resend and not state.allow_known_edit and state.snapshot is not None and state.snapshot.unknown_cap_reached:
         state.event("skipped", "delivery_unknown_cap")
-        await _notify_owner_manual_intervention(
-            state.context, state.config, "delivery_unknown_cap"
-        )
+        await _notify_owner(state.context, state.config, "delivery_unknown_cap", manual=True)
         return ChannelPostOutcome("permanent_skip", "delivery_unknown_cap")
     if state.is_edit and _edit_lacks_headroom(state.runtime, state.required_calls):
         return await state.recover("skipped", "edit_yield")
-    return None
 
+    while True:
+        admission, rejection = state.runtime.reserve(state.required_calls)
+        if admission is None and rejection == "queue_full" and state.aborted_ops:
+            for aborted_op in state.aborted_ops:
+                await state.op_registry.wait_released(aborted_op, timeout=_ABORTED_SLOT_RELEASE_WAIT_SECONDS)
+            if state.op_budget.is_cancelled:
+                return _budget_cancelled(state, stage="skipped")
+            if (gated := await state.after_wait_gates()) is not None:
+                return gated
+            admission, rejection = state.runtime.reserve(state.required_calls)
+        if admission is None:
+            resolved = rejection or "admission_rejected"
+            state.event("skipped", resolved)
+            await state.enqueue_for_recovery(resolved)
+            await _notify_owner(state.context, state.config, resolved)
+            return ChannelPostOutcome("retryable_failure", resolved)
 
-async def _passes_channel_delivery_gate(
-    context: _ChannelContext, chat_id: int | None
-) -> bool:
-    if chat_id is None:
-        return False
-    settings: ChatSettings = context.application.bot_data[CHAT_SETTINGS_KEY]
-    return await settings.allowed(chat_id)
+        try:
+            waited = await _enter_admission_with_budget(admission, state.op_budget)
+        except LLMTranslationError as exc:
+            reason = getattr(exc, "reason", "translation_unavailable")
+            if reason == "cancelled":
+                return _budget_cancelled(state, mode="admission-wait")
+            if reason == "timeout" and state.expired():
+                return state.exit("skipped", "stale_after_wait", "expired")
+            return await state.recover("llm", reason, mode="admission-wait")
 
+        started_calls = 0
 
-async def _passes_final_delivery_gate(
-    context: _ChannelContext,
-    *,
-    message,
-    chat_id: int | None,
-    is_edit: bool,
-    text: str,
-    mode: str,
-) -> bool:
-    """Recheck volatile policy immediately before a Telegram API call."""
+        def guard_request() -> None:
+            nonlocal started_calls
+            if state.expired():
+                raise LLMTranslationError(TRANSLATION_UNAVAILABLE_NOTICE, reason="stale_before_llm")
+            if state.settings.revoked(state.chat_id):
+                raise LLMTranslationError(TRANSLATION_UNAVAILABLE_NOTICE, reason="authorization_changed_before_llm")
+            if started_calls:
+                return
+            if state.required_calls == 1:
+                admission.mark_call_started()
+            if state.edit_work_token is None and state.is_edit:
+                state.edit_work_token = state.reply_index.begin_edit(state.chat_id, state.message_id, state.update_id)
+            started_calls += 1
+            state.event("llm", "started", mode="document" if state.required_calls > 1 else "plain")
 
-    config: BotConfig = context.application.bot_data[CONFIG_KEY]
-    runtime = _channel_runtime(context, config)
-    authorized = await _passes_channel_delivery_gate(context, chat_id)
-    stale = _queue_deadline_expired(context) or not _message_is_fresh(
-        message, config.channel_max_age_seconds
-    )
-    if not stale and authorized:
-        return True
-    _channel_event(
-        runtime,
-        stage="skipped",
-        reason=(
-            "stale_before_delivery"
-            if stale
-            else "authorization_changed_before_delivery"
-        ),
-        message=message,
-        chat_id=chat_id,
-        is_edit=is_edit,
-        text_len=safe_text_len(text),
-        mode=mode,
-    )
-    return False
+        translated = None
+        try:
+            if waited:
+                if (gated := await state.after_wait_gates()) is not None:
+                    return gated
+            elif state.expired():
+                return state.exit("skipped", "stale_after_wait", "expired")
+            elif state.settings.revoked(state.chat_id):
+                return state.exit("skipped", "authorization_changed_after_wait", "expired")
+            try:
+                with state.op_budget.activate():
+                    doc = state.document
+                    out = (
+                        await state.http_backend.translate_text(doc.source, to_chinese=doc.direction == "zh", before_llm_call=guard_request, execution_budget=state.op_budget)
+                        if doc.required_calls == 1 else
+                        await state.http_backend.translate_document(doc, budget=state.op_budget, before_request=guard_request)
+                    )
+                    if out is not None:
+                        if out.failed:
+                            raise LLMTranslationError(out.text, reason=out.error_code or "upstream")
+                        translated = (out.text, "HTML", "HTML") if (doc.markup and out.markup_used) else (out.text, None, "plain")
+            except CoreBackendError as exc:
+                return _budget_cancelled(state, mode="document") if exc.code == "cancelled" else await state.recover("llm", exc.code, mode="document")
+            except LLMTranslationError as exc:
+                reason = getattr(exc, "reason", "translation_unavailable")
+                if reason == "cancelled":
+                    return _budget_cancelled(state)
+                if reason == "timeout" and state.expired():
+                    return state.exit("skipped", "stale_before_llm" if started_calls == 0 else "stale", "expired")
+                if reason in {"stale_before_llm", "authorization_changed_before_llm"}:
+                    return state.exit("skipped", reason, "expired")
+                return await state.recover("llm", reason)
+            if translated is not None:
+                state.event("llm", "success", mode=translated[2])
+                break
+        finally:
+            if state.required_calls > 1 and started_calls:
+                for _ in range(state.document.used):
+                    admission.mark_call_started()
+            await admission.__aexit__(None, None, None)
 
-
-async def _translate_channel_input(doc: Document, backend, before_request, budget):
-    if doc.required_calls == 1:
-        outcome = await backend.translate_text(
-            doc.source, to_chinese=doc.direction == "zh",
-            before_llm_call=before_request, execution_budget=budget,
-        )
-    else:
-        outcome = await backend.translate_document(
-            doc, budget=budget, before_request=before_request
-        )
-        if outcome is None:
-            return None
-    if outcome.failed:
-        raise LLMTranslationError(outcome.text, reason=outcome.error_code or "upstream")
-    if doc.markup and outcome.markup_used:
-        return outcome.text, "HTML", "HTML"
-    return outcome.text, None, "plain"
-
-
-def _outcome_for_pre_send_reject(
-    operation: ChannelOperation | None,
-    reject_reason: str,
-    emit_event,
-) -> ChannelPostOutcome:
-    """Map a pre-send hook rejection to the logged event and post outcome."""
-    if reject_reason == "gated":
-        return ChannelPostOutcome("expired", "gated")
-    if reject_reason == "aborted":
-        cancel_reason = (
-            getattr(operation.budget, "cancel_reason", None)
-            if operation is not None
-            else None
-        ) or "aborted"
-        emit_event("skipped", cancel_reason)
-        kind: ChannelOutcomeKind = (
-            "already_handled" if cancel_reason == "superseded_by_edit" else "permanent_skip"
-        )
-        return ChannelPostOutcome(kind, cancel_reason)
-    mapped = _PRE_SEND_REJECT_MAP.get(reject_reason)
-    if mapped is not None:
-        stage, reason, kind = mapped
-        emit_event(stage, reason)
-        return ChannelPostOutcome(kind, reason)
-    return ChannelPostOutcome("expired", reject_reason or "gated")
+    text, parse_mode, mode = translated
+    if state.op_budget.is_cancelled:
+        return _budget_cancelled(state, stage="skipped")
+    if parse_mode == "HTML":
+        text, valid = normalize_and_validate_telegram_html(text)
+        if not valid:
+            state.event("llm", "invalid_html")
+            text, parse_mode, mode = strip_telegram_html(text), None, "plain-after-invalid-html"
+    output_check = check_channel_translation(state.document.source, text, parse_mode=parse_mode, to_chinese=state.to_chinese)
+    state.runtime.record("output_check", output_check.severity)
+    for rule_id in output_check.rule_counts:
+        state.runtime.record("output_check_rule", rule_id)
+    if output_check.action == "block":
+        state.event("output_check", "blocked", text_len=safe_text_len(text), mode=output_check.rule_summary())
+        await state.enqueue_for_recovery("output_check_blocked")
+        return ChannelPostOutcome("retryable_failure", "output_check_blocked")
+    if output_check.action == "deliver_with_warning":
+        LOGGER.info("channel_output_check severity=warning rules=%s chat=%s incoming_message=%s", output_check.rule_summary(), redact_id(state.chat_id), redact_id(state.message_id))
+    if state.settings.revoked(state.chat_id):
+        return state.exit("skipped", "authorization_changed_before_delivery", "expired")
+    if state.op_budget.is_cancelled:
+        return _budget_cancelled(state, stage="skipped")
+    if parse_mode != "HTML":
+        return await _deliver(state, text=text, parse_mode=None, mode=mode)
+    plain_text, fits = telegram_html_visible_text(text)
+    if not fits and not telegram_html_has_tags(text):
+        return await _deliver(state, text=plain_text, parse_mode=None, mode=mode)
+    try:
+        return await _deliver(state, text=text, parse_mode="HTML", mode=mode)
+    except BadRequest:
+        if not await state.authorized():
+            state.event("skipped", "authorization_changed_before_delivery")
+            if state.start is not None and not state.from_queue:
+                await state.storage.run(state.undo_delivery if state.start.prior is not None else state.finish_clean)
+            return ChannelPostOutcome("expired", "authorization_changed_before_delivery")
+        return await _deliver(state, text=plain_text, parse_mode=None, mode="plain-after-badrequest")
 
 
 def _ensure_delivery_session(
-    context: _ChannelContext,
-    session: _DeliverySession | None,
-    *,
-    reply_index: ChannelReplyIndex,
-    message,
-    chat_id: int | None,
-    chat_type: str,
-    is_edit: bool,
-    edit_work_token: int | None = None,
+    context: _ChannelContext, session: _DeliverySession | None, *, reply_index: ChannelReplyIndex,
+    message, chat_id: int | None, chat_type: str, is_edit: bool, edit_work_token: int | None = None,
 ) -> _DeliverySession:
-    """Reuse ``session`` when provided, or build the default one for this call."""
     if session is not None:
         return session
     config: BotConfig = context.application.bot_data[CONFIG_KEY]
     queue = context.application.bot_data.get(CHANNEL_QUEUE_KEY)
     return _DeliverySession(
-        context=context,
-        config=config,
-        runtime=_channel_runtime(context, config),
-        queue=queue if isinstance(queue, ChannelTaskQueue) else None,
-        reply_index=reply_index,
-        op_registry=_channel_operations(context),
-        operation=None,
-        message=message,
-        chat_id=chat_id,
-        chat_type=chat_type,
-        is_edit=is_edit,
-        update_id=None,
-        length_limit=config.channel_text_limit,
-        edit_work_token=edit_work_token,
-        lease_id=getattr(context, "_queue_lease_id", None),
+        context=context, config=config, runtime=_channel_runtime(context, config),
+        queue=queue if isinstance(queue, ChannelTaskQueue) else None, reply_index=reply_index,
+        op_registry=_channel_operations(context), operation=None, message=message, chat_id=chat_id,
+        chat_type=chat_type, is_edit=is_edit, update_id=None, length_limit=config.channel_text_limit,
+        edit_work_token=edit_work_token, lease_id=getattr(context, "_queue_lease_id", None),
         from_queue=bool(getattr(context, "_from_channel_queue", False)),
     )
+
+
+def _channel_delivery_chunks(text: str, parse_mode: str | None, mode: str) -> tuple[list[str], str | None, str]:
+    chunks, chunk_mode = prepare_telegram_chunks(text, parse_mode, allow_html_split=True)
+    if len(chunks) > 1:
+        mode = f"{mode}-{LONG_HTML_OUTPUT_MODE_SUFFIX if chunk_mode == 'HTML' else LONG_OUTPUT_MODE_SUFFIX}"
+    return chunks, chunk_mode, mode
 
 
 async def _emit(
@@ -1858,26 +1111,38 @@ async def _emit(
     edit_work_token: int | None = None, text: str, parse_mode: str | None = None,
     mode: str = "plain", delivery_session: _DeliverySession | None = None,
 ) -> ChannelPostOutcome:
-    """Deliver one translation, converting Bot API failures into post outcomes."""
     runtime = _channel_runtime(context, context.application.bot_data[CONFIG_KEY])
     session = _ensure_delivery_session(
         context, delivery_session, reply_index=reply_index, message=message, chat_id=chat_id,
         chat_type=chat_type, is_edit=is_edit, edit_work_token=edit_work_token,
     )
-    if not await _passes_final_delivery_gate(
-        context, message=message, chat_id=chat_id, is_edit=is_edit, text=text, mode=mode
-    ):
-        return ChannelPostOutcome("expired", "gated")
 
     def emit_event(stage: str, reason: str) -> None:
-        _channel_event(runtime, stage=stage, reason=reason, message=message, chat_id=chat_id,
-                       is_edit=is_edit, text_len=safe_text_len(text), mode=mode)
+        _channel_event(runtime, stage=stage, reason=reason, message=message, chat_id=chat_id, is_edit=is_edit, text_len=safe_text_len(text), mode=mode)
 
     def pre_send_reject(reject_reason: str) -> ChannelPostOutcome:
-        return _outcome_for_pre_send_reject(session.operation, reject_reason, emit_event)
+        if reject_reason == "gated":
+            return ChannelPostOutcome("expired", "gated")
+        if reject_reason == "aborted":
+            cr = (getattr(session.operation.budget, "cancel_reason", None) if session.operation is not None else None) or "aborted"
+            emit_event("skipped", cr)
+            return ChannelPostOutcome("already_handled" if cr == "superseded_by_edit" else "permanent_skip", cr)
+        if (mapped := _PRE_SEND_REJECT_MAP.get(reject_reason)) is not None:
+            emit_event(mapped[0], mapped[1])
+            return ChannelPostOutcome(mapped[2], mapped[1])
+        return ChannelPostOutcome("expired", reject_reason or "gated")
 
     try:
-        outcome = await _emit_unchecked(session, existing_reply_id=existing_reply_id, text=text, parse_mode=parse_mode, mode=mode)
+        chunks, chunk_pm, chunk_mode = _channel_delivery_chunks(text, parse_mode, mode)
+        if session.is_edit:
+            outcome = await _emit_edit(session, existing_reply_id, chunks, parse_mode=chunk_pm, mode=chunk_mode)
+        else:
+            reply_ids: list[int] = []
+            outcome = "success"
+            for idx, chunk in enumerate(chunks):
+                if reject := await _send_and_record_chunk(session, reply_ids, chunk, chunk_index=idx, total_chunks=len(chunks), parse_mode=chunk_pm, mode=chunk_mode, allow_html_fallback=idx > 0):
+                    outcome = reject
+                    break
     except OSError:
         await session.storage.run(session.mark_uncertain, "reply_persist_failed")
         return ChannelPostOutcome("uncertain_delivery", "reply_persist_failed")
@@ -1888,13 +1153,13 @@ async def _emit(
             raise
         return ChannelPostOutcome("uncertain_delivery" if session.any_chunk_uncertain else "permanent_skip", err_name)
     except RetryAfter as exc:
-        err_name = safe_error_type(exc)
         if session.any_chunk_uncertain:
             await session.storage.run(session.mark_uncertain, "partial_uncertain_then_rate_limit")
             emit_event("delivery", "partial_uncertain_then_rate_limit")
             return ChannelPostOutcome("uncertain_delivery", "partial_uncertain_then_rate_limit")
         if session.last_reject_reason:
             return pre_send_reject(session.last_reject_reason)
+        err_name = safe_error_type(exc)
         emit_event("delivery", err_name)
         return ChannelPostOutcome("retryable_failure", err_name, flood_wait_seconds(exc))
     except (TimedOut, TelegramError) as exc:
@@ -1913,58 +1178,10 @@ async def _emit(
     return ChannelPostOutcome("permanent_skip" if outcome == "edit_target_unavailable" else "delivered", outcome)
 
 
-async def _emit_unchecked(
-    session: _DeliverySession,
-    *,
-    existing_reply_id: int | None,
-    text: str,
-    parse_mode: str | None,
-    mode: str,
-) -> str:
-    """Send the reply chunks for a new post, or apply an edit to tracked ones.
-
-    Every Bot API call passes through the unified ``prepare_send`` hook.
-    """
-    chunks, chunk_parse_mode, chunk_mode = _channel_delivery_chunks(text, parse_mode, mode)
-    if session.is_edit:
-        return await _emit_edit(
-            session, existing_reply_id, chunks, parse_mode=chunk_parse_mode, mode=chunk_mode
-        )
-    reply_ids: list[int] = []
-    for index, chunk in enumerate(chunks):
-        reject = await _send_and_record_chunk(
-            session,
-            reply_ids,
-            chunk,
-            chunk_index=index,
-            total_chunks=len(chunks),
-            parse_mode=chunk_parse_mode,
-            mode=chunk_mode,
-            allow_html_fallback=index > 0,
-        )
-        if reject:
-            return reject
-    return "success"
-
-
-async def _emit_edit(
-    session: _DeliverySession,
-    existing_reply_id: int | None,
-    chunks: list[str],
-    *,
-    parse_mode: str | None,
-    mode: str,
-) -> str:
-    """Update a tracked reply in place, holding the per-post delivery lock.
-
-    The lock covers the whole chunk sequence so a newer queued edit reloads a
-    complete chunk list instead of seeing half-sent replies.
-    """
-    reply_index, chat_id = session.reply_index, session.chat_id
-    msg_id = session.message.message_id
+async def _emit_edit(session: _DeliverySession, existing_reply_id: int | None, chunks: list[str], *, parse_mode: str | None, mode: str) -> str:
+    reply_index, chat_id, msg_id = session.reply_index, session.chat_id, session.message.message_id
 
     async def apply_edit() -> str:
-        # Read tracked chunks inside the lock so queued edits see complete state.
         tracked = await reply_index.queue.run(reply_index.get_many, chat_id, msg_id) if chat_id is not None else ()
         if not tracked and existing_reply_id is not None:
             tracked = (existing_reply_id,)
@@ -1974,61 +1191,32 @@ async def _emit_edit(
         return await apply_edit()
     async with reply_index.edit_delivery_lock(chat_id, msg_id):
         if not reply_index.is_latest_edit(chat_id, msg_id, session.edit_work_token):
-            LOGGER.info(
-                "channel edit skipped: stale translation incoming_message=%s reply_message=%s",
-                redact_id(msg_id),
-                redact_id(existing_reply_id),
-            )
+            LOGGER.info("channel edit skipped: stale translation incoming_message=%s reply_message=%s", redact_id(msg_id), redact_id(existing_reply_id))
             return "stale_edit"
         return await apply_edit()
 
 
 async def _send_and_record_chunk(
-    session: _DeliverySession,
-    reply_ids: list[int],
-    chunk: str,
-    *,
-    chunk_index: int,
-    total_chunks: int,
-    parse_mode: str | None,
-    mode: str,
-    allow_html_fallback: bool,
+    session: _DeliverySession, reply_ids: list[int], chunk: str, *, chunk_index: int, total_chunks: int,
+    parse_mode: str | None, mode: str, allow_html_fallback: bool,
 ) -> str:
-    """Send one reply chunk (with optional HTML fallback), track it, and log it."""
-    message = session.message
-    attempt_mode = mode
-    sent_text = chunk
+    message, attempt_mode, sent_text = session.message, mode, chunk
     try:
         reject_reason, sent = await _send_guarded(
-            session,
-            action="send",
-            text=chunk,
-            mode=attempt_mode,
-            send_callable=lambda: message.reply_text(
-                chunk, parse_mode=parse_mode, reply_to_message_id=message.message_id
-            ),
-            expected_chunks=total_chunks,
+            session, action="send", text=chunk, mode=attempt_mode, expected_chunks=total_chunks,
+            send_callable=lambda: message.reply_text(chunk, parse_mode=parse_mode, reply_to_message_id=message.message_id),
         )
     except BadRequest:
         if parse_mode != "HTML" or not allow_html_fallback:
             raise
-        # Earlier chunks were already delivered; degrade this one via prepare_send.
-        sent_text = strip_telegram_html(chunk)
-        attempt_mode = "plain-after-badrequest"
+        sent_text, attempt_mode = strip_telegram_html(chunk), "plain-after-badrequest"
         reject_reason, sent = await _send_guarded(
-            session,
-            action="send",
-            text=sent_text,
-            mode=attempt_mode,
-            send_callable=lambda: message.reply_text(
-                sent_text, parse_mode=None, reply_to_message_id=message.message_id
-            ),
-            expected_chunks=total_chunks,
+            session, action="send", text=sent_text, mode=attempt_mode, expected_chunks=total_chunks,
+            send_callable=lambda: message.reply_text(sent_text, parse_mode=None, reply_to_message_id=message.message_id),
         )
     if reject_reason:
         return reject_reason
-    reply_id = getattr(sent, "message_id", None)
-    if reply_id is None:
+    if (reply_id := getattr(sent, "message_id", None)) is None:
         await session.storage.run(session.mark_uncertain, "missing_reply_id")
         return "missing_reply_id"
     reply_ids.append(reply_id)
@@ -2039,90 +1227,62 @@ async def _send_and_record_chunk(
     return ""
 
 
-def _channel_delivery_chunks(
-    text: str, parse_mode: str | None, mode: str
-) -> tuple[list[str], str | None, str]:
-    chunks, chunk_mode = prepare_telegram_chunks(text, parse_mode, allow_html_split=True)
-    if len(chunks) > 1:
-        suffix = LONG_HTML_OUTPUT_MODE_SUFFIX if chunk_mode == "HTML" else LONG_OUTPUT_MODE_SUFFIX
-        mode = f"{mode}-{suffix}"
-    return chunks, chunk_mode, mode
-
-
-async def _edit_reply_chunks(
-    session: _DeliverySession, existing_reply_ids: tuple[int, ...], chunks: list[str],
-    *, parse_mode: str | None, mode: str,
-) -> str:
+async def _edit_reply_chunks(session: _DeliverySession, existing_reply_ids: tuple[int, ...], chunks: list[str], *, parse_mode: str | None, mode: str) -> str:
     chat_id, reply_index, message = session.chat_id, session.reply_index, session.message
     if chat_id is None or not existing_reply_ids:
         return "edit_target_unavailable"
-    remembered_reply_ids: list[int] = []
-    stale_extra_ids: list[int] = []
-    remaining_reply_ids = list(existing_reply_ids)
+    remembered: list[int] = []
+    stale_extra: list[int] = []
+    remaining = list(existing_reply_ids)
     for chunk_index, chunk in enumerate(chunks):
-        while remaining_reply_ids:
-            reply_message_id = remaining_reply_ids.pop(0)
-            reject_reason, edit_result = await _edit_existing_reply(
-                session, reply_message_id, chunk, parse_mode=parse_mode, mode=mode, expected_chunks=len(chunks),
-            )
-            if reject_reason:
-                return reject_reason
-            if edit_result == "applied":
-                remembered_reply_ids.append(reply_message_id)
-                break
-            if edit_result == "uneditable" and remembered_reply_ids:
-                stale_extra_ids.extend(
-                    await _delete_reply_chunks(
-                        session.context, message=message, chat_id=chat_id,
-                        reply_message_ids=(reply_message_id,), delivery_session=session,
-                    )
+        while remaining:
+            rid = remaining.pop(0)
+            try:
+                reject_reason, _ = await _send_guarded(
+                    session, action="edit", text=chunk, mode=mode, expected_chunks=len(chunks),
+                    send_callable=lambda r=rid: session.context.bot.edit_message_text(text=chunk, chat_id=chat_id, message_id=r, parse_mode=parse_mode),
                 )
+                if reject_reason:
+                    return reject_reason
+                _log_emit(session.chat_type, message, rid, mode, edited=True, text=chunk)
+                edit_result = "applied"
+            except BadRequest as exc:
+                lowered = str(exc).lower()
+                if "not modified" in lowered:
+                    LOGGER.info("channel edit no-op (unchanged translation) incoming_message=%s reply_message=%s", redact_id(message.message_id), redact_id(rid))
+                    edit_result = "applied"
+                elif parse_mode is not None:
+                    raise
+                else:
+                    edit_result = "gone" if "not found" in lowered else "uneditable"
+                    LOGGER.info("channel edit skipped: reply %s incoming_message=%s reply_message=%s", "already gone" if edit_result == "gone" else "not updatable", redact_id(message.message_id), redact_id(rid))
+            if edit_result == "applied":
+                remembered.append(rid)
+                break
+            if edit_result == "uneditable" and remembered:
+                stale_extra.extend(await _delete_reply_chunks(session.context, message=message, chat_id=chat_id, reply_message_ids=(rid,), delivery_session=session))
                 continue
-            if remembered_reply_ids:
+            if remembered:
                 continue
-            await _prune_untracked_target(session, reply_message_id, remaining_reply_ids, edit_result)
+            failed = await _delete_reply_chunks(session.context, message=message, chat_id=chat_id, reply_message_ids=tuple(remaining) if edit_result == "gone" else (rid, *remaining), delivery_session=session)
+            await reply_index.queue.run(reply_index.remember_many, chat_id, message.message_id, failed) if failed else await reply_index.queue.run(reply_index.forget, chat_id, message.message_id)
             return "edit_target_unavailable"
         else:
-            reject = await _send_and_record_chunk(
-                session, remembered_reply_ids, chunk, chunk_index=chunk_index, total_chunks=len(chunks),
-                parse_mode=parse_mode, mode=mode, allow_html_fallback=False,
-            )
-            if reject:
+            if reject := await _send_and_record_chunk(session, remembered, chunk, chunk_index=chunk_index, total_chunks=len(chunks), parse_mode=parse_mode, mode=mode, allow_html_fallback=False):
                 return reject
-    if remaining_reply_ids:
-        stale_extra_ids.extend(
-            await _delete_reply_chunks(
-                session.context, message=message, chat_id=chat_id,
-                reply_message_ids=tuple(remaining_reply_ids), delivery_session=session,
-            )
-        )
-    if remembered_reply_ids or stale_extra_ids:
-        await session.storage.run(session.record_chunks, tuple(remembered_reply_ids + stale_extra_ids), len(chunks), complete=True)
+    if remaining:
+        stale_extra.extend(await _delete_reply_chunks(session.context, message=message, chat_id=chat_id, reply_message_ids=tuple(remaining), delivery_session=session))
+    if remembered or stale_extra:
+        await session.storage.run(session.record_chunks, tuple(remembered + stale_extra), len(chunks), complete=True)
     else:
         await reply_index.queue.run(reply_index.forget, chat_id, message.message_id)
-    return "stale_chunks_retained" if stale_extra_ids else "success"
-
-
-async def _prune_untracked_target(
-    session: _DeliverySession, reply_message_id: int, remaining_reply_ids: list[int], edit_result: str,
-) -> None:
-    assert session.chat_id is not None
-    prune_ids = tuple(remaining_reply_ids) if edit_result == "gone" else (reply_message_id, *remaining_reply_ids)
-    failed = await _delete_reply_chunks(
-        session.context, message=session.message, chat_id=session.chat_id,
-        reply_message_ids=prune_ids, delivery_session=session,
-    )
-    if failed:
-        await session.reply_index.queue.run(session.reply_index.remember_many, session.chat_id, session.message.message_id, failed)
-    else:
-        await session.reply_index.queue.run(session.reply_index.forget, session.chat_id, session.message.message_id)
+    return "stale_chunks_retained" if stale_extra else "success"
 
 
 async def _delete_reply_chunks(
-    context: _ChannelContext, *, message, chat_id: int, reply_message_ids: tuple[int, ...],
-    delivery_session: _DeliverySession | None = None,
+    context: _ChannelContext, *, message, chat_id: int, reply_message_ids: tuple[int, ...], delivery_session: _DeliverySession | None = None,
 ) -> tuple[int, ...]:
-    owned_session = delivery_session is None
+    owned = delivery_session is None
     session = _ensure_delivery_session(
         context, delivery_session, reply_index=context.application.bot_data[CHANNEL_REPLY_INDEX_KEY],
         message=message, chat_id=chat_id, chat_type="supergroup", is_edit=True,
@@ -2137,162 +1297,56 @@ async def _delete_reply_chunks(
                 )
             except BadRequest as exc:
                 if "not found" in str(exc).lower():
-                    _log_delete(message, reply_id, "already gone")
+                    LOGGER.info("channel edit extra chunk delete already gone incoming_message=%s reply_message=%s", redact_id(message.message_id), redact_id(reply_id))
                     continue
                 failed_ids.append(reply_id)
-                _log_delete(message, reply_id, "skipped")
+                LOGGER.info("channel edit extra chunk delete skipped incoming_message=%s reply_message=%s", redact_id(message.message_id), redact_id(reply_id))
             except RetryAfter:
                 failed_ids.append(reply_id)
-                _log_delete(message, reply_id, "rate-limited")
+                LOGGER.info("channel edit extra chunk delete rate-limited incoming_message=%s reply_message=%s", redact_id(message.message_id), redact_id(reply_id))
             except (TimedOut, TelegramError) as exc:
                 failed_ids.append(reply_id)
                 error_type = safe_error_type(exc)
                 await session.storage.run(session.mark_uncertain, error_type)
-                _log_delete(message, reply_id, "uncertain", error_type=error_type)
+                LOGGER.warning("channel edit extra chunk delete uncertain incoming_message=%s reply_message=%s error_type=%s", redact_id(message.message_id), redact_id(reply_id), error_type)
             else:
                 if reject_reason:
                     failed_ids.extend(reply_message_ids[index:])
                     break
     finally:
-        if owned_session:
+        if owned:
             await session.storage.run(session.finish_clean)
     return tuple(failed_ids)
 
 
-def _log_delete(message, reply_message_id, outcome: str, *, error_type=None) -> None:
-    log = LOGGER.warning if error_type else LOGGER.info
-    log(
-        "channel edit extra chunk delete %s incoming_message=%s reply_message=%s" + (" error_type=%s" if error_type else ""),
-        outcome, redact_id(message.message_id), redact_id(reply_message_id), *([error_type] if error_type else []),
-    )
-
-
-async def _edit_existing_reply(
-    session: _DeliverySession, existing_reply_id: int, text: str,
-    *, parse_mode: str | None, mode: str, expected_chunks: int | None = None,
-) -> tuple[str, Literal["applied", "gone", "uneditable"]]:
-    """Edit one tracked reply in place, returning (reject_reason, edit_status)."""
-    message = session.message
-
-    def log_edit(outcome: str) -> None:
-        LOGGER.info("channel edit %s incoming_message=%s reply_message=%s",
-                    outcome, redact_id(message.message_id), redact_id(existing_reply_id))
-
-    try:
-        reject_reason, _ = await _send_guarded(
-            session, action="edit", text=text, mode=mode, expected_chunks=expected_chunks,
-            send_callable=lambda: session.context.bot.edit_message_text(
-                text=text, chat_id=session.chat_id, message_id=existing_reply_id, parse_mode=parse_mode,
-            ),
-        )
-        if reject_reason:
-            return reject_reason, "applied"
-    except BadRequest as exc:
-        lowered = str(exc).lower()
-        if "not modified" in lowered:
-            log_edit("no-op (unchanged translation)")
-            return "", "applied"
-        if parse_mode is not None:
-            raise
-        if "not found" in lowered:
-            log_edit("skipped: reply already gone")
-            return "", "gone"
-        log_edit("skipped: reply not updatable")
-        return "", "uneditable"
-    _log_emit(session.chat_type, message, existing_reply_id, mode, edited=True, text=text)
-    return "", "applied"
-
-
-def _log_emit(
-    chat_type: str,
-    message,
-    reply_message_id,
-    mode: str,
-    *,
-    edited: bool,
-    text: str,
-) -> None:
+def _log_emit(chat_type: str, message, reply_message_id, mode: str, *, edited: bool, text: str) -> None:
     LOGGER.info(
-        "bot_reply chat_type=%s incoming_message=%s reply_message=%s "
-        "reply_to_message=%s mode=%s edited=%s text_len=%s",
-        chat_type,
-        redact_id(message.message_id),
-        redact_id(reply_message_id),
-        redact_id(message.message_id),
-        mode,
-        edited,
-        safe_text_len(text),
-    )
-
-
-def _replay_update(
-    *, message, chat_id: int, chat_type: str, update_id
-) -> SimpleNamespace:
-    """Build the minimal Update envelope used when replaying a stored post."""
-    return SimpleNamespace(
-        update_id=update_id,
-        effective_message=message,
-        effective_chat=SimpleNamespace(id=chat_id, type=chat_type),
-        effective_user=None,
+        "bot_reply chat_type=%s incoming_message=%s reply_message=%s reply_to_message=%s mode=%s edited=%s text_len=%s",
+        chat_type, redact_id(message.message_id), redact_id(reply_message_id), redact_id(message.message_id),
+        mode, edited, safe_text_len(text),
     )
 
 
 class _QueuedChannelMessage:
-    """Minimal message proxy for replaying a queued channel task via Bot API."""
-
     def __init__(self, bot, task: ChannelTask) -> None:
-        self._bot = bot
-        self._chat_id = task.chat_id
-        self.message_id = task.message_id
-        self.text = task.plain
-        self.caption = None
-        self.text_html = task.html
-        self.caption_html = None
-        self.date = (
-            datetime.fromtimestamp(task.message_date_ts, tz=timezone.utc)
-            if task.message_date_ts is not None
-            else None
-        )
-        self.edit_date = (
-            datetime.now(timezone.utc) if task.is_edit else None
-        )
+        self._bot, self._chat_id, self.message_id = bot, task.chat_id, task.message_id
+        self.text, self.caption, self.text_html, self.caption_html = task.plain, None, task.html, None
+        self.date = datetime.fromtimestamp(task.message_date_ts, tz=timezone.utc) if task.message_date_ts is not None else None
+        self.edit_date = datetime.now(timezone.utc) if task.is_edit else None
 
     async def reply_text(self, text: str, **kwargs):
-        return await self._bot.send_message(
-            chat_id=self._chat_id,
-            text=text,
-            **kwargs,
-        )
+        return await self._bot.send_message(chat_id=self._chat_id, text=text, **kwargs)
 
 
-async def resend_unknown_channel_post(
-    context: _ChannelContext,
-    *,
-    chat_id: int,
-    chat_type: str,
-    target_message,
-) -> ChannelPostOutcome:
-    """Admin-explicit resend for a post currently tracked as DELIVERY_UNKNOWN."""
-    update = _replay_update(
-        message=target_message, chat_id=chat_id, chat_type=chat_type, update_id=None
-    )
-    resend_ctx = SimpleNamespace(
-        args=[],
-        bot=context.bot,
-        application=context.application,
-        _explicit_unknown_resend=True,
-    )
-    return await _handle_channel_post(update, resend_ctx)
+async def resend_unknown_channel_post(context: _ChannelContext, *, chat_id: int, chat_type: str, target_message) -> ChannelPostOutcome:
+    update = SimpleNamespace(update_id=None, effective_message=target_message, effective_chat=SimpleNamespace(id=chat_id, type=chat_type), effective_user=None)
+    return await _handle_channel_post(update, SimpleNamespace(args=[], bot=context.bot, application=context.application, _explicit_unknown_resend=True))
 
 
-async def execute_queued_channel_task(
-    application, task: ChannelTask
-) -> TaskExecutionOutcome:
-    """Replay one queued channel translation task using explicit per-post outcome."""
+async def execute_queued_channel_task(application, task: ChannelTask) -> TaskExecutionOutcome:
     config: BotConfig = application.bot_data[CONFIG_KEY]
     settings: ChatSettings = application.bot_data[CHAT_SETTINGS_KEY]
-    queue = application.bot_data.get(CHANNEL_QUEUE_KEY)
-    clock = getattr(queue, "_clock", time.time)
+    clock = getattr(application.bot_data.get(CHANNEL_QUEUE_KEY), "_clock", time.time)
     if clock() >= task.expires_at:
         return TaskExecutionOutcome("expired", "queue_ttl_expired")
     if not await settings.allowed(task.chat_id):
@@ -2300,32 +1354,14 @@ async def execute_queued_channel_task(
     message = _QueuedChannelMessage(application.bot, task)
     if not _message_is_fresh(message, config.channel_max_age_seconds):
         return TaskExecutionOutcome("expired", "stale")
-    update = _replay_update(
-        message=message,
-        chat_id=task.chat_id,
-        chat_type=task.chat_type,
-        update_id=task.update_id,
-    )
+    update = SimpleNamespace(update_id=task.update_id, effective_message=message, effective_chat=SimpleNamespace(id=task.chat_id, type=task.chat_type), effective_user=None)
     context = SimpleNamespace(
-        args=[],
-        bot=application.bot,
-        application=application,
-        _from_channel_queue=True,
-        _queue_task=task,
-        _queue_lease_id=task.lease_id,
-        _queue_expires_at=task.expires_at,
-        _queue_clock=clock,
+        args=[], bot=application.bot, application=application, _from_channel_queue=True,
+        _queue_task=task, _queue_lease_id=task.lease_id, _queue_expires_at=task.expires_at, _queue_clock=clock,
     )
     outcome = await _handle_channel_post(update, context)
     if outcome.kind == "uncertain_delivery":
-        # Never swallow TimedOut/unknown delivery as completed and never blind-resend.
-        return TaskExecutionOutcome(
-            "delivery_unknown", outcome.reason or "delivery_uncertain"
-        )
+        return TaskExecutionOutcome("delivery_unknown", outcome.reason or "delivery_uncertain")
     if outcome.kind == "permanent_skip":
         return TaskExecutionOutcome("failed", outcome.reason or "permanent_skip")
-    return TaskExecutionOutcome(
-        _TASK_STATE_BY_OUTCOME[outcome.kind],
-        outcome.reason,
-        max(outcome.retry_after_seconds, application.bot_data[CORE_BACKEND_KEY].retry_after_seconds()),
-    )
+    return TaskExecutionOutcome(_TASK_STATE_BY_OUTCOME[outcome.kind], outcome.reason, max(outcome.retry_after_seconds, application.bot_data[CORE_BACKEND_KEY].retry_after_seconds()))

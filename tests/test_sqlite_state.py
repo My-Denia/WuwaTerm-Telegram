@@ -54,7 +54,8 @@ def test_failed_commit_keeps_delivery_gate_and_previous_chunks(seeded_db):
         message_date_ts=NOW, lease_id=task.lease_id, expected_chunks=3,
     ).ok
     queue.write_state(lambda db: db.execute(
-        "CREATE TRIGGER abort_settle BEFORE DELETE ON delivery_records "
+        "CREATE TRIGGER abort_settle BEFORE UPDATE ON channel_posts "
+        "WHEN OLD.delivery_state='delivering' AND NEW.delivery_state IS NULL "
         "BEGIN SELECT RAISE(ABORT, 'injected'); END"
     ))
     with pytest.raises(OSError):
@@ -105,7 +106,7 @@ def test_v1_schema_database_fails_closed_without_modifying_file(tmp_path):
         assert path.read_bytes() == before
         assert queue.reset_corrupt_persistence(backup=True) == (True, "reset")
         assert queue.is_persistence_corrupt() is False
-        assert queue.read_state("PRAGMA user_version")[0][0] == 2
+        assert queue.read_state("PRAGMA user_version")[0][0] == 3
 
 
 @pytest.mark.parametrize("sidecar_name,payload", [
@@ -147,24 +148,24 @@ def test_reply_index_trim_throttled_and_enforces_hard_cap(tmp_path):
         statements: list[str] = []
         queue._conn.set_trace_callback(statements.append)
 
-        # Ordinary writes below cap and within 60s / 64 writes skip _trim DELETEs.
+        # Ordinary writes below cap and within 60s / 64 writes skip _trim sweeps.
         for mid in range(1, 11):
             index.remember(-12, mid, 1000 + mid, now=now[0])
         assert not any("OFFSET ?" in s or "OFFSET 100" in s for s in statements)
-        assert not any(s.startswith("DELETE FROM reply_index") for s in statements)
+        assert not any(s.startswith("DELETE FROM main.channel_posts") for s in statements)
 
         # Advancing >= 60s triggers a throttled trim.
         now[0] += 61.0
         index.remember(-12, 11, 1011, now=now[0])
-        assert any(s.startswith("DELETE FROM reply_index") for s in statements)
+        assert any(s.startswith("DELETE FROM main.channel_posts") for s in statements)
 
         # Reaching 64 writes within the same second also triggers a trim.
         statements.clear()
         for mid in range(12, 75):
             index.remember(-12, mid, 1000 + mid, now=now[0])
-        assert not any(s.startswith("DELETE FROM reply_index") for s in statements)
+        assert not any(s.startswith("DELETE FROM main.channel_posts") for s in statements)
         index.remember(-12, 75, 1075, now=now[0])
-        assert any(s.startswith("DELETE FROM reply_index") for s in statements)
+        assert any(s.startswith("DELETE FROM main.channel_posts") for s in statements)
 
         # Hard capacity cap is still enforced immediately on overflow.
         small = ChannelReplyIndex(ttl_seconds=3600.0, queue=queue, clock=lambda: now[0], max_entries=2)
@@ -360,4 +361,108 @@ def test_reply_capacity_tracks_external_commits(tmp_path, observed):
                 index.remember_observed_without_reply(-12, mid)
             else:
                 index.remember(-12, mid, 100 + mid)
-        assert [row[0] for row in a.read_state("SELECT message_id FROM reply_index ORDER BY message_id")] == [2, 3]
+        assert [row[0] for row in a.read_state("SELECT message_id FROM main.channel_posts WHERE reply_expires_at IS NOT NULL ORDER BY message_id")] == [2, 3]
+
+
+def test_v2_schema_migrates_losslessly_and_idempotently_to_v3(tmp_path):
+    from wuwaterm_telegram.channel_queue import _V2_SCHEMA_SQL
+
+    path = tmp_path / "channel_queue.db"
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript(_V2_SCHEMA_SQL)
+        db.execute("PRAGMA user_version=2")
+        db.execute("INSERT INTO chat_settings VALUES (-12, 1, 1)")
+        db.execute(
+            "INSERT INTO queue_meta VALUES ('diagnostics', ?)",
+            (json.dumps({"last_channel_update": "2026-12-13T18:00:00+00:00", "missed_posts": [MISSED_POST]}),),
+        )
+        # Complete reply, partial reply, and observed-without-reply sentinel.
+        db.execute("INSERT INTO reply_index VALUES (-12, 100, ?, '[9001]', NULL)", (NOW + 3600,))
+        db.execute("INSERT INTO reply_index VALUES (-12, 101, ?, '[9002]', 2)", (NOW + 3600,))
+        db.execute("INSERT INTO reply_index VALUES (-12, 102, ?, NULL, NULL)", (NOW + 3600,))
+        # Active pending task + active translating task with newer buffered supersede + delivering task.
+        db.execute(
+            "INSERT INTO queue_tasks VALUES (-12, 200, 'active', 't-200', 'supergroup', 'PENDING_V2_BODY', '<b>PENDING_V2_BODY</b>', "
+            "0, 20, ?, 4096, 'pending', 1, ?, ?, ?, ?, 'timeout', NULL)",
+            (NOW, NOW, NOW, NOW + 10, NOW + 3600),
+        )
+        db.execute(
+            "INSERT INTO queue_tasks VALUES (-12, 201, 'active', 't-201a', 'supergroup', 'OLD_V2_BODY', NULL, "
+            "0, 21, ?, 4096, 'translating', 1, ?, ?, ?, ?, 'timeout', 7)",
+            (NOW, NOW, NOW, NOW, NOW + 3600),
+        )
+        db.execute(
+            "INSERT INTO queue_tasks VALUES (-12, 201, 'supersede', 't-201b', 'supergroup', 'NEWER_V2_EDIT', NULL, "
+            "1, 22, ?, 4096, 'pending', 0, ?, ?, ?, ?, 'edit', NULL)",
+            (NOW, NOW + 1, NOW + 1, NOW + 1, NOW + 3600),
+        )
+        # Existing delivery_unknown (overlapping an existing reply mapping) and an in-flight delivering record.
+        db.execute("INSERT INTO reply_index VALUES (-12, 300, ?, '[9300]', NULL)", (NOW + 3600,))
+        db.execute(
+            "INSERT INTO delivery_records VALUES (-12, 300, 'delivery_unknown', 1, 30, ?, ?, ?, ?, 'TimedOut', 2, NULL, 'direct', 'supergroup', 4096)",
+            (NOW, NOW, NOW, NOW + 3600),
+        )
+        db.execute(
+            "INSERT INTO delivery_records VALUES (-12, 301, 'delivering', 0, 31, ?, ?, ?, ?, 'delivering', 1, 9, 'queue', 'supergroup', 4096)",
+            (NOW, NOW, NOW, NOW + 3600),
+        )
+        db.execute(
+            "INSERT INTO queue_tasks VALUES (-12, 301, 'active', 't-301', 'supergroup', '', NULL, "
+            "0, 31, ?, 4096, 'delivering', 1, ?, ?, ?, ?, 'timeout', 9)",
+            (NOW, NOW, NOW, NOW, NOW + 3600),
+        )
+        db.commit()
+    if os.name == "posix":
+        os.chmod(path, 0o600)
+
+    # First open migrates v2 -> v3 atomically and runs crash recovery.
+    with closing(ChannelTaskQueue(storage_path=path, post_max_age_seconds=86400.0, clock=lambda: NOW + 5)) as queue:
+        assert not queue.is_persistence_corrupt()
+        assert queue.read_state("PRAGMA user_version")[0][0] == 3
+        tables = {r[0] for r in queue.read_state("SELECT name FROM sqlite_schema WHERE type='table'")}
+        assert tables == {"channel_posts", "queue_meta", "chat_settings"}
+        settings = ChatSettings(queue)
+        assert settings.is_allowed(-12) and settings.is_public(-12)
+        index = ChannelReplyIndex(queue=queue, clock=lambda: NOW + 5)
+        assert index.get_many(-12, 100) == (9001,)
+        assert index.get_many(-12, 101) == (9002,) and index.is_partial_delivery(-12, 101)
+        assert index.was_observed_without_reply(-12, 102)
+        assert index.last_channel_update == "2026-12-13T18:00:00+00:00"
+        assert index.missed_posts() == [MISSED_POST]
+        t200 = queue.get(-12, 200)
+        assert t200 is not None and t200.plain == "PENDING_V2_BODY" and t200.html == "<b>PENDING_V2_BODY</b>"
+        t201 = queue.get(-12, 201)
+        assert t201 is not None and t201.plain == "NEWER_V2_EDIT" and t201.is_edit and t201.update_id == 22
+        u300 = queue.get_delivery_unknown(-12, 300)
+        assert u300 is not None and u300.reason == "TimedOut" and u300.is_edit and u300.expected_chunks == 2
+        assert index.get_many(-12, 300) == (9300,)
+        u301 = queue.get_delivery_unknown(-12, 301)
+        assert u301 is not None and u301.reason == "crash_during_delivery"
+        assert queue.get(-12, 301) is None
+
+    # Old dropped queue_tasks body (OLD_V2_BODY) is zeroed by secure_delete=ON.
+    assert b"OLD_V2_BODY" not in path.read_bytes()
+
+    # Reopening is idempotent and preserves all migrated records.
+    with closing(ChannelTaskQueue(storage_path=path, post_max_age_seconds=86400.0, clock=lambda: NOW + 6)) as reopened:
+        assert not reopened.is_persistence_corrupt()
+        assert reopened.read_state("PRAGMA user_version")[0][0] == 3
+        assert reopened.get(-12, 200).plain == "PENDING_V2_BODY"
+        assert reopened.get(-12, 201).plain == "NEWER_V2_EDIT"
+        assert reopened.has_delivery_unknown(-12, 300) and reopened.has_delivery_unknown(-12, 301)
+        assert ChannelReplyIndex(queue=reopened, clock=lambda: NOW + 6).get_many(-12, 100) == (9001,)
+
+
+def test_malformed_v2_schema_fails_closed_without_modifying_file(tmp_path):
+    path = tmp_path / "channel_queue.db"
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA user_version=2")
+        db.execute("CREATE TABLE queue_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT")
+        db.commit()
+    if os.name == "posix":
+        os.chmod(path, 0o600)
+    before = path.read_bytes()
+    with closing(ChannelTaskQueue(storage_path=path, clock=lambda: NOW)) as queue:
+        assert queue.is_persistence_corrupt() is True
+        assert queue.persistence_error() == "persistence_invalid_schema"
+        assert path.read_bytes() == before

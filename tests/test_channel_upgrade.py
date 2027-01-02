@@ -1502,11 +1502,9 @@ def test_t2_five_stage_state_enum_and_write_ahead_delivering_schema(tmp_path):
     assert leased.state == ChannelTaskState.DELIVERING
 
     with sqlite3.connect(storage) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
-        task_rows = conn.execute("SELECT state, plain, html FROM queue_tasks").fetchall()
-        assert task_rows == [("delivering", "", None)]
-        del_rows = conn.execute("SELECT state FROM delivery_records").fetchall()
-        assert del_rows == [("delivering",)]
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        rows = conn.execute("SELECT task_state, task_plain, task_html, delivery_state FROM channel_posts").fetchall()
+        assert rows == [("delivering", None, None, "delivering")]
     assert secret.encode("utf-8") not in _queue_disk_bytes(storage)
 
 
@@ -1841,14 +1839,21 @@ def test_t2_unknown_cap_retention_no_eviction_and_status_reporting(
     assert rec1.expires_at == pytest.approx(now[0] - 1000.0 + 86400.0)
     assert rec2.expires_at == pytest.approx(now[0] + 86400.0)
 
-    # delivery_records schema has no body columns at all.
+    # Delivery unknown rows store no body columns and delivery_meta carries no body fields.
+    import json
     import sqlite3
 
     assert queue.storage_path is not None
     with sqlite3.connect(queue.storage_path) as conn:
-        cols = {row[1] for row in conn.execute("PRAGMA table_info(delivery_records)").fetchall()}
-    assert "plain" not in cols
-    assert "html" not in cols
+        rows = conn.execute(
+            "SELECT task_plain, task_html, supersede_json, delivery_meta FROM channel_posts "
+            "WHERE delivery_state='delivery_unknown'"
+        ).fetchall()
+    assert len(rows) == 2
+    for plain_val, html_val, sup_val, meta_raw in rows:
+        assert plain_val is None and html_val is None and sup_val is None
+        meta = json.loads(meta_raw)
+        assert "plain" not in meta and "html" not in meta
 
     # Cap reached (2/2): new enqueue is rejected, valid unknown records are NEVER evicted.
     rejected = queue.enqueue(
@@ -2773,11 +2778,11 @@ def test_t2_edit_buffered_during_delivery_is_blocked_or_promoted_after_restart(t
     )
 
     with sqlite3.connect(queue_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
-        assert [r[0] for r in conn.execute("SELECT message_id FROM delivery_records").fetchall()] == [6710]
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert [r[0] for r in conn.execute("SELECT message_id FROM channel_posts WHERE delivery_state IS NOT NULL").fetchall()] == [6710]
         assert sorted(
             r[0]
-            for r in conn.execute("SELECT message_id FROM queue_tasks WHERE slot='supersede'").fetchall()
+            for r in conn.execute("SELECT message_id FROM channel_posts WHERE supersede_json IS NOT NULL").fetchall()
         ) == [6710, 6711]
 
     original_db_bytes = queue_path.read_bytes()
@@ -3331,7 +3336,7 @@ def test_sqlite_queue_mark_unknown_write_failure_still_blocks_resend_and_flushes
             ).reason
             == "delivery_unknown_blocked"
         )
-        assert queue._conn.execute("SELECT state FROM delivery_records").fetchone()[0] == "delivery_unknown"
+        assert queue._conn.execute("SELECT delivery_state FROM channel_posts WHERE delivery_state IS NOT NULL").fetchone()[0] == "delivery_unknown"
     finally:
         queue.close()
 
