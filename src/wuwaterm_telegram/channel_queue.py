@@ -443,6 +443,7 @@ class ChannelTaskQueue:
         self._stop_requested = self._stopped = False
         self._stop_lock = asyncio.Lock()
         self._db_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="channel-sqlite") if self.storage_path else None
+        self._read_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="channel-sqlite-read") if self.storage_path else None
         self._conn_lock = threading.RLock()
         self._dispatch = threading.local()
         self._open_and_recover()
@@ -471,10 +472,16 @@ class ChannelTaskQueue:
         return result
 
     async def run_read(self, fn: Callable[..., _T], /, *args, **kwargs) -> _T:
-        """Run a read-only DB call off the single write queue, serialized only against the active transaction."""
-        if self._db_worker is None:
+        """Run a read-only DB call off the write queue on a dedicated single reader thread."""
+        if (worker := self._read_worker) is None:
             return fn(*args, **kwargs)
-        return await asyncio.to_thread(self._run_on_conn, asyncio.get_running_loop(), fn, args, kwargs)
+        loop = asyncio.get_running_loop()
+        try:
+            return await loop.run_in_executor(worker, self._run_on_conn, loop, fn, args, kwargs)
+        except RuntimeError:
+            if self._read_worker is None or self._conn is None:
+                return fn(*args, **kwargs)
+            raise
 
     def _usable(self) -> sqlite3.Connection | None:
         return None if self._load_error is not None else self._conn
@@ -495,9 +502,13 @@ class ChannelTaskQueue:
         return self._load_error is not None and self.storage_path is not None
 
     def close(self) -> None:
-        if (worker := self._db_worker) is not None:
-            worker.shutdown(wait=not hasattr(self._dispatch, "loop"))
-            self._db_worker = None
+        wait = not hasattr(self._dispatch, "loop")
+        db_worker, read_worker = self._db_worker, self._read_worker
+        self._db_worker = self._read_worker = None
+        if db_worker is not None:
+            db_worker.shutdown(wait=wait)
+        if read_worker is not None:
+            read_worker.shutdown(wait=wait)
         with self._conn_lock:
             self._close_conn_only()
             for task in self._live_tasks.values():

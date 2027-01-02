@@ -733,3 +733,97 @@ def test_run_read_sees_temp_table_when_persist_tasks_false_and_handles_concurren
             queue.close()
 
     asyncio.run(exercise())
+
+
+def test_run_read_burst_does_not_starve_default_executor(tmp_path):
+    import threading
+    import time
+
+    async def exercise() -> None:
+        path = tmp_path / "channel_queue.db"
+        queue = ChannelTaskQueue(storage_path=path, persist_tasks=True, clock=lambda: NOW)
+        settings = ChatSettings(queue)
+        try:
+            assert await settings.change(-12, "allowed", True)
+            loop = asyncio.get_running_loop()
+            write_entered = asyncio.Event()
+            release_write = threading.Event()
+
+            def slow_write() -> None:
+                loop.call_soon_threadsafe(write_entered.set)
+                assert release_write.wait(5)
+
+            write_task = asyncio.create_task(queue.run(slow_write))
+            await asyncio.wait_for(write_entered.wait(), 3)
+
+            # Submit 50 concurrent reads while the active write holds _conn_lock for ~150ms.
+            read_tasks = [asyncio.create_task(settings.allowed(-12)) for _ in range(50)]
+            await asyncio.sleep(0.02)
+
+            # Default executor (asyncio.to_thread / DNS) must stay completely unblocked.
+            t0 = time.perf_counter()
+            assert await asyncio.wait_for(asyncio.to_thread(lambda: 1), timeout=0.1) == 1
+            assert time.perf_counter() - t0 < 0.08
+
+            await asyncio.sleep(0.13)
+            release_write.set()
+            await write_task
+            assert all(await asyncio.gather(*read_tasks))
+        finally:
+            queue.close()
+
+    asyncio.run(exercise())
+
+
+def test_run_read_completes_ahead_of_queued_writes(tmp_path):
+    import threading
+    import time
+
+    async def exercise() -> None:
+        path = tmp_path / "channel_queue.db"
+        queue = ChannelTaskQueue(storage_path=path, persist_tasks=True, clock=lambda: NOW)
+        settings = ChatSettings(queue)
+        try:
+            assert await settings.change(-12, "allowed", True)
+            loop = asyncio.get_running_loop()
+            first_started = asyncio.Event()
+            release_first = threading.Event()
+            order: list[str] = []
+            threads: dict[str, int] = {}
+
+            def first_write() -> None:
+                threads["write"] = threading.get_ident()
+                loop.call_soon_threadsafe(first_started.set)
+                assert release_first.wait(5)
+                order.append("w1")
+
+            def queued_write(name: str) -> None:
+                time.sleep(0.04)
+                order.append(name)
+
+            def tracked_read() -> bool:
+                threads["read"] = threading.get_ident()
+                res = settings.is_allowed(-12)
+                order.append("read")
+                return res
+
+            w1 = asyncio.create_task(queue.run(first_write))
+            await asyncio.wait_for(first_started.wait(), 3)
+
+            # Queue 5 writes behind w1 on _db_worker, then submit a read via run_read.
+            queued = [asyncio.create_task(queue.run(queued_write, f"w{i}")) for i in range(2, 7)]
+            await asyncio.sleep(0.01)
+            read_task = asyncio.create_task(queue.run_read(tracked_read))
+            await asyncio.sleep(0.01)
+
+            release_first.set()
+            assert await asyncio.wait_for(read_task, timeout=0.15) is True
+            # At least the tail queued writes must still be pending when run_read completes.
+            assert not queued[-1].done()
+            await asyncio.gather(w1, *queued)
+            assert threads["read"] != threads["write"]
+            assert order.index("read") < order.index("w6")
+        finally:
+            queue.close()
+
+    asyncio.run(exercise())
