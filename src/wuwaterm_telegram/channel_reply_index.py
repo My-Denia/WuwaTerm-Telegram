@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass
 import json
 import logging
@@ -16,6 +17,7 @@ LOGGER = logging.getLogger(__name__)
 CHANNEL_REPLY_INDEX_MAX_ENTRIES = 1024
 _TRIM_INTERVAL_SECONDS = 60.0
 _TRIM_WRITE_THRESHOLD = 64
+_DIAGNOSTICS_FLUSH_INTERVAL_SECONDS = 5.0
 _UPSERT_REPLY_SQL = (
     "INSERT INTO main.channel_posts (chat_id, message_id, reply_ids, reply_expected_chunks, reply_expires_at) "
     "VALUES (?, ?, ?, ?, ?) ON CONFLICT(chat_id, message_id) DO UPDATE SET "
@@ -38,6 +40,7 @@ class _TrimSnapshot:
     version: int
     entries: int
     observed: int
+    live_edit_keys: set[tuple[int, int]] | None = None
 
 
 class ChannelReplyIndex:
@@ -46,6 +49,7 @@ class ChannelReplyIndex:
     def __init__(
         self, ttl_seconds: float = 300.0, queue: ChannelTaskQueue | None = None,
         clock: Callable[[], float] = time.time, *, max_entries: int = CHANNEL_REPLY_INDEX_MAX_ENTRIES,
+        diagnostics_flush_interval: float = _DIAGNOSTICS_FLUSH_INTERVAL_SECONDS,
     ):
         if max_entries < 1:
             raise ValueError("max_entries must be at least 1")
@@ -57,7 +61,13 @@ class ChannelReplyIndex:
         trail = json.loads(rows[0][0]) if rows else {}
         self._missed_posts: dict[object, dict] = {object(): r for r in trail.get("missed_posts", [])}
         self.last_channel_update: str | None = trail.get("last_channel_update")
+        self._diagnostics_flush_interval = max(0.0, float(diagnostics_flush_interval))
         self._diagnostics_dirty = False
+        self._diagnostics_pending_since: float | None = None
+        self._diagnostics_timer: asyncio.TimerHandle | None = None
+        self._diagnostics_timer_loop: asyncio.AbstractEventLoop | None = None
+        self._diagnostics_flush_task: asyncio.Task[None] | None = None
+        self._diagnostics_flush_lock = asyncio.Lock()
         self._in_flight: dict[tuple[int, int], asyncio.Event] = {}
         self._latest_edit_tokens: dict[tuple[int, int], tuple[int, float]] = {}
         self._edit_delivery_locks: dict[tuple[int, int], asyncio.Lock] = {}
@@ -71,6 +81,8 @@ class ChannelReplyIndex:
         if trimmed is not None:
             self._last_trim_at, self._writes_since_trim, self._snapshot = now, 0, trimmed
             self._approx_entries, self._approx_observed = trimmed.entries, trimmed.observed
+            if trimmed.live_edit_keys is not None:
+                self.queue.on_loop(self._retain_edits, trimmed.live_edit_keys)
             return
         self._writes_since_trim += 1
         if observed:
@@ -107,7 +119,6 @@ class ChannelReplyIndex:
 
             self.queue.write_state(save)
         self._after_write(ts, trimmed, observed=False)
-        self._prune_edit_state()
 
     def _row(self, chat_id: int, message_id: int, now: float | None) -> sqlite3.Row | None:
         rows = self.queue.read_state(
@@ -136,50 +147,114 @@ class ChannelReplyIndex:
             self.queue._gc_row(db, "main.channel_posts", chat_id, message_id)
 
         self.queue.write_state(_clear)
-        self._prune_edit_state()
+        if self._latest_edit_tokens or self._edit_delivery_locks:
+            self.queue.on_loop(self._drop_edit, (chat_id, message_id))
 
     def remember_observed_without_reply(self, chat_id: int, message_id: int, now: float | None = None) -> None:
         ts = self._clock() if now is None else now
-        if self._row(chat_id, message_id, ts):
-            return
         trimmed: _TrimSnapshot | None = None
 
-        def observe(db: sqlite3.Connection) -> None:
+        def observe(db: sqlite3.Connection) -> bool:
             nonlocal trimmed
-            if self.queue.has_unblocked_delivery_in_tx(db, chat_id, message_id, ts):
-                return
-            db.execute(
+            if self.queue._wt != "main.channel_posts" and self.queue.has_unblocked_delivery_in_tx(db, chat_id, message_id, ts):
+                return False
+            changed = db.execute(
                 "INSERT INTO main.channel_posts (chat_id, message_id, reply_ids, reply_expected_chunks, reply_expires_at) "
                 "VALUES (?, ?, NULL, NULL, ?) ON CONFLICT(chat_id, message_id) DO UPDATE SET "
                 "reply_ids=NULL, reply_expected_chunks=NULL, reply_expires_at=excluded.reply_expires_at "
                 "WHERE (reply_expires_at IS NULL OR reply_expires_at<=?) AND delivery_state IS NULL",
                 (chat_id, message_id, ts + self.ttl_seconds, ts),
-            )
-            if self._should_trim(db, ts, adding_observed=True):
+            ).rowcount > 0
+            if changed and self._should_trim(db, ts, adding_observed=True):
                 trimmed = self._trim(db, ts)
+            return changed
 
         try:
-            self.queue.write_state(observe)
+            changed = self.queue.write_state(observe)
         except OSError:
             LOGGER.warning("could not save channel observation")
             return
-        self._after_write(ts, trimmed, observed=True)
+        if changed:
+            self._after_write(ts, trimmed, observed=True)
 
     def was_observed_without_reply(self, chat_id: int, message_id: int, now: float | None = None) -> bool:
         return (row := self._row(chat_id, message_id, now)) is not None and row[0] is None
 
-    async def flush_diagnostics(self) -> None:
-        if not self._diagnostics_dirty:
+    def _cancel_diagnostics_timer(self) -> None:
+        if self._diagnostics_timer is not None:
+            self._diagnostics_timer.cancel()
+            self._diagnostics_timer = None
+            self._diagnostics_timer_loop = None
+
+    def _clear_diagnostics_flush_task(self, task: asyncio.Task[None]) -> None:
+        if self._diagnostics_flush_task is task:
+            self._diagnostics_flush_task = None
+        if not task.cancelled():
+            with suppress(Exception):
+                task.exception()
+
+    def _on_diagnostics_timer(self) -> None:
+        self._diagnostics_timer = None
+        self._diagnostics_timer_loop = None
+        if not self._diagnostics_dirty or self.queue._usable() is None:
             return
-        value = json.dumps({"last_channel_update": self.last_channel_update, "missed_posts": self.missed_posts()})
-        self._diagnostics_dirty = False
+        if self._diagnostics_flush_task is not None and not self._diagnostics_flush_task.done():
+            return
         try:
-            await self.queue.run(self.queue.write_state, lambda db: db.execute(
-                "INSERT OR REPLACE INTO queue_meta VALUES ('diagnostics', ?)", (value,)
-            ).rowcount)
-        except OSError:
-            self._diagnostics_dirty = True
-            LOGGER.warning("could not save channel diagnostics")
+            loop = asyncio.get_running_loop()
+            if loop.is_closed():
+                return
+            task = loop.create_task(self.flush_diagnostics())
+        except RuntimeError:
+            return
+        self._diagnostics_flush_task = task
+        task.add_done_callback(self._clear_diagnostics_flush_task)
+
+    async def _schedule_diagnostics_flush(self) -> None:
+        interval = self._diagnostics_flush_interval
+        if interval <= 0:
+            await self.flush_diagnostics()
+            return
+        now = self._clock()
+        if self._diagnostics_pending_since is None:
+            self._diagnostics_pending_since = now
+        elif (now - self._diagnostics_pending_since) >= interval:
+            await self.flush_diagnostics()
+            return
+        loop = asyncio.get_running_loop()
+        if self._diagnostics_timer is not None and (
+            self._diagnostics_timer_loop is not loop or self._diagnostics_timer_loop.is_closed()
+        ):
+            self._cancel_diagnostics_timer()
+        if self._diagnostics_timer is None and (self._diagnostics_flush_task is None or self._diagnostics_flush_task.done()):
+            remaining = max(0.01, interval - max(0.0, now - self._diagnostics_pending_since))
+            self._diagnostics_timer = loop.call_later(remaining, self._on_diagnostics_timer)
+            self._diagnostics_timer_loop = loop
+
+    async def flush_diagnostics(self) -> None:
+        self._cancel_diagnostics_timer()
+        task = self._diagnostics_flush_task
+        if task is not None and task is not asyncio.current_task():
+            if task.done():
+                self._diagnostics_flush_task = None
+            else:
+                with suppress(asyncio.CancelledError, Exception):
+                    await task
+        async with self._diagnostics_flush_lock:
+            while self._diagnostics_dirty:
+                if self.queue._usable() is None:
+                    return
+                value = json.dumps({"last_channel_update": self.last_channel_update, "missed_posts": self.missed_posts()})
+                self._diagnostics_dirty = False
+                self._diagnostics_pending_since = None
+                try:
+                    await self.queue.run(self.queue.write_state, lambda db, v=value: db.execute(
+                        "INSERT OR REPLACE INTO queue_meta VALUES ('diagnostics', ?)", (v,)
+                    ).rowcount)
+                except OSError:
+                    self._diagnostics_dirty = True
+                    LOGGER.warning("could not save channel diagnostics")
+                    return
 
     def note_channel_update(self, at: str) -> None:
         self.last_channel_update, self._diagnostics_dirty = at, True
@@ -195,12 +270,12 @@ class ChannelReplyIndex:
         while len(self._missed_posts) > MISSED_POSTS_MAX_ENTRIES:
             del self._missed_posts[next(iter(self._missed_posts))]
         self._diagnostics_dirty = True
-        await self.flush_diagnostics()
+        await self._schedule_diagnostics_flush()
 
     async def forget_missed_posts(self, *keys: object) -> None:
         if [self._missed_posts.pop(key) for key in keys if key in self._missed_posts]:
             self._diagnostics_dirty = True
-            await self.flush_diagnostics()
+            await self._schedule_diagnostics_flush()
 
     def _count(self, observed: bool, now: float | None) -> int:
         rows = self.queue.read_state(
@@ -233,12 +308,19 @@ class ChannelReplyIndex:
             )
         db.execute("DELETE FROM main.channel_posts WHERE reply_expires_at IS NULL AND delivery_state IS NULL AND task_state IS NULL AND supersede_expires_at IS NULL")
         counts = dict(db.execute("SELECT (reply_ids IS NULL), COUNT(*) FROM main.channel_posts WHERE reply_expires_at IS NOT NULL GROUP BY (reply_ids IS NULL)"))
-        return _TrimSnapshot(db, db.execute("PRAGMA data_version").fetchone()[0], counts.get(0, 0), counts.get(1, 0))
+        live_edit_keys: set[tuple[int, int]] | None = None
+        if self._latest_edit_tokens or self._edit_delivery_locks:
+            live_edit_keys = {
+                tuple(r)
+                for r in db.execute(
+                    "SELECT chat_id, message_id FROM main.channel_posts WHERE reply_expires_at IS NOT NULL AND reply_ids IS NOT NULL"
+                )
+            }
+        return _TrimSnapshot(db, db.execute("PRAGMA data_version").fetchone()[0], counts.get(0, 0), counts.get(1, 0), live_edit_keys)
 
     def prune(self, now: float | None = None) -> None:
         ts = self._clock() if now is None else now
         self._after_write(ts, self.queue.write_state(lambda db: self._trim(db, ts)), observed=False)
-        self._prune_edit_state()
 
     def begin_edit(self, chat_id: int, message_id: int, update_id: int | None = None) -> int:
         key, now = (chat_id, message_id), self._clock()
@@ -260,10 +342,10 @@ class ChannelReplyIndex:
     def edit_delivery_lock(self, chat_id: int, message_id: int) -> asyncio.Lock:
         return self._edit_delivery_locks.setdefault((chat_id, message_id), asyncio.Lock())
 
-    def _prune_edit_state(self) -> None:
-        if self._latest_edit_tokens or self._edit_delivery_locks:
-            live = {tuple(r) for r in self.queue.read_state("SELECT chat_id, message_id FROM main.channel_posts WHERE reply_ids IS NOT NULL")}
-            self.queue.on_loop(self._retain_edits, live)
+    def _drop_edit(self, key: tuple[int, int]) -> None:
+        self._latest_edit_tokens.pop(key, None)
+        if (lk := self._edit_delivery_locks.get(key)) is not None and not lk.locked():
+            self._edit_delivery_locks.pop(key, None)
 
     def _retain_edits(self, live_keys: set[tuple[int, int]]) -> None:
         self._latest_edit_tokens = {k: v for k, v in self._latest_edit_tokens.items() if k in live_keys}

@@ -247,11 +247,16 @@ def test_channel_timestamps_share_diagnostic_writes_and_flush_on_shutdown(tmp_pa
     for second in range(10):
         index.note_channel_update(f"2026-12-13T18:00:0{second}+00:00")
     assert statements.count("BEGIN IMMEDIATE") == 0
+    # Missed-post diagnostics are debounced rather than forcing an extra fsync per post.
     asyncio.run(index.note_missed_post(1, MISSED_POST))
+    assert statements.count("BEGIN IMMEDIATE") == 0
+    assert index.missed_posts() == [MISSED_POST]
+    asyncio.run(index.flush_diagnostics())
     assert statements.count("BEGIN IMMEDIATE") == 1
     trail = json.loads(queue.read_state("SELECT value FROM queue_meta WHERE key='diagnostics'")[0][0])
     assert trail == {"last_channel_update": index.last_channel_update, "missed_posts": [MISSED_POST]}
     asyncio.run(index.forget_missed_posts(1))
+    assert statements.count("BEGIN IMMEDIATE") == 1
     asyncio.run(index.flush_diagnostics())
     assert statements.count("BEGIN IMMEDIATE") == 2
     index.note_channel_update("2026-12-13T18:00:10+00:00")
@@ -270,6 +275,7 @@ def test_stop_does_not_detach_direct_reply_from_loop(tmp_path, monkeypatch):
     async def run(queue):
         index = ChannelReplyIndex(queue=queue)
         index.begin_edit(-12, 11)
+        index._last_trim_at = None  # force trim path on remember() to exercise on_loop(_retain_edits)
         loop = asyncio.get_running_loop()
         started, release = asyncio.Event(), threading.Event()
         owners = []
@@ -823,6 +829,409 @@ def test_run_read_completes_ahead_of_queued_writes(tmp_path):
             await asyncio.gather(w1, *queued)
             assert threads["read"] != threads["write"]
             assert order.index("read") < order.index("w6")
+        finally:
+            queue.close()
+
+    asyncio.run(exercise())
+
+
+def _explain_details(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> list[str]:
+    return [str(r[-1]) for r in conn.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall()]
+
+
+def _has_full_table_scan(conn: sqlite3.Connection, sql: str) -> bool:
+    s = sql.strip()
+    if not s.upper().startswith(("SELECT ", "DELETE ", "UPDATE ")):
+        return False
+    return any(
+        "SCAN " in detail and "channel_posts" in detail and "USING INDEX" not in detail and "USING COVERING INDEX" not in detail
+        for detail in _explain_details(conn, s)
+    )
+
+
+def test_delivery_count_uses_delivery_partial_index_on_fresh_legacy_v3_and_temp(tmp_path):
+    from wuwaterm_telegram.channel_queue import _SCHEMA_V3_SQL
+
+    def assert_indexed(queue: ChannelTaskQueue) -> None:
+        conn = queue._conn
+        assert conn is not None
+        wt = queue._wt
+        queries = (
+            (f"SELECT COUNT(*) FROM {wt} WHERE delivery_state IS NOT NULL", ()),
+            (
+                f"SELECT COUNT(*) FROM {wt} WHERE delivery_state IS NOT NULL "
+                "AND (delivery_state='delivering' OR delivery_expires_at>?)",
+                (NOW,),
+            ),
+            (f"SELECT * FROM {wt} WHERE delivery_state IS NOT NULL", ()),
+        )
+        for sql, params in queries:
+            details = _explain_details(conn, sql, params)
+            assert any("idx_channel_posts_delivery" in d for d in details), details
+            assert not any(
+                "SCAN " in d and "channel_posts" in d and "USING INDEX" not in d and "USING COVERING INDEX" not in d
+                for d in details
+            ), details
+
+    # 1. Fresh v3 database with persist_tasks=True.
+    fresh = tmp_path / "fresh.db"
+    with closing(ChannelTaskQueue(storage_path=fresh, persist_tasks=True, clock=lambda: NOW)) as queue:
+        assert_indexed(queue)
+
+    # 2. Pre-existing v3 database created without idx_channel_posts_delivery upgrades idempotently at v3.
+    legacy_v3 = tmp_path / "legacy_v3.db"
+    ddl_without_delivery_idx = "\n".join(
+        line for line in _SCHEMA_V3_SQL.splitlines() if "idx_channel_posts_delivery" not in line
+    )
+    assert "idx_channel_posts_delivery" not in ddl_without_delivery_idx
+    with closing(sqlite3.connect(legacy_v3)) as db:
+        db.executescript(ddl_without_delivery_idx)
+        db.execute("PRAGMA user_version=3")
+        db.commit()
+    if os.name == "posix":
+        os.chmod(legacy_v3, 0o600)
+    with closing(ChannelTaskQueue(storage_path=legacy_v3, persist_tasks=True, clock=lambda: NOW)) as queue:
+        assert not queue.is_persistence_corrupt()
+        assert queue.read_state("PRAGMA user_version")[0][0] == 3
+        assert_indexed(queue)
+
+    # Reopening an already-indexed v3 database performs zero DDL writes.
+    with closing(ChannelTaskQueue(storage_path=legacy_v3, persist_tasks=True, clock=lambda: NOW)) as reopened:
+        assert not reopened.is_persistence_corrupt()
+        assert_indexed(reopened)
+
+    # 3. persist_tasks=False uses temp.idx_channel_posts_delivery on temp.channel_posts.
+    temp_db = tmp_path / "temp_mode.db"
+    with closing(ChannelTaskQueue(storage_path=temp_db, persist_tasks=False, clock=lambda: NOW)) as queue:
+        assert queue._wt == "temp.channel_posts"
+        assert_indexed(queue)
+
+
+def test_empty_queue_direct_post_sql_budget_zero_scans_and_zero_wakeups(tmp_path):
+    async def exercise() -> None:
+        path = tmp_path / "direct_hotpath.db"
+        now = NOW
+        queue = ChannelTaskQueue(storage_path=path, persist_tasks=True, clock=lambda: now)
+        settings = ChatSettings(queue)
+        settings.allow(-12)
+        index = ChannelReplyIndex(ttl_seconds=3600.0, queue=queue, clock=lambda: now)
+        try:
+            settings.is_allowed(-12)
+            for mid in range(1, 31):
+                index.remember(-12, mid, 10000 + mid, now=now)
+            # Trigger edit tracking state so remember_many() would previously scan all reply rows.
+            token = index.begin_edit(-12, 1, update_id=1)
+            assert index.is_latest_edit(-12, 1, token)
+
+            lease_calls = prune_calls = 0
+            orig_lease, orig_prune = queue.lease_due, queue.prune_expired
+
+            def counted_lease(*args, **kwargs):
+                nonlocal lease_calls
+                lease_calls += 1
+                return orig_lease(*args, **kwargs)
+
+            def counted_prune(*args, **kwargs):
+                nonlocal prune_calls
+                prune_calls += 1
+                return orig_prune(*args, **kwargs)
+
+            queue.lease_due = counted_lease  # type: ignore[method-assign]
+            queue.prune_expired = counted_prune  # type: ignore[method-assign]
+            queue.start(lambda _: asyncio.sleep(0))
+            await asyncio.sleep(0.05)
+
+            lease_before, prune_before = lease_calls, prune_calls
+            statements: list[str] = []
+            queue._conn.set_trace_callback(statements.append)
+            snap = await queue.run_read(queue.inspect_post, -12, 999, now=now, check_allowed=settings.is_allowed)
+            assert snap.allowed is True
+            start = await queue.run(
+                queue.begin_delivery,
+                chat_id=-12, message_id=999, is_edit=False, update_id=999,
+                message_date_ts=now, expected_chunks=1, now=now,
+                check_allowed=lambda: settings.is_allowed(-12),
+            )
+            assert start.ok
+            await asyncio.sleep(0.02)
+            await queue.run(
+                index.remember_many,
+                -12, 999, (20999,), now=now, complete=True, expected_chunks=1, delivery=(None, 999),
+            )
+            await asyncio.sleep(0.02)
+            queue._conn.set_trace_callback(None)
+
+            non_tx = [s for s in statements if not s.strip().upper().startswith(("BEGIN", "COMMIT", "ROLLBACK", "PRAGMA"))]
+            assert len(non_tx) <= 8, non_tx
+            assert not any(_has_full_table_scan(queue._conn, sql) for sql in non_tx), non_tx
+            assert not any("WHERE reply_ids IS NOT NULL" in sql for sql in non_tx), non_tx
+            assert lease_calls == lease_before
+            assert prune_calls == prune_before
+
+            # forget() still cleans up per-post edit state without scanning all reply rows.
+            statements.clear()
+            queue._conn.set_trace_callback(statements.append)
+            index.forget(-12, 1)
+            queue._conn.set_trace_callback(None)
+            assert not index.is_latest_edit(-12, 1, token)
+            assert not any("WHERE reply_ids IS NOT NULL" in sql for sql in statements)
+        finally:
+            await queue.stop()
+            queue.close()
+
+    asyncio.run(exercise())
+
+
+def test_skipped_post_single_write_tx_and_debounced_diagnostics_flush(tmp_path):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from wuwaterm_telegram.bot import (
+        CHANNEL_QUEUE_KEY,
+        CHANNEL_REPLY_INDEX_KEY,
+        BotConfig,
+        _close_backend_on_shutdown,
+    )
+    from wuwaterm_telegram.channel import channel_post_handler
+    from wuwaterm_telegram.channel_operations import CHANNEL_OPERATIONS_KEY, ChannelOperationRegistry
+    from wuwaterm_telegram.channel_runtime import ChannelRuntime
+    from wuwaterm_telegram.runtime_keys import (
+        CHANNEL_RUNTIME_KEY,
+        CHAT_SETTINGS_KEY,
+        CONFIG_KEY,
+        CORE_BACKEND_KEY,
+    )
+
+    async def exercise() -> None:
+        path = tmp_path / "skipped_tx.db"
+        now_dt = datetime.now(timezone.utc)
+        now = [now_dt.timestamp()]
+        queue = ChannelTaskQueue(storage_path=path, persist_tasks=True, clock=lambda: now[0])
+        settings = ChatSettings(queue)
+        settings.allow(-2001)
+        index = ChannelReplyIndex(ttl_seconds=3600.0, queue=queue, clock=lambda: now[0], diagnostics_flush_interval=5.0)
+        settings.is_allowed(-2001)
+
+        # Existing live reply must never be overwritten by remember_observed_without_reply.
+        index.remember(-2001, 50, 50001, now=now[0])
+        index.remember_observed_without_reply(-2001, 50, now=now[0])
+        assert index.get_many(-2001, 50, now=now[0]) == (50001,)
+        assert not index.was_observed_without_reply(-2001, 50, now=now[0])
+
+        async def _aclose() -> None:
+            return None
+
+        config = BotConfig(channel_autotranslate=True, core_api_url="http://127.0.0.1:8788")
+        app = SimpleNamespace(
+            bot=SimpleNamespace(),
+            bot_data={
+                CONFIG_KEY: config,
+                CHAT_SETTINGS_KEY: settings,
+                CHANNEL_QUEUE_KEY: queue,
+                CHANNEL_REPLY_INDEX_KEY: index,
+                CHANNEL_RUNTIME_KEY: ChannelRuntime(max_active=4, max_pending=16, llm_calls_per_minute=60),
+                CHANNEL_OPERATIONS_KEY: ChannelOperationRegistry(),
+                CORE_BACKEND_KEY: SimpleNamespace(cached_meta=None, timeout_seconds=10.0, aclose=_aclose),
+            },
+        )
+        ctx = SimpleNamespace(application=app, bot=app.bot)
+
+        def photo_update(mid: int):
+            msg = SimpleNamespace(
+                message_id=mid, text=None, caption=None, text_html=None, caption_html=None,
+                date=now_dt, edit_date=None, media_group_id=None, photo=[object()],
+            )
+            return SimpleNamespace(
+                update_id=mid, message=msg, edited_message=None,
+                effective_message=msg, effective_chat=SimpleNamespace(id=-2001, type="supergroup"),
+                effective_user=None,
+            )
+
+        statements: list[str] = []
+        queue._conn.set_trace_callback(statements.append)
+        await channel_post_handler(photo_update(9001), ctx)
+        queue._conn.set_trace_callback(None)
+
+        # Exactly 1 write transaction (remember_observed_without_reply); no pre-read SELECTs; diagnostics debounced.
+        assert statements.count("BEGIN IMMEDIATE") == 1, statements
+        assert not any("SELECT reply_ids" in s for s in statements), statements
+        assert not any("queue_meta" in s for s in statements), statements
+        assert index.was_observed_without_reply(-2001, 9001, now=now[0])
+        assert len(index.missed_posts()) == 1
+
+        # Multiple skipped posts within the debounce window stay at 1 tx/post; shutdown flushes all diagnostics once.
+        statements.clear()
+        queue._conn.set_trace_callback(statements.append)
+        for mid in (9002, 9003, 9004):
+            await channel_post_handler(photo_update(mid), ctx)
+        assert statements.count("BEGIN IMMEDIATE") == 3
+        await _close_backend_on_shutdown(app)
+        assert statements.count("BEGIN IMMEDIATE") == 4
+
+        with closing(ChannelTaskQueue(storage_path=path, clock=lambda: now[0])) as reopened:
+            restored = ChannelReplyIndex(ttl_seconds=3600.0, queue=reopened, clock=lambda: now[0])
+            assert len(restored.missed_posts()) == 4
+            assert restored.last_channel_update is not None
+
+        # Short debounce interval flushes automatically on the event-loop timer without explicit flush.
+        timer_path = tmp_path / "skipped_timer.db"
+        with closing(ChannelTaskQueue(storage_path=timer_path, persist_tasks=True)) as tq:
+            tidx = ChannelReplyIndex(ttl_seconds=3600.0, queue=tq, diagnostics_flush_interval=0.05)
+            await tidx.note_missed_post(1, MISSED_POST)
+            assert tq.read_state("SELECT value FROM queue_meta WHERE key='diagnostics'") == []
+            await asyncio.sleep(0.12)
+            rows = tq.read_state("SELECT value FROM queue_meta WHERE key='diagnostics'")
+            assert len(rows) == 1 and json.loads(rows[0][0])["missed_posts"] == [MISSED_POST]
+
+    asyncio.run(exercise())
+
+
+def test_next_expiry_ts_skips_unnecessary_prunes_and_triggers_on_expiry_and_rollback(tmp_path):
+    now = [NOW]
+    path = tmp_path / "expiry_cache.db"
+    with closing(ChannelTaskQueue(storage_path=path, ttl_seconds=60.0, post_max_age_seconds=60.0, clock=lambda: now[0])) as queue:
+        prune_calls = 0
+        orig_prune_in_tx = queue._prune_expired_in_tx
+
+        def counted_prune(*args, **kwargs):
+            nonlocal prune_calls
+            prune_calls += 1
+            return orig_prune_in_tx(*args, **kwargs)
+
+        queue._prune_expired_in_tx = counted_prune  # type: ignore[method-assign]
+
+        # Empty queue: begin_delivery skips _prune_expired_in_tx completely.
+        start = queue.begin_delivery(
+            chat_id=-12, message_id=1, is_edit=False, update_id=1,
+            message_date_ts=now[0], expected_chunks=1, now=now[0],
+        )
+        assert start.ok
+        queue.finish_direct_delivery(-12, 1, now=now[0])
+        assert prune_calls == 0
+
+        # Enqueue task expiring at NOW + 60.
+        task = queue.enqueue(
+            chat_id=-12, message_id=2, chat_type="supergroup", plain="WAIT_EXPIRY",
+            html=None, is_edit=False, update_id=2, message_date_ts=now[0],
+            length_limit=4096, reason="timeout", initial_delay_seconds=30.0,
+        )
+        assert task is not None and prune_calls == 0
+
+        # Before expiry (NOW + 30 < NOW + 60): begin_delivery and prune_expired skip _prune_expired_in_tx.
+        now[0] = NOW + 30.0
+        assert queue.prune_expired(now=now[0]) == 0
+        start2 = queue.begin_delivery(
+            chat_id=-12, message_id=3, is_edit=False, update_id=3,
+            message_date_ts=now[0], expected_chunks=1, now=now[0],
+        )
+        assert start2.ok
+        queue.finish_direct_delivery(-12, 3, now=now[0])
+        assert prune_calls == 0
+
+        # Clock rollback conservatively invalidates the cache so the next write checks DB.
+        now[0] = NOW + 25.0
+        start3 = queue.begin_delivery(
+            chat_id=-12, message_id=4, is_edit=False, update_id=4,
+            message_date_ts=now[0], expected_chunks=1, now=now[0],
+        )
+        assert start3.ok
+        queue.finish_direct_delivery(-12, 4, now=now[0])
+        assert prune_calls == 1
+        assert queue.get(-12, 2) is not None  # still not expired
+
+        # Reaching real expiry (NOW + 60) triggers _prune_expired_in_tx and removes the expired task.
+        now[0] = NOW + 60.0
+        start4 = queue.begin_delivery(
+            chat_id=-12, message_id=5, is_edit=False, update_id=5,
+            message_date_ts=now[0], expected_chunks=1, now=now[0],
+        )
+        assert start4.ok
+        queue.finish_direct_delivery(-12, 5, now=now[0])
+        assert prune_calls == 2
+        assert queue.get(-12, 2) is None
+
+        # After clearing all expiring work, subsequent deliveries skip pruning again.
+        now[0] = NOW + 61.0
+        start5 = queue.begin_delivery(
+            chat_id=-12, message_id=6, is_edit=False, update_id=6,
+            message_date_ts=now[0], expected_chunks=1, now=now[0],
+        )
+        assert start5.ok
+        queue.finish_direct_delivery(-12, 6, now=now[0])
+        assert prune_calls == 2
+
+
+def test_retry_settled_by_confirm_reply_short_circuits_finish_lease(tmp_path):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from wuwaterm_telegram.bot import BotConfig
+    from wuwaterm_telegram.channel import execute_queued_channel_task
+    from wuwaterm_telegram.channel_operations import CHANNEL_OPERATIONS_KEY, ChannelOperationRegistry
+    from wuwaterm_telegram.channel_runtime import ChannelRuntime
+    from wuwaterm_telegram.runtime_keys import (
+        CHANNEL_QUEUE_KEY,
+        CHANNEL_REPLY_INDEX_KEY,
+        CHANNEL_RUNTIME_KEY,
+        CHAT_SETTINGS_KEY,
+        CONFIG_KEY,
+        CORE_BACKEND_KEY,
+    )
+
+    async def exercise() -> None:
+        path = tmp_path / "retry_short_circuit.db"
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.timestamp()
+        queue = ChannelTaskQueue(storage_path=path, persist_tasks=True, base_backoff_seconds=0.0, clock=lambda: now)
+        settings = ChatSettings(queue)
+        settings.allow(-2001)
+        index = ChannelReplyIndex(ttl_seconds=3600.0, queue=queue, clock=lambda: now)
+        try:
+            class FakeBackend:
+                cached_meta = None
+                timeout_seconds = 10.0
+
+                async def lookup_exact(self, _query, **_kw):
+                    return "Resonator"
+
+                def retry_after_seconds(self):
+                    return 0.0
+
+            class FakeBot:
+                async def send_message(self, **_kw):
+                    return SimpleNamespace(message_id=77777)
+
+            app = SimpleNamespace(
+                bot=FakeBot(),
+                bot_data={
+                    CONFIG_KEY: BotConfig(channel_autotranslate=True, core_api_url="http://127.0.0.1:8788"),
+                    CHAT_SETTINGS_KEY: settings,
+                    CHANNEL_QUEUE_KEY: queue,
+                    CHANNEL_REPLY_INDEX_KEY: index,
+                    CHANNEL_RUNTIME_KEY: ChannelRuntime(max_active=4, max_pending=16, llm_calls_per_minute=60),
+                    CHANNEL_OPERATIONS_KEY: ChannelOperationRegistry(),
+                    CORE_BACKEND_KEY: FakeBackend(),
+                },
+            )
+            task = queue.enqueue(
+                chat_id=-2001, message_id=501, chat_type="supergroup",
+                plain="共鸣者", html=None, is_edit=False, update_id=501,
+                message_date_ts=now, length_limit=4096, reason="timeout", initial_delay_seconds=0.0,
+            )
+            assert task is not None
+
+            finish_calls = 0
+            orig_finish = queue._finish_lease
+
+            def counted_finish(*args, **kwargs):
+                nonlocal finish_calls
+                finish_calls += 1
+                return orig_finish(*args, **kwargs)
+
+            queue._finish_lease = counted_finish  # type: ignore[method-assign]
+            assert await queue.process_once(lambda t: execute_queued_channel_task(app, t), now=now) is True
+            assert finish_calls == 0
+            assert index.get_many(-2001, 501, now=now) == (77777,)
+            assert queue.get(-2001, 501) is None
+            assert queue.stats().completed == 1
         finally:
             queue.close()
 
