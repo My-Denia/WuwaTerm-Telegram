@@ -1623,7 +1623,7 @@ async def grant_command(
         assert update.effective_chat is not None
         target = update.effective_chat.id
     elif arg in {"", "list"}:
-        await reply_to_user(update, _grant_list_text(await settings.queue.run(settings.allowed_chats)))
+        await reply_to_user(update, _grant_list_text(await settings.queue.run_read(settings.allowed_chats)))
         return
     else:
         try:
@@ -1993,7 +1993,7 @@ async def _status_text(
         "", "运行概况 / Runtime",
         f"Core backend: http\n{remote_lines}Dictionary terms: {term_count}",
         f"Data profile: {profile}", f"Data commit: {short_commit}", f"LLM configured: {llm}",
-        f"Authorized chats: {await settings.queue.run(settings.allowed_count)}", f"Public chats: {await settings.queue.run(settings.public_count)}",
+        f"Authorized chats: {await settings.queue.run_read(settings.allowed_count)}", f"Public chats: {await settings.queue.run_read(settings.public_count)}",
         f"Rate limit: {config.rate_limit_per_minute}/min per chat",
         f"Public LLM input limit: {LLM_INPUT_CHAR_LIMIT}",
         f"Trusted/channel text limit: {config.channel_text_limit}",
@@ -2002,7 +2002,7 @@ async def _status_text(
         "", "频道投递与跳过 / Channel delivery",
         _missed_post_lines(reply_index),
         f"Channel autotranslate: {'on' if config.channel_autotranslate else 'off'}",
-        f"Tracked channel posts: {await reply_index.queue.run(reply_index.entry_count)}",
+        f"Tracked channel posts: {await reply_index.queue.run_read(reply_index.entry_count)}",
         f"Channel translation active: {snap.active}",
         f"Channel translation pending: {snap.pending}",
         f"Channel translation high-water: {snap.high_water}",

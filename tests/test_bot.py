@@ -4386,16 +4386,16 @@ def test_revoke_while_reading_public_mode(sample_db, monkeypatch, field):
     update, _ = fake_update(chat_id=-2001, chat_type="supergroup", user_id=42)
     settings = context.application.bot_data[CHAT_SETTINGS_KEY]
     settings.set_public(-2001, True)
-    run = settings.queue.run
+    run_read = settings.queue.run_read
 
     async def interrupted(fn, *args, **kwargs):
-        value = await run(fn, *args, **kwargs)
+        value = await run_read(fn, *args, **kwargs)
         if fn == settings.is_public:
             assert value
             await settings.change(-2001, field, False)
         return value
 
-    monkeypatch.setattr(settings.queue, "run", interrupted)
+    monkeypatch.setattr(settings.queue, "run_read", interrupted)
     assert asyncio.run(_translation_actor(update, context)) is False
 
 

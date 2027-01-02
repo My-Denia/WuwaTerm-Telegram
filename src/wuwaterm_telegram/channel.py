@@ -653,12 +653,12 @@ def _try_abort_superseded_operations(state: _PostState) -> list[ChannelOperation
 async def _inspect(state: _PostState) -> PostSnapshot:
     assert state.chat_id is not None and state.queue is not None
     if state.reply_index.queue is state.queue:
-        state.snapshot = await state.queue.run(state.queue.inspect_post, state.chat_id, state.message_id, now=_channel_now(state.queue))
+        state.snapshot = await state.queue.run_read(state.queue.inspect_post, state.chat_id, state.message_id, now=_channel_now(state.queue))
         return state.snapshot
     now = _channel_now(state.queue)
     unknown = await state.queue.run(state.queue.get_delivery_unknown, state.chat_id, state.message_id, now=now)
     cap = await state.queue.run(state.queue.is_unknown_cap_reached, chat_id=state.chat_id, message_id=state.message_id, now=now)
-    row = await state.reply_index.queue.run(state.reply_index._row, state.chat_id, state.message_id, None)
+    row = await state.reply_index.queue.run_read(state.reply_index._row, state.chat_id, state.message_id, None)
     state.snapshot = PostSnapshot(True, tuple(json.loads(row[0])) if row and row[0] else (), row[1] if row else None, row is not None and row[0] is None, unknown, cap)
     return state.snapshot
 
@@ -859,7 +859,7 @@ async def _process_channel_post(update: Update | SimpleNamespace, context: _Chan
     settings = state.settings
     assert state.queue is not None
     if settings.queue is state.queue and state.reply_index.queue is state.queue and not state.queue.is_persistence_corrupt():
-        snap = await state.queue.run(state.queue.inspect_post, chat_id, state.message_id, now=_channel_now(state.queue), check_allowed=settings.is_allowed)
+        snap = await state.queue.run_read(state.queue.inspect_post, chat_id, state.message_id, now=_channel_now(state.queue), check_allowed=settings.is_allowed)
         if not snap.allowed or settings.revoked(chat_id):
             return state.exit("skipped", "not_authorized", "expired")
         state.snapshot = snap
@@ -1182,7 +1182,7 @@ async def _emit_edit(session: _DeliverySession, existing_reply_id: int | None, c
     reply_index, chat_id, msg_id = session.reply_index, session.chat_id, session.message.message_id
 
     async def apply_edit() -> str:
-        tracked = await reply_index.queue.run(reply_index.get_many, chat_id, msg_id) if chat_id is not None else ()
+        tracked = await reply_index.queue.run_read(reply_index.get_many, chat_id, msg_id) if chat_id is not None else ()
         if not tracked and existing_reply_id is not None:
             tracked = (existing_reply_id,)
         return await _edit_reply_chunks(session, tracked, chunks, parse_mode=parse_mode, mode=mode)

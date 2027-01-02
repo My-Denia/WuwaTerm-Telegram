@@ -652,3 +652,84 @@ def test_v2_with_conflicting_channel_posts_table_fails_closed_without_modifying_
         assert db.execute("PRAGMA user_version").fetchone()[0] == 2
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         assert {"reply_index", "delivery_records", "queue_tasks", "channel_posts"} <= tables
+
+
+def test_run_read_bypasses_write_queue_and_sees_external_revocation(tmp_path):
+    async def exercise() -> None:
+        path = tmp_path / "channel_queue.db"
+        queue = ChannelTaskQueue(storage_path=path, persist_tasks=True, clock=lambda: NOW)
+        external = ChannelTaskQueue(storage_path=path, persist_tasks=True, clock=lambda: NOW)
+        settings = ChatSettings(queue)
+        ext_settings = ChatSettings(external)
+        index = ChannelReplyIndex(ttl_seconds=3600.0, queue=queue, clock=lambda: NOW)
+        try:
+            assert await settings.change(-12, "allowed", True)
+            assert await settings.change(-12, "public", True)
+            assert await settings.allowed(-12) is True
+
+            # Saturate the single write worker while concurrently issuing reads.
+            read_results: list[bool] = []
+            stop = asyncio.Event()
+
+            async def reader() -> None:
+                while not stop.is_set():
+                    read_results.append(await settings.allowed(-12))
+                    snap = await queue.run_read(queue.inspect_post, -12, 999, now=NOW, check_allowed=settings.is_allowed)
+                    assert snap.allowed is True
+                    await asyncio.sleep(0.002)
+
+            async def write_post(mid: int) -> None:
+                st = await queue.run(
+                    queue.begin_delivery,
+                    chat_id=-12, message_id=mid, is_edit=False, update_id=mid,
+                    message_date_ts=NOW, expected_chunks=1, now=NOW,
+                    check_allowed=lambda: settings.is_allowed(-12),
+                )
+                assert st.ok
+                await queue.run(
+                    index.remember_many,
+                    -12, mid, (1000 + mid,), now=NOW, complete=True, expected_chunks=1, delivery=(None, mid),
+                )
+
+            reader_task = asyncio.create_task(reader())
+            await asyncio.gather(*(write_post(mid) for mid in range(1, 16)))
+            stop.set()
+            await reader_task
+            assert read_results and all(read_results)
+
+            # External revocation invalidates warm cache immediately on run_read.
+            assert ext_settings.disallow(-12) is True
+            assert await settings.allowed(-12) is False
+            snap = await queue.run_read(queue.inspect_post, -12, 999, now=NOW, check_allowed=settings.is_allowed)
+            assert snap.allowed is False
+        finally:
+            queue.close()
+            external.close()
+
+    asyncio.run(exercise())
+
+
+def test_run_read_sees_temp_table_when_persist_tasks_false_and_handles_concurrent_close(tmp_path):
+    async def exercise() -> None:
+        path = tmp_path / "channel_queue.db"
+        queue = ChannelTaskQueue(storage_path=path, persist_tasks=False, clock=lambda: NOW)
+        settings = ChatSettings(queue)
+        try:
+            assert await settings.change(-12, "allowed", True)
+            assert await queue.run(
+                queue.mark_delivery_unknown,
+                -12, 77, reason="TimedOut", is_edit=False, update_id=77, message_date_ts=NOW, now=NOW,
+            )
+            snap = await queue.run_read(queue.inspect_post, -12, 77, now=NOW, check_allowed=settings.is_allowed)
+            assert snap.allowed is True
+            assert snap.delivery_unknown is not None and snap.delivery_unknown.reason == "TimedOut"
+
+            # Concurrent reads racing with close() must never raise sqlite3.ProgrammingError.
+            reads = [asyncio.create_task(settings.allowed(-12)) for _ in range(8)]
+            close_task = asyncio.create_task(asyncio.to_thread(queue.close))
+            results = await asyncio.gather(*reads, close_task)
+            assert all(isinstance(r, bool) for r in results[:-1])
+        finally:
+            queue.close()
+
+    asyncio.run(exercise())

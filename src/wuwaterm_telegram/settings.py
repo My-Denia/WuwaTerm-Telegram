@@ -31,28 +31,29 @@ class ChatSettings:
         self._public_cache.clear()
 
     def _load_sets(self) -> tuple[set[int], set[int]]:
-        conn = self.queue._conn
-        if conn is None or self.queue.is_persistence_corrupt():
+        with self.queue._conn_lock:
+            conn = self.queue._conn
+            if conn is None or self.queue.is_persistence_corrupt():
+                with self._lock:
+                    self._invalidate_cache_locked()
+                return set(), set()
+            # Sample before SELECT so a concurrent commit cannot tag stale rows
+            # with its new version. Private in-memory databases have no other writer.
+            version = conn.execute("PRAGMA data_version").fetchone()[0] if self.queue.storage_path else 0
             with self._lock:
-                self._invalidate_cache_locked()
-            return set(), set()
-        # Sample before SELECT so a concurrent commit cannot tag stale rows
-        # with its new version. Private in-memory databases have no other writer.
-        version = conn.execute("PRAGMA data_version").fetchone()[0] if self.queue.storage_path else 0
-        with self._lock:
-            if self._cached_conn is conn and self._data_version == version:
-                return self._allowed_cache, self._public_cache
-            gen = self._write_gen
-        rows = self.queue.read_state("SELECT chat_id, public, allowed FROM chat_settings")
-        allowed = {cid for cid, _pub, allw in rows if allw}
-        public = {cid for cid, pub, _allw in rows if pub}
-        with self._lock:
-            if self._write_gen == gen and self.queue._conn is conn and not self.queue.is_persistence_corrupt():
-                self._allowed_cache = allowed
-                self._public_cache = public
-                self._cached_conn = conn
-                self._data_version = version
-        return allowed, public
+                if self._cached_conn is conn and self._data_version == version:
+                    return self._allowed_cache, self._public_cache
+                gen = self._write_gen
+            rows = self.queue.read_state("SELECT chat_id, public, allowed FROM chat_settings")
+            allowed = {cid for cid, _pub, allw in rows if allw}
+            public = {cid for cid, pub, _allw in rows if pub}
+            with self._lock:
+                if self._write_gen == gen and self.queue._conn is conn and not self.queue.is_persistence_corrupt():
+                    self._allowed_cache = allowed
+                    self._public_cache = public
+                    self._cached_conn = conn
+                    self._data_version = version
+            return allowed, public
 
     async def change(self, chat_id: int, field: Literal["public", "allowed"], value: bool) -> bool:
         # An older grant may still be committing when a revoke arrives.
@@ -79,12 +80,12 @@ class ChatSettings:
     async def allowed(self, chat_id: int) -> bool:
         if (chat_id, "allowed") in self._revoking:
             return False
-        return await self.queue.run(self.is_allowed, chat_id) and not self.revoked(chat_id)
+        return await self.queue.run_read(self.is_allowed, chat_id) and not self.revoked(chat_id)
 
     async def public(self, chat_id: int, *, require_allowed: bool = False) -> bool:
         if (chat_id, "public") in self._revoking:
             return False
-        enabled = await self.queue.run(self.is_public, chat_id, require_allowed=require_allowed)
+        enabled = await self.queue.run_read(self.is_public, chat_id, require_allowed=require_allowed)
         return enabled and not self.revoked(chat_id, "public") and (not require_allowed or not self.revoked(chat_id))
 
     def _set(self, chat_id: int, field: Literal["public", "allowed"], value: bool) -> bool:
