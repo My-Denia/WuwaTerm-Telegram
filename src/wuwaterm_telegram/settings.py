@@ -18,41 +18,37 @@ class ChatSettings:
         self._revoking: Counter[tuple[int, str]] = Counter()
         self._revoked: set[tuple[int, str]] = set()
         self._lock = threading.Lock()
-        self._allowed_cache: set[int] = set()
-        self._public_cache: set[int] = set()
-        self._cached_conn: sqlite3.Connection | None = None
-        self._data_version: int | None = None
+        self._allowed_cache: frozenset[int] = frozenset()
+        self._public_cache: frozenset[int] = frozenset()
+        self._conn_versions: dict[sqlite3.Connection, int] = {}
         self._write_gen = 0
 
     def _invalidate_cache_locked(self) -> None:
-        self._data_version = None
-        self._cached_conn = None
-        self._allowed_cache.clear()
-        self._public_cache.clear()
+        self._conn_versions.clear()
+        self._allowed_cache = frozenset()
+        self._public_cache = frozenset()
 
-    def _load_sets(self) -> tuple[set[int], set[int]]:
-        with self.queue._conn_lock:
-            conn = self.queue._conn
-            if conn is None or self.queue.is_persistence_corrupt():
+    def _load_sets(self) -> tuple[frozenset[int], frozenset[int]]:
+        with self.queue._acquire_read_conn() as conn:
+            if conn is None:
                 with self._lock:
                     self._invalidate_cache_locked()
-                return set(), set()
+                return frozenset(), frozenset()
             # Sample before SELECT so a concurrent commit cannot tag stale rows
             # with its new version. Private in-memory databases have no other writer.
             version = conn.execute("PRAGMA data_version").fetchone()[0] if self.queue.storage_path else 0
             with self._lock:
-                if self._cached_conn is conn and self._data_version == version:
+                if self._conn_versions.get(conn) == version:
                     return self._allowed_cache, self._public_cache
                 gen = self._write_gen
-            rows = self.queue.read_state("SELECT chat_id, public, allowed FROM chat_settings")
-            allowed = {cid for cid, _pub, allw in rows if allw}
-            public = {cid for cid, pub, _allw in rows if pub}
+            rows = conn.execute("SELECT chat_id, public, allowed FROM chat_settings").fetchall()
+            allowed = frozenset(cid for cid, _pub, allw in rows if allw)
+            public = frozenset(cid for cid, pub, _allw in rows if pub)
             with self._lock:
-                if self._write_gen == gen and self.queue._conn is conn and not self.queue.is_persistence_corrupt():
+                if self._write_gen == gen and self.queue._is_live_conn(conn):
                     self._allowed_cache = allowed
                     self._public_cache = public
-                    self._cached_conn = conn
-                    self._data_version = version
+                    self._conn_versions[conn] = version
             return allowed, public
 
     async def change(self, chat_id: int, field: Literal["public", "allowed"], value: bool) -> bool:
@@ -94,8 +90,10 @@ class ChatSettings:
             self._write_gen += 1
             if not value:
                 self._denied.add(key)
-                target = self._allowed_cache if field == "allowed" else self._public_cache
-                target.discard(chat_id)
+                if field == "allowed":
+                    self._allowed_cache = self._allowed_cache - {chat_id}
+                else:
+                    self._public_cache = self._public_cache - {chat_id}
         try:
             changed = self.queue.write_state(lambda db: db.execute(
                 f"INSERT INTO chat_settings(chat_id, {field}) VALUES (?, 1) "
@@ -117,12 +115,15 @@ class ChatSettings:
             elif changed:
                 self._revoked.add(key)
             self._denied.discard(key)
-            if self._cached_conn is not None and self._cached_conn is self.queue._conn:
-                target = self._allowed_cache if field == "allowed" else self._public_cache
-                if value:
-                    target.add(chat_id)
+            write_conn = self.queue._conn
+            if write_conn is not None and write_conn in self._conn_versions:
+                if field == "allowed":
+                    self._allowed_cache = (self._allowed_cache | {chat_id}) if value else (self._allowed_cache - {chat_id})
                 else:
-                    target.discard(chat_id)
+                    self._public_cache = (self._public_cache | {chat_id}) if value else (self._public_cache - {chat_id})
+                self._conn_versions = {write_conn: self._conn_versions[write_conn]}
+            else:
+                self._conn_versions.clear()
         return bool(changed)
 
     def is_public(self, chat_id: int, *, require_allowed: bool = False) -> bool:

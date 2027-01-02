@@ -452,10 +452,23 @@ def test_delete_reply_chunks_uses_flood_retry(monkeypatch, sample_db):
 # ---------------------------------------------------------------------------
 
 
-def _queue_disk_bytes(db_path: Path) -> bytes:
+def _hot_disk_bytes(db_path: Path) -> bytes:
+    return b"".join(
+        p.read_bytes()
+        for p in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm"), Path(f"{db_path}-journal"))
+        if p.exists()
+    )
+
+
+def _cold_disk_bytes(db_path: Path) -> bytes:
+    body_path = db_path.with_name(f"{db_path.stem}.bodies.db")
     for suffix in ("-journal", "-wal", "-shm"):
-        assert not Path(f"{db_path}{suffix}").exists()
-    return db_path.read_bytes()
+        assert not Path(f"{body_path}{suffix}").exists()
+    return body_path.read_bytes() if body_path.exists() else b""
+
+
+def _queue_disk_bytes(db_path: Path) -> bytes:
+    return _hot_disk_bytes(db_path) + _cold_disk_bytes(db_path)
 
 
 def test_channel_queue_state_machine_backoff_supersede_and_disk_privacy(
@@ -1502,9 +1515,11 @@ def test_t2_five_stage_state_enum_and_write_ahead_delivering_schema(tmp_path):
     assert leased.state == ChannelTaskState.DELIVERING
 
     with sqlite3.connect(storage) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
-        rows = conn.execute("SELECT task_state, task_plain, task_html, delivery_state FROM channel_posts").fetchall()
-        assert rows == [("delivering", None, None, "delivering")]
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(channel_posts)").fetchall()}
+        assert not (cols & {"task_plain", "task_html", "supersede_json"})
+        rows = conn.execute("SELECT task_state, delivery_state FROM channel_posts").fetchall()
+        assert rows == [("delivering", "delivering")]
     assert secret.encode("utf-8") not in _queue_disk_bytes(storage)
 
 
@@ -1845,13 +1860,15 @@ def test_t2_unknown_cap_retention_no_eviction_and_status_reporting(
 
     assert queue.storage_path is not None
     with sqlite3.connect(queue.storage_path) as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(channel_posts)").fetchall()}
+        assert not (cols & {"task_plain", "task_html", "supersede_json"})
         rows = conn.execute(
-            "SELECT task_plain, task_html, supersede_json, delivery_meta FROM channel_posts "
+            "SELECT supersede_meta, delivery_meta FROM channel_posts "
             "WHERE delivery_state='delivery_unknown'"
         ).fetchall()
     assert len(rows) == 2
-    for plain_val, html_val, sup_val, meta_raw in rows:
-        assert plain_val is None and html_val is None and sup_val is None
+    for sup_val, meta_raw in rows:
+        assert sup_val is None
         meta = json.loads(meta_raw)
         assert "plain" not in meta and "html" not in meta
 
@@ -2778,19 +2795,24 @@ def test_t2_edit_buffered_during_delivery_is_blocked_or_promoted_after_restart(t
     )
 
     with sqlite3.connect(queue_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
         assert [r[0] for r in conn.execute("SELECT message_id FROM channel_posts WHERE delivery_state IS NOT NULL").fetchall()] == [6710]
         assert sorted(
             r[0]
-            for r in conn.execute("SELECT message_id FROM channel_posts WHERE supersede_json IS NOT NULL").fetchall()
+            for r in conn.execute("SELECT message_id FROM channel_posts WHERE supersede_meta IS NOT NULL").fetchall()
         ) == [6710, 6711]
 
-    original_db_bytes = queue_path.read_bytes()
+    # Snapshot the hot WAL database and sibling cold body database as-is (simulating a hard crash).
+    copy_unknown = tmp_path / "reload_unknown.db"
+    copy_unknown.write_bytes(queue_path.read_bytes())
+    if Path(f"{queue_path}-wal").exists():
+        Path(f"{copy_unknown}-wal").write_bytes(Path(f"{queue_path}-wal").read_bytes())
+    body_src = queue_path.with_name(f"{queue_path.stem}.bodies.db")
+    if body_src.exists():
+        copy_unknown.with_name(f"{copy_unknown.stem}.bodies.db").write_bytes(body_src.read_bytes())
 
     # Recovery without a complete reply -> 6710 becomes DELIVERY_UNKNOWN
     # and its buffered edit is blocked & wiped (never auto-sent).
-    copy_unknown = tmp_path / "reload_unknown.db"
-    copy_unknown.write_bytes(original_db_bytes)
     reloaded_unknown = ChannelTaskQueue(
         post_max_age_seconds=86400.0,
         storage_path=copy_unknown,
@@ -2801,6 +2823,7 @@ def test_t2_edit_buffered_during_delivery_is_blocked_or_promoted_after_restart(t
     assert reloaded_unknown.get(-2001, 6711) is not None
     assert reloaded_unknown.get(-2001, 6711).update_id == 201
     assert b"POST_6710_BUFFERED_EDIT" not in _queue_disk_bytes(copy_unknown)
+    reloaded_unknown.close()
 
     # The successful path commits the reply and promotes the buffered edit together.
     index = ChannelReplyIndex(queue=queue, clock=lambda: now[0])
@@ -3047,10 +3070,12 @@ def test_sqlite_queue_secure_delete_erases_body_bytes_on_complete_unknown_and_ex
             )
             assert t is not None
 
-        # Confirm bodies were actually written to disk before transitions.
-        before_bytes = _queue_disk_bytes(db_path)
+        # Confirm bodies live ONLY in cold body DB and NEVER in hot DB / WAL / SHM.
+        hot_before = _hot_disk_bytes(db_path)
+        cold_before = _cold_disk_bytes(db_path)
         for body in sentinels.values():
-            assert body.encode("utf-8") in before_bytes
+            assert body.encode("utf-8") not in hot_before
+            assert body.encode("utf-8") in cold_before
 
         # 1) Complete post 7301
         l1 = queue.lease_due(now=now[0])
@@ -3066,7 +3091,6 @@ def test_sqlite_queue_secure_delete_erases_body_bytes_on_complete_unknown_and_ex
             source="queue",
             now=now[0],
         ).ok
-        assert list(tmp_path.iterdir()) == [db_path]
         assert sentinels[7301].encode() not in _queue_disk_bytes(db_path)
         queue.complete(-2001, 7301, now=now[0], lease_id=l1.lease_id)
 
@@ -3088,14 +3112,12 @@ def test_sqlite_queue_secure_delete_erases_body_bytes_on_complete_unknown_and_ex
             -2001, 7302, reason="TimedOut", lease_id=l2.lease_id, now=now[0]
         )
 
-        assert list(tmp_path.iterdir()) == [db_path]
         assert sentinels[7302].encode() not in _queue_disk_bytes(db_path)
 
         # 3) Expire post 7303
         now[0] += 120.0
         assert queue.prune_expired(now=now[0]) >= 1
 
-        assert list(tmp_path.iterdir()) == [db_path]
         after_bytes = _queue_disk_bytes(db_path)
         for body in sentinels.values():
             assert body.encode("utf-8") not in after_bytes
@@ -3119,12 +3141,12 @@ def test_empty_db_or_orphan_journal_locks_queue(tmp_path, suffix):
         queue.close()
 
 
-def _legacy_wal_snapshot(db_path):
-    # Copy while the writer is open so both records still live only in the WAL.
+def _hot_wal_snapshot(db_path: Path) -> None:
+    # Copy while the writer is open so both hot WAL frames and cold body DB survive an uncheckpointed crash.
     src = db_path.parent / "old" / "queue.db"
     queue = ChannelTaskQueue(storage_path=src, clock=lambda: 8000.0)
     try:
-        assert queue._conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        assert queue._conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert queue.enqueue(
             chat_id=-2001, message_id=7401, chat_type="supergroup", plain="ACTIVE_WAL_ROW",
             html=None, is_edit=False, update_id=1, message_date_ts=8000.0,
@@ -3133,21 +3155,38 @@ def _legacy_wal_snapshot(db_path):
         assert queue.mark_delivery_unknown(-2001, 7402, reason="timeout")
         db_path.write_bytes(src.read_bytes())
         Path(f"{db_path}-wal").write_bytes(Path(f"{src}-wal").read_bytes())
+        src_body = src.with_name(f"{src.stem}.bodies.db")
+        db_path.with_name(f"{db_path.stem}.bodies.db").write_bytes(src_body.read_bytes())
     finally:
         queue.close()
 
 
-def test_sqlite_queue_unexpected_wal_fails_closed_and_reset_backs_up_all_sidecars(tmp_path):
+def test_sqlite_queue_valid_hot_wal_recovers_and_unexpected_cold_body_wal_fails_closed(tmp_path):
     now = [8000.0]
-    wal_dir = tmp_path / "unexpected_wal_case"
+    wal_dir = tmp_path / "hot_wal_case"
     wal_dir.mkdir()
     db_path = wal_dir / "channel_queue.db"
-    _legacy_wal_snapshot(db_path)
-    wal_path = Path(f"{db_path}-wal")
-    wal_bytes = wal_path.read_bytes()
-    Path(f"{db_path}-shm").write_bytes(b"shm-sidecar-bytes")
+    _hot_wal_snapshot(db_path)
 
-    # Even a valid pre-0.20.10 WAL snapshot now fails closed without opening SQLite.
+    # 1) Valid hot WAL sidecar recovers cleanly without failing closed and keeps hot WAL body-free.
+    assert b"ACTIVE_WAL_ROW" not in _hot_disk_bytes(db_path)
+    recovered = ChannelTaskQueue(
+        post_max_age_seconds=86400.0, storage_path=db_path, clock=lambda: now[0]
+    )
+    try:
+        assert recovered.is_persistence_corrupt() is False
+        assert recovered.get(-2001, 7401).plain == "ACTIVE_WAL_ROW"
+        assert recovered.has_delivery_unknown(-2001, 7402) is True
+    finally:
+        recovered.close()
+
+    # 2) Unexpected WAL/SHM sidecar on the DELETE-mode cold body DB fails closed and reset archives all files.
+    body_path = db_path.with_name(f"{db_path.stem}.bodies.db")
+    body_wal = Path(f"{body_path}-wal")
+    body_shm = Path(f"{body_path}-shm")
+    body_wal.write_bytes(b"unexpected-cold-wal")
+    body_shm.write_bytes(b"unexpected-cold-shm")
+
     locked_wal = ChannelTaskQueue(
         post_max_age_seconds=86400.0, storage_path=db_path, clock=lambda: now[0]
     )
@@ -3164,16 +3203,16 @@ def test_sqlite_queue_unexpected_wal_fails_closed_and_reset_backs_up_all_sidecar
             source="direct",
             now=now[0],
         ).reason == "persistence_corrupt"
-        # Sidecar preserved untouched.
-        assert wal_path.read_bytes() == wal_bytes
+        assert body_wal.read_bytes() == b"unexpected-cold-wal"
+        assert body_shm.read_bytes() == b"unexpected-cold-shm"
 
-        # Owner reset backs up .db, .db-wal, and .db-shm together and creates a clean DB.
         ok, status = locked_wal.reset_corrupt_persistence(backup=True)
         assert ok is True and status == "reset"
         assert locked_wal.is_persistence_corrupt() is False
         assert len(list(wal_dir.glob("channel_queue.db.corrupt.*.bak"))) == 1
-        assert len(list(wal_dir.glob("channel_queue.db-wal.corrupt.*.bak"))) == 1
-        assert len(list(wal_dir.glob("channel_queue.db-shm.corrupt.*.bak"))) == 1
+        assert len(list(wal_dir.glob("channel_queue.bodies.db.corrupt.*.bak"))) == 1
+        assert len(list(wal_dir.glob("channel_queue.bodies.db-wal.corrupt.*.bak"))) == 1
+        assert len(list(wal_dir.glob("channel_queue.bodies.db-shm.corrupt.*.bak"))) == 1
         assert (
             locked_wal.enqueue(
                 chat_id=-2001,

@@ -106,16 +106,17 @@ def test_v1_schema_database_fails_closed_without_modifying_file(tmp_path):
         assert path.read_bytes() == before
         assert queue.reset_corrupt_persistence(backup=True) == (True, "reset")
         assert queue.is_persistence_corrupt() is False
-        assert queue.read_state("PRAGMA user_version")[0][0] == 3
+        assert queue.read_state("PRAGMA user_version")[0][0] == 4
 
 
-@pytest.mark.parametrize("sidecar_name,payload", [
-    ("channel_queue.db-wal", b""),
-    ("channel_queue.db-wal", b"stale-wal-bytes"),
-    ("channel_queue.db-shm", b"stale-shm-bytes"),
+@pytest.mark.parametrize("sidecar_name,payload,expected_error", [
+    ("channel_queue.db-wal", b"stale-wal-bytes", "persistence_corrupt_db"),
+    ("channel_queue.bodies.db-wal", b"", "persistence_unexpected_wal"),
+    ("channel_queue.bodies.db-wal", b"stale-wal-bytes", "persistence_unexpected_wal"),
+    ("channel_queue.bodies.db-shm", b"stale-shm-bytes", "persistence_unexpected_wal"),
 ])
-def test_unexpected_wal_or_shm_sidecar_fails_closed_and_reset_backs_up(
-    seeded_db, sidecar_name, payload
+def test_corrupt_hot_wal_or_cold_wal_sidecar_fails_closed_and_reset_backs_up(
+    seeded_db, sidecar_name, payload, expected_error
 ):
     sidecar = seeded_db.with_name(sidecar_name)
     sidecar.write_bytes(payload)
@@ -123,7 +124,7 @@ def test_unexpected_wal_or_shm_sidecar_fails_closed_and_reset_backs_up(
 
     with closing(ChannelTaskQueue(storage_path=seeded_db, clock=lambda: NOW)) as queue:
         assert queue.is_persistence_corrupt() is True
-        assert queue.persistence_error() == "persistence_unexpected_wal"
+        assert queue.persistence_error() == expected_error
         assert seeded_db.read_bytes() == before_db
         assert sidecar.read_bytes() == payload
         assert queue.begin_delivery(
@@ -133,8 +134,8 @@ def test_unexpected_wal_or_shm_sidecar_fails_closed_and_reset_backs_up(
 
         assert queue.reset_corrupt_persistence(backup=True) == (True, "reset")
         assert queue.is_persistence_corrupt() is False
-        backups = list(seeded_db.parent.glob("channel_queue.db*.corrupt.*.bak"))
-        assert len(backups) == 2
+        backups = list(seeded_db.parent.glob("channel_queue*.corrupt.*.bak"))
+        assert len(backups) == 3  # hot .db + cold .bodies.db + sidecar
         if os.name == "posix":
             for bak in backups:
                 assert stat.S_IMODE(bak.stat().st_mode) == 0o600
@@ -182,15 +183,31 @@ def test_delete_extra_secure_delete_erases_large_body_on_begin_delivery(tmp_path
     plain = (sentinel_plain + " " + "X" * 100) * 40
     html = f"<b>{sentinel_html}</b>" + ("<i>" + "Y" * 100 + "</i>") * 40
     with closing(ChannelTaskQueue(storage_path=path, persist_tasks=True, clock=lambda: NOW)) as queue:
-        assert queue._conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
-        assert queue._conn.execute("PRAGMA synchronous").fetchone()[0] == 3  # EXTRA
-        assert queue._conn.execute("PRAGMA secure_delete").fetchone()[0] == 1
+        assert queue._conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert queue._conn.execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL
+        assert queue._conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+        assert queue._read_conn is not None
+        assert queue._read_conn.execute("PRAGMA query_only").fetchone()[0] == 1
+        assert queue.body_storage_path is not None and not queue.body_storage_path.exists()
+
         task = queue.enqueue(
             chat_id=-12, message_id=50, chat_type="supergroup", plain=plain[:4096],
             html=html[:4096], is_edit=False, update_id=50, message_date_ts=NOW,
             length_limit=4096, reason="timeout", initial_delay_seconds=0.0,
         )
         assert task is not None
+        assert queue._body_conn is not None
+        assert queue._body_conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+        assert queue._body_conn.execute("PRAGMA synchronous").fetchone()[0] == 3  # EXTRA
+        assert queue._body_conn.execute("PRAGMA secure_delete").fetchone()[0] == 1
+
+        # Hot DB + WAL + SHM never receive plaintext even while task is queued.
+        hot_bytes = b"".join(
+            p.read_bytes() for p in (path, path.with_name(f"{path.name}-wal"), path.with_name(f"{path.name}-shm")) if p.exists()
+        )
+        assert sentinel_plain.encode() not in hot_bytes
+        assert sentinel_html.encode() not in hot_bytes
+
         leased = queue.lease_due(now=NOW)
         assert leased is not None
         assert queue.begin_delivery(
@@ -198,8 +215,12 @@ def test_delete_extra_secure_delete_erases_large_body_on_begin_delivery(tmp_path
             message_date_ts=NOW, expected_chunks=1, lease_id=leased.lease_id,
             source="queue", now=NOW,
         ).ok
-        assert list(tmp_path.iterdir()) == [path]
-        raw = path.read_bytes()
+        body_path = queue.body_storage_path
+        for suffix in ("-journal", "-wal", "-shm"):
+            assert not body_path.with_name(f"{body_path.name}{suffix}").exists()
+        raw = body_path.read_bytes() + b"".join(
+            p.read_bytes() for p in (path, path.with_name(f"{path.name}-wal"), path.with_name(f"{path.name}-shm")) if p.exists()
+        )
         assert sentinel_plain.encode() not in raw
         assert sentinel_html.encode() not in raw
 
@@ -344,17 +365,22 @@ def test_legacy_state_requires_migration_before_creating_database(tmp_path, file
 @pytest.mark.parametrize("suffix", ["-wal", "-shm"])
 def test_symlink_checks_and_archives_sidecars_at_database_target(tmp_path, suffix):
     target = tmp_path / "target.db"
-    ChannelTaskQueue(storage_path=target).close()
+    with closing(ChannelTaskQueue(storage_path=target, clock=lambda: NOW)) as seed:
+        assert seed.enqueue(
+            chat_id=-12, message_id=1, chat_type="supergroup", plain="BODY",
+            html=None, is_edit=False, update_id=1, message_date_ts=NOW,
+            length_limit=4096, reason="timeout",
+        ) is not None
     link = tmp_path / "channel_queue.db"
     link.symlink_to(target)
-    sidecar = tmp_path / f"target.db{suffix}"
+    sidecar = tmp_path / f"target.bodies.db{suffix}"
     sidecar.write_bytes(b"unexpected")
     with closing(ChannelTaskQueue(storage_path=link)) as queue:
         assert queue.persistence_error() == "persistence_unexpected_wal"
         assert sidecar.read_bytes() == b"unexpected"
         assert queue.reset_corrupt_persistence() == (True, "reset")
         assert link.is_symlink() and target.exists()
-        assert next(tmp_path.glob(f"target.db{suffix}.corrupt.*.bak")).read_bytes() == b"unexpected"
+        assert next(tmp_path.glob(f"target.bodies.db{suffix}.corrupt.*.bak")).read_bytes() == b"unexpected"
 
 
 @pytest.mark.parametrize("observed", [False, True])
@@ -421,10 +447,11 @@ def test_v2_schema_migrates_losslessly_and_idempotently_to_v3(tmp_path):
     if os.name == "posix":
         os.chmod(path, 0o600)
 
-    # First open migrates v2 -> v3 atomically and runs crash recovery.
+    # First open migrates v2 -> v3 -> v4 atomically, scrubs historical plaintext, and runs crash recovery.
     with closing(ChannelTaskQueue(storage_path=path, post_max_age_seconds=86400.0, clock=lambda: NOW + 5)) as queue:
         assert not queue.is_persistence_corrupt()
-        assert queue.read_state("PRAGMA user_version")[0][0] == 3
+        assert queue.read_state("PRAGMA user_version")[0][0] == 4
+        assert queue.read_state("PRAGMA journal_mode")[0][0] == "wal"
         tables = {r[0] for r in queue.read_state("SELECT name FROM sqlite_schema WHERE type='table'")}
         assert tables == {"channel_posts", "queue_meta", "chat_settings"}
         settings = ChatSettings(queue)
@@ -446,13 +473,18 @@ def test_v2_schema_migrates_losslessly_and_idempotently_to_v3(tmp_path):
         assert u301 is not None and u301.reason == "crash_during_delivery"
         assert queue.get(-12, 301) is None
 
-    # Old dropped queue_tasks body (OLD_V2_BODY) is zeroed by secure_delete=ON.
-    assert b"OLD_V2_BODY" not in path.read_bytes()
+    # Hot DB has ZERO historical or active plaintext after VACUUM + WAL switch; old superseded body is zeroed in cold DB.
+    hot_raw = path.read_bytes()
+    for token in (b"PENDING_V2_BODY", b"OLD_V2_BODY", b"NEWER_V2_EDIT"):
+        assert token not in hot_raw
+    body_path = path.with_name(f"{path.stem}.bodies.db")
+    assert body_path.exists()
+    assert b"OLD_V2_BODY" not in body_path.read_bytes()
 
     # Reopening is idempotent and preserves all migrated records.
     with closing(ChannelTaskQueue(storage_path=path, post_max_age_seconds=86400.0, clock=lambda: NOW + 6)) as reopened:
         assert not reopened.is_persistence_corrupt()
-        assert reopened.read_state("PRAGMA user_version")[0][0] == 3
+        assert reopened.read_state("PRAGMA user_version")[0][0] == 4
         assert reopened.get(-12, 200).plain == "PENDING_V2_BODY"
         assert reopened.get(-12, 201).plain == "NEWER_V2_EDIT"
         assert reopened.has_delivery_unknown(-12, 300) and reopened.has_delivery_unknown(-12, 301)
@@ -599,7 +631,7 @@ def test_orphan_supersede_promoted_when_active_absent(tmp_path):
         assert t4 is not None
         # Clear active task slot while keeping buffered supersede + direct delivering record.
         queue._conn.execute(
-            "UPDATE main.channel_posts SET task_state=NULL, task_plain=NULL, task_html=NULL, "
+            "UPDATE main.channel_posts SET task_state=NULL, "
             "task_meta=NULL, task_created_at=NULL, task_next_attempt_at=NULL, task_expires_at=NULL "
             "WHERE chat_id=-12 AND message_id=404"
         )
@@ -878,7 +910,7 @@ def test_delivery_count_uses_delivery_partial_index_on_fresh_legacy_v3_and_temp(
     with closing(ChannelTaskQueue(storage_path=fresh, persist_tasks=True, clock=lambda: NOW)) as queue:
         assert_indexed(queue)
 
-    # 2. Pre-existing v3 database created without idx_channel_posts_delivery upgrades idempotently at v3.
+    # 2. Pre-existing v3 database created without idx_channel_posts_delivery migrates cleanly to v4 with the index.
     legacy_v3 = tmp_path / "legacy_v3.db"
     ddl_without_delivery_idx = "\n".join(
         line for line in _SCHEMA_V3_SQL.splitlines() if "idx_channel_posts_delivery" not in line
@@ -892,10 +924,10 @@ def test_delivery_count_uses_delivery_partial_index_on_fresh_legacy_v3_and_temp(
         os.chmod(legacy_v3, 0o600)
     with closing(ChannelTaskQueue(storage_path=legacy_v3, persist_tasks=True, clock=lambda: NOW)) as queue:
         assert not queue.is_persistence_corrupt()
-        assert queue.read_state("PRAGMA user_version")[0][0] == 3
+        assert queue.read_state("PRAGMA user_version")[0][0] == 4
         assert_indexed(queue)
 
-    # Reopening an already-indexed v3 database performs zero DDL writes.
+    # Reopening an already-indexed v4 database performs zero DDL writes.
     with closing(ChannelTaskQueue(storage_path=legacy_v3, persist_tasks=True, clock=lambda: NOW)) as reopened:
         assert not reopened.is_persistence_corrupt()
         assert_indexed(reopened)
@@ -944,6 +976,8 @@ def test_empty_queue_direct_post_sql_budget_zero_scans_and_zero_wakeups(tmp_path
             lease_before, prune_before = lease_calls, prune_calls
             statements: list[str] = []
             queue._conn.set_trace_callback(statements.append)
+            assert queue._read_conn is not None
+            queue._read_conn.set_trace_callback(statements.append)
             snap = await queue.run_read(queue.inspect_post, -12, 999, now=now, check_allowed=settings.is_allowed)
             assert snap.allowed is True
             start = await queue.run(
@@ -960,6 +994,8 @@ def test_empty_queue_direct_post_sql_budget_zero_scans_and_zero_wakeups(tmp_path
             )
             await asyncio.sleep(0.02)
             queue._conn.set_trace_callback(None)
+            queue._read_conn.set_trace_callback(None)
+            assert queue.body_storage_path is not None and not queue.body_storage_path.exists()
 
             non_tx = [s for s in statements if not s.strip().upper().startswith(("BEGIN", "COMMIT", "ROLLBACK", "PRAGMA"))]
             assert len(non_tx) <= 8, non_tx
@@ -1326,3 +1362,581 @@ def test_flush_diagnostics_cancel_before_commit_retains_dirty_flag(tmp_path, mon
             queue.close()
 
     asyncio.run(exercise())
+
+
+def _read_all_hot_bytes(db_path) -> bytes:
+    return b"".join(
+        p.read_bytes()
+        for p in (
+            db_path,
+            db_path.with_name(f"{db_path.name}-wal"),
+            db_path.with_name(f"{db_path.name}-shm"),
+            db_path.with_name(f"{db_path.name}-journal"),
+        )
+        if p.exists()
+    )
+
+
+def test_hot_db_wal_shm_zero_plaintext_and_0600_modes_throughout_retry_lifecycle(tmp_path):
+    now = [NOW]
+    path = tmp_path / "channel_queue.db"
+    p1 = "HOT_ZERO_PLAIN_ALPHA_7711 " + ("A" * 512)
+    h1 = f"<b>HOT_ZERO_HTML_ALPHA_7711</b> {'<i>x</i>' * 80}"
+    p2 = "HOT_ZERO_PLAIN_BETA_8822 " + ("B" * 512)
+    h2 = f"<b>HOT_ZERO_HTML_BETA_8822</b> {'<u>y</u>' * 80}"
+    sentinels = (b"HOT_ZERO_PLAIN_ALPHA_7711", b"HOT_ZERO_HTML_ALPHA_7711", b"HOT_ZERO_PLAIN_BETA_8822", b"HOT_ZERO_HTML_BETA_8822")
+
+    with closing(ChannelTaskQueue(storage_path=path, persist_tasks=True, base_backoff_seconds=0.0, clock=lambda: now[0])) as queue:
+        index = ChannelReplyIndex(ttl_seconds=3600.0, queue=queue, clock=lambda: now[0])
+        t1 = queue.enqueue(
+            chat_id=-12, message_id=901, chat_type="supergroup", plain=p1, html=h1,
+            is_edit=False, update_id=1, message_date_ts=now[0], length_limit=4096, reason="timeout",
+        )
+        assert t1 is not None
+        leased = queue.lease_due(now=now[0])
+        assert leased is t1
+        # Buffer a supersede edit while active task is translating.
+        t2 = queue.enqueue(
+            chat_id=-12, message_id=901, chat_type="supergroup", plain=p2, html=h2,
+            is_edit=True, update_id=2, message_date_ts=now[0], length_limit=4096, reason="edit",
+        )
+        assert t2 is not None
+
+        # Verify 0600 permissions on hot DB, WAL/SHM sidecars, and cold body DB.
+        body_path = queue.body_storage_path
+        assert body_path is not None and body_path.exists()
+        if os.name == "posix":
+            for file_path in (path, path.with_name(f"{path.name}-wal"), path.with_name(f"{path.name}-shm"), body_path):
+                if file_path.exists():
+                    assert stat.S_IMODE(file_path.stat().st_mode) == 0o600
+
+        # Active retry + supersede queued: hot DB + WAL + SHM MUST have 0 bytes of plaintext/HTML.
+        hot_during = _read_all_hot_bytes(path)
+        for token in sentinels:
+            assert token not in hot_during
+
+        # Complete active task (promotes supersede) and then deliver + settle supersede.
+        start1 = queue.begin_delivery(
+            chat_id=-12, message_id=901, is_edit=False, update_id=1,
+            message_date_ts=now[0], expected_chunks=1, lease_id=leased.lease_id, source="queue", now=now[0],
+        )
+        assert start1.ok
+        index.remember_many(-12, 901, (5001,), now=now[0], delivery=(leased.lease_id, 1))
+        leased2 = queue.lease_due(now=now[0])
+        assert leased2 is not None and leased2.plain == p2 and leased2.html == h2
+        start2 = queue.begin_delivery(
+            chat_id=-12, message_id=901, is_edit=True, update_id=2,
+            message_date_ts=now[0], expected_chunks=1, lease_id=leased2.lease_id, source="queue", now=now[0],
+        )
+        assert start2.ok
+        index.remember_many(-12, 901, (5001,), now=now[0], delivery=(leased2.lease_id, 2))
+
+        hot_after = _read_all_hot_bytes(path)
+        cold_after = body_path.read_bytes()
+        for token in sentinels:
+            assert token not in hot_after
+            assert token not in cold_after
+
+
+def test_cold_body_db_lazy_creation_restart_recovery_and_zero_residue(tmp_path):
+    now = [NOW]
+    path = tmp_path / "channel_queue.db"
+    body_path = path.with_name("channel_queue.bodies.db")
+
+    # 1. Direct delivery path: cold body DB is NEVER created.
+    with closing(ChannelTaskQueue(storage_path=path, persist_tasks=True, base_backoff_seconds=0.0, clock=lambda: now[0])) as queue:
+        settings = ChatSettings(queue)
+        settings.allow(-12)
+        index = ChannelReplyIndex(ttl_seconds=3600.0, queue=queue, clock=lambda: now[0])
+        start = queue.begin_delivery(
+            chat_id=-12, message_id=10, is_edit=False, update_id=10,
+            message_date_ts=now[0], expected_chunks=1, now=now[0],
+        )
+        assert start.ok
+        index.remember_many(-12, 10, (9010,), now=now[0], delivery=(None, 10))
+        assert not body_path.exists()
+
+    # 2. Failure enqueue lazily creates cold body DB, overwrites zero old body, and recovers across restart.
+    with closing(ChannelTaskQueue(storage_path=path, persist_tasks=True, base_backoff_seconds=0.0, clock=lambda: now[0])) as queue:
+        assert queue.enqueue(
+            chat_id=-12, message_id=20, chat_type="supergroup",
+            plain="COLD_OLD_OVERWRITTEN_BODY", html="<b>COLD_OLD_HTML</b>",
+            is_edit=False, update_id=20, message_date_ts=now[0], length_limit=4096, reason="timeout",
+        ) is not None
+        assert body_path.exists()
+        assert queue.enqueue(
+            chat_id=-12, message_id=20, chat_type="supergroup",
+            plain="COLD_NEW_SURVIVING_BODY", html="<i>COLD_NEW_HTML</i>",
+            is_edit=True, update_id=21, message_date_ts=now[0], length_limit=4096, reason="edit",
+        ) is not None
+        assert b"COLD_OLD_OVERWRITTEN_BODY" not in body_path.read_bytes()
+        assert b"COLD_OLD_HTML" not in body_path.read_bytes()
+        assert b"COLD_NEW_SURVIVING_BODY" in body_path.read_bytes()
+
+    # Reopen after restart: body recovers losslessly; cancel_pending zeros it immediately.
+    with closing(ChannelTaskQueue(storage_path=path, persist_tasks=True, base_backoff_seconds=0.0, clock=lambda: now[0] + 1)) as reopened:
+        recovered = reopened.get(-12, 20)
+        assert recovered is not None
+        assert recovered.plain == "COLD_NEW_SURVIVING_BODY"
+        assert recovered.html == "<i>COLD_NEW_HTML</i>"
+        assert reopened.cancel_pending(-12, 20, update_id=21) is True
+        assert reopened.get(-12, 20) is None
+        assert b"COLD_NEW_SURVIVING_BODY" not in body_path.read_bytes()
+        assert b"COLD_NEW_HTML" not in body_path.read_bytes()
+        assert b"COLD_NEW_SURVIVING_BODY" not in _read_all_hot_bytes(path)
+
+
+def test_v3_to_v4_migration_lossless_and_scrubs_historical_plaintext(tmp_path):
+    from wuwaterm_telegram.channel_queue import _SCHEMA_V3_SQL
+
+    path = tmp_path / "channel_queue.db"
+    p_act = "V3_ACTIVE_RETRY_SECRET_4411 " + ("Z" * 800)
+    h_act = f"<b>V3_ACTIVE_HTML_4411</b> {'<em>q</em>' * 80}"
+    p_old = "V3_TRANSLATING_OLD_SECRET_5522 " + ("Q" * 800)
+    p_sup = "V3_SUPERSEDE_NEW_SECRET_6633 " + ("W" * 800)
+    h_sup = f"<i>V3_SUPERSEDE_HTML_6633</i> {'<b>r</b>' * 80}"
+
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA journal_mode=DELETE")
+        db.execute("PRAGMA synchronous=EXTRA")
+        db.execute("PRAGMA secure_delete=ON")
+        db.executescript(_SCHEMA_V3_SQL)
+        db.execute("PRAGMA user_version=3")
+        db.execute("INSERT INTO chat_settings VALUES (-12, 1, 1)")
+        db.execute(
+            "INSERT INTO queue_meta VALUES ('diagnostics', ?)",
+            (json.dumps({"last_channel_update": "2027-01-01T00:00:00+00:00", "missed_posts": [MISSED_POST]}),),
+        )
+        # Complete reply, partial reply, observed-without-reply.
+        db.execute("INSERT INTO channel_posts (chat_id, message_id, reply_ids, reply_expected_chunks, reply_expires_at) VALUES (-12, 100, '[8001]', NULL, ?)", (NOW + 3600,))
+        db.execute("INSERT INTO channel_posts (chat_id, message_id, reply_ids, reply_expected_chunks, reply_expires_at) VALUES (-12, 101, '[8002]', 2, ?)", (NOW + 3600,))
+        db.execute("INSERT INTO channel_posts (chat_id, message_id, reply_ids, reply_expected_chunks, reply_expires_at) VALUES (-12, 102, NULL, NULL, ?)", (NOW + 3600,))
+        # Active pending retry task with large plain + HTML.
+        act_meta = json.dumps({
+            "task_id": "v3-200", "chat_type": "supergroup", "is_edit": False, "update_id": 200,
+            "message_date_ts": NOW, "length_limit": 4096, "attempts": 1, "updated_at": NOW,
+            "last_reason": "timeout", "lease_id": None,
+        })
+        db.execute(
+            "INSERT INTO channel_posts (chat_id, message_id, task_state, task_plain, task_html, task_meta, task_created_at, task_next_attempt_at, task_expires_at) "
+            "VALUES (-12, 200, 'pending', ?, ?, ?, ?, ?, ?)",
+            (p_act, h_act, act_meta, NOW, NOW + 5, NOW + 3600),
+        )
+        # Translating task + buffered supersede edit (recovery promotes supersede and drops old).
+        old_meta = json.dumps({
+            "task_id": "v3-201a", "chat_type": "supergroup", "is_edit": False, "update_id": 201,
+            "message_date_ts": NOW, "length_limit": 4096, "attempts": 1, "updated_at": NOW,
+            "last_reason": "timeout", "lease_id": 3,
+        })
+        sup_json = json.dumps({
+            "task_id": "v3-201b", "chat_type": "supergroup", "plain": p_sup, "html": h_sup,
+            "is_edit": True, "update_id": 202, "message_date_ts": NOW, "length_limit": 4096,
+            "attempts": 0, "created_at": NOW + 1, "updated_at": NOW + 1,
+            "next_attempt_at": NOW + 1, "expires_at": NOW + 3600, "last_reason": "edit",
+        })
+        db.execute(
+            "INSERT INTO channel_posts (chat_id, message_id, task_state, task_plain, task_html, task_meta, task_created_at, task_next_attempt_at, task_expires_at, supersede_json, supersede_expires_at) "
+            "VALUES (-12, 201, 'translating', ?, NULL, ?, ?, ?, ?, ?, ?)",
+            (p_old, old_meta, NOW, NOW, NOW + 3600, sup_json, NOW + 3600),
+        )
+        # Existing delivery_unknown overlapping a reply row.
+        unk_meta = json.dumps({
+            "is_edit": True, "update_id": 300, "message_date_ts": NOW, "recorded_at": NOW,
+            "updated_at": NOW, "reason": "TimedOut", "expected_chunks": 2, "lease_id": None,
+            "source": "direct", "chat_type": "supergroup", "length_limit": 4096,
+        })
+        db.execute(
+            "INSERT INTO channel_posts (chat_id, message_id, reply_ids, reply_expires_at, delivery_state, delivery_meta, delivery_expires_at) "
+            "VALUES (-12, 300, '[8300]', ?, 'delivery_unknown', ?, ?)",
+            (NOW + 3600, unk_meta, NOW + 3600),
+        )
+        db.commit()
+    if os.name == "posix":
+        os.chmod(path, 0o600)
+
+    # Confirm v3 file contains all historical plaintext before migration.
+    before_bytes = path.read_bytes()
+    for token in (b"V3_ACTIVE_RETRY_SECRET_4411", b"V3_TRANSLATING_OLD_SECRET_5522", b"V3_SUPERSEDE_NEW_SECRET_6633"):
+        assert token in before_bytes
+
+    with closing(ChannelTaskQueue(storage_path=path, post_max_age_seconds=86400.0, clock=lambda: NOW + 2)) as queue:
+        assert not queue.is_persistence_corrupt()
+        assert queue.read_state("PRAGMA user_version")[0][0] == 4
+        assert queue.read_state("PRAGMA journal_mode")[0][0] == "wal"
+        cols = {r["name"] for r in queue.read_state("PRAGMA table_info(channel_posts)")}
+        assert not (cols & {"task_plain", "task_html", "supersede_json"})
+
+        settings = ChatSettings(queue)
+        assert settings.is_allowed(-12) and settings.is_public(-12)
+        index = ChannelReplyIndex(queue=queue, clock=lambda: NOW + 2)
+        assert index.get_many(-12, 100) == (8001,)
+        assert index.get_many(-12, 101) == (8002,) and index.is_partial_delivery(-12, 101)
+        assert index.was_observed_without_reply(-12, 102)
+        assert index.get_many(-12, 300) == (8300,)
+        assert index.last_channel_update == "2027-01-01T00:00:00+00:00"
+        assert index.missed_posts() == [MISSED_POST]
+
+        t200 = queue.get(-12, 200)
+        assert t200 is not None and t200.plain == p_act and t200.html == h_act
+        t201 = queue.get(-12, 201)
+        assert t201 is not None and t201.plain == p_sup and t201.html == h_sup and t201.is_edit and t201.update_id == 202
+        u300 = queue.get_delivery_unknown(-12, 300)
+        assert u300 is not None and u300.reason == "TimedOut" and u300.expected_chunks == 2
+
+        # Hot DB + WAL + SHM MUST have ZERO bytes of any historical plaintext/HTML!
+        hot_after = _read_all_hot_bytes(path)
+        for token in (
+            b"V3_ACTIVE_RETRY_SECRET_4411", b"V3_ACTIVE_HTML_4411",
+            b"V3_TRANSLATING_OLD_SECRET_5522",
+            b"V3_SUPERSEDE_NEW_SECRET_6633", b"V3_SUPERSEDE_HTML_6633",
+        ):
+            assert token not in hot_after
+
+        # Dropped old translating body is also zeroed in cold DB.
+        assert queue.body_storage_path is not None
+        assert b"V3_TRANSLATING_OLD_SECRET_5522" not in queue.body_storage_path.read_bytes()
+
+
+def test_orphan_cold_body_pruned_and_missing_cold_body_self_heals(tmp_path):
+    now = [NOW]
+    path = tmp_path / "channel_queue.db"
+    body_path = path.with_name("channel_queue.bodies.db")
+
+    # Seed two tasks + reply + delivery_unknown.
+    with closing(ChannelTaskQueue(storage_path=path, persist_tasks=True, base_backoff_seconds=0.0, clock=lambda: now[0])) as queue:
+        index = ChannelReplyIndex(ttl_seconds=3600.0, queue=queue, clock=lambda: now[0])
+        index.remember(-12, 500, 9500, now=now[0])
+        assert queue.mark_delivery_unknown(-12, 501, reason="TimedOut", now=now[0])
+        assert queue.enqueue(
+            chat_id=-12, message_id=502, chat_type="supergroup", plain="CORRUPT_MISSING_STARTUP",
+            html=None, is_edit=False, update_id=1, message_date_ts=now[0], length_limit=4096, reason="timeout",
+        ) is not None
+        assert queue.enqueue(
+            chat_id=-12, message_id=503, chat_type="supergroup", plain="HEALTHY_TASK_BODY",
+            html=None, is_edit=False, update_id=2, message_date_ts=now[0], length_limit=4096, reason="timeout",
+        ) is not None
+
+    # Inject an orphan cold body row AND delete task 502's cold body row to simulate partial crash/corruption.
+    with closing(sqlite3.connect(body_path)) as bdb:
+        bdb.execute("INSERT INTO task_bodies (body_id, chat_id, message_id, plain, html) VALUES ('orphan-999', -12, 999, 'ORPHAN_SECRET_999', NULL)")
+        bdb.execute("DELETE FROM task_bodies WHERE chat_id=-12 AND message_id=502")
+        bdb.commit()
+
+    # Startup recovery: prunes & zeros orphan body, drops bodyless 502 as failed, preserves 500/501/503!
+    with closing(ChannelTaskQueue(storage_path=path, persist_tasks=True, base_backoff_seconds=0.0, clock=lambda: now[0] + 1)) as queue:
+        assert not queue.is_persistence_corrupt()
+        assert queue.get(-12, 502) is None
+        assert queue.stats().failed == 1
+        assert queue.get(-12, 503).plain == "HEALTHY_TASK_BODY"
+        assert queue.has_delivery_unknown(-12, 501)
+        assert ChannelReplyIndex(queue=queue, clock=lambda: now[0] + 1).get_many(-12, 500) == (9500,)
+        assert b"ORPHAN_SECRET_999" not in body_path.read_bytes()
+
+        # Runtime claim self-healing: add task 504 (earlier next_attempt_at) and 505, then delete 504's body mid-run.
+        assert queue.enqueue(
+            chat_id=-12, message_id=504, chat_type="supergroup", plain="MIDRUN_MISSING_504",
+            html=None, is_edit=False, update_id=3, message_date_ts=now[0], length_limit=4096,
+            reason="timeout", initial_delay_seconds=0.0,
+        ) is not None
+        assert queue.enqueue(
+            chat_id=-12, message_id=505, chat_type="supergroup", plain="MIDRUN_VALID_505",
+            html=None, is_edit=False, update_id=4, message_date_ts=now[0], length_limit=4096,
+            reason="timeout", initial_delay_seconds=0.0,
+        ) is not None
+        # Claim 503 first so 504 is next in queue order.
+        t503 = queue.lease_due(now=now[0] + 1)
+        assert t503 is not None and t503.message_id == 503
+        # Delete 504's cold body directly while queue is open.
+        assert queue._body_conn is not None
+        queue._body_conn.execute("DELETE FROM task_bodies WHERE chat_id=-12 AND message_id=504")
+        # lease_due() must mark 504 failed and smoothly advance to valid task 505 without stalling!
+        claimed = queue.lease_due(now=now[0] + 1)
+        assert claimed is not None and claimed.message_id == 505 and claimed.plain == "MIDRUN_VALID_505"
+        assert queue.get(-12, 504) is None
+        assert queue.stats().failed == 2
+
+
+@pytest.mark.parametrize("persist_tasks", [True, False])
+def test_dual_connection_concurrent_reads_unblocked_by_active_write_and_close_no_deadlock(tmp_path, persist_tasks):
+    import threading
+    import time
+
+    async def exercise() -> None:
+        path = tmp_path / f"dual_conn_{persist_tasks}.db"
+        queue = ChannelTaskQueue(storage_path=path, persist_tasks=persist_tasks, clock=lambda: NOW)
+        settings = ChatSettings(queue)
+        index = ChannelReplyIndex(ttl_seconds=3600.0, queue=queue, clock=lambda: NOW)
+        try:
+            assert await settings.change(-12, "allowed", True)
+            await queue.run(index.remember, -12, 10, 9010, NOW)
+            assert await queue.run(
+                queue.mark_delivery_unknown,
+                -12, 20, reason="TimedOut", is_edit=False, update_id=20, message_date_ts=NOW, now=NOW,
+            )
+
+            loop = asyncio.get_running_loop()
+            tx_started = asyncio.Event()
+            release_tx = threading.Event()
+
+            def hold_active_write_tx() -> None:
+                def _work(conn: sqlite3.Connection) -> None:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO queue_meta VALUES ('busy_probe', '1')"
+                    )
+                    loop.call_soon_threadsafe(tx_started.set)
+                    assert release_tx.wait(5)
+
+                queue.write_state(_work)
+
+            write_task = asyncio.create_task(queue.run(hold_active_write_tx))
+            await asyncio.wait_for(tx_started.wait(), timeout=3.0)
+
+            # While write_task holds BOTH _write_lock AND an open BEGIN IMMEDIATE transaction,
+            # 50 concurrent run_read() calls MUST complete immediately on the dedicated read-only connection!
+            t0 = time.perf_counter()
+
+            async def one_read(i: int) -> None:
+                assert await settings.allowed(-12) is True
+                snap10 = await queue.run_read(queue.inspect_post, -12, 10, now=NOW, check_allowed=settings.is_allowed)
+                assert snap10.allowed is True and snap10.reply_ids == (9010,)
+                snap20 = await queue.run_read(queue.inspect_post, -12, 20, now=NOW, check_allowed=settings.is_allowed)
+                assert snap20.delivery_unknown is not None and snap20.delivery_unknown.reason == "TimedOut"
+                assert await queue.run_read(index.get_many, -12, 10, NOW) == (9010,)
+
+            await asyncio.wait_for(asyncio.gather(*(one_read(i) for i in range(50))), timeout=2.0)
+            elapsed = time.perf_counter() - t0
+            assert not write_task.done(), "reads should have finished while write tx was still open"
+            assert elapsed < 1.5
+
+            release_tx.set()
+            await write_task
+
+            # Closing via queue.run(queue.close) while concurrent reads are submitted must not deadlock.
+            reads = [asyncio.create_task(settings.allowed(-12)) for _ in range(10)]
+            close_task = asyncio.create_task(queue.run(queue.close))
+            results = await asyncio.wait_for(asyncio.gather(*reads, close_task), timeout=3.0)
+            assert all(isinstance(r, bool) for r in results[:-1])
+            assert queue._conn is None and queue._read_conn is None
+        finally:
+            queue.close()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("persist_tasks", [True, False])
+def test_same_tx_expire_promote_and_overwrite_wipes_old_supersede_body(tmp_path, persist_tasks):
+    now = [1000.0]
+    path = tmp_path / f"same_tx_promote_overwrite_{persist_tasks}.db"
+    with closing(
+        ChannelTaskQueue(
+            storage_path=path, persist_tasks=persist_tasks, ttl_seconds=60.0,
+            base_backoff_seconds=0.0, clock=lambda: now[0],
+        )
+    ) as queue:
+        t1 = queue.enqueue(
+            chat_id=-12, message_id=701, chat_type="supergroup",
+            plain="SECRET_ACTIVE_BODY_1", html="<b>SECRET_ACTIVE_BODY_1</b>",
+            is_edit=False, update_id=1, message_date_ts=None, length_limit=4096, reason="timeout",
+        )
+        assert t1 is not None and queue.lease_due(now=now[0]) is t1
+
+        now[0] = 1030.0
+        t2 = queue.enqueue(
+            chat_id=-12, message_id=701, chat_type="supergroup",
+            plain="SECRET_SUPERSEDE_BODY_2", html="<i>SECRET_SUPERSEDE_BODY_2</i>",
+            is_edit=True, update_id=2, message_date_ts=None, length_limit=4096, reason="edit",
+        )
+        assert t2 is not None
+
+        # At t=1070, active (expires 1060) expires and promotes t2 (expires 1090),
+        # and within the SAME transaction the newer edit overwrites promoted t2.
+        now[0] = 1070.0
+        t3 = queue.enqueue(
+            chat_id=-12, message_id=701, chat_type="supergroup",
+            plain="SECRET_NEW_BODY_3", html="<u>SECRET_NEW_BODY_3</u>",
+            is_edit=True, update_id=3, message_date_ts=None, length_limit=4096, reason="edit",
+        )
+        assert t3 is not None and t3.plain == "SECRET_NEW_BODY_3" and t3.update_id == 3
+
+        if persist_tasks:
+            body_path = queue.body_storage_path
+            assert body_path is not None and body_path.exists()
+            with closing(sqlite3.connect(body_path)) as bdb:
+                rows = bdb.execute("SELECT plain, html FROM task_bodies").fetchall()
+            assert rows == [("SECRET_NEW_BODY_3", "<u>SECRET_NEW_BODY_3</u>")]
+            raw_cold = body_path.read_bytes()
+            assert b"SECRET_ACTIVE_BODY_1" not in raw_cold
+            assert b"SECRET_SUPERSEDE_BODY_2" not in raw_cold
+            assert b"SECRET_NEW_BODY_3" in raw_cold
+            raw_hot = _read_all_hot_bytes(path)
+            for token in (b"SECRET_ACTIVE_BODY_1", b"SECRET_SUPERSEDE_BODY_2", b"SECRET_NEW_BODY_3"):
+                assert token not in raw_hot
+        else:
+            bodies = list(queue._mem_bodies.values())
+            assert bodies == [("SECRET_NEW_BODY_3", "<u>SECRET_NEW_BODY_3</u>")]
+            assert not any("SECRET_SUPERSEDE_BODY_2" in p for p, _ in bodies)
+            assert not any("SECRET_ACTIVE_BODY_1" in p for p, _ in bodies)
+
+
+def test_corrupt_persistence_concurrent_read_and_run_close_no_deadlock(tmp_path):
+    async def exercise() -> None:
+        path = tmp_path / "corrupt_deadlock.db"
+        path.write_bytes(b"definitely-not-a-sqlite-database")
+        queue = ChannelTaskQueue(storage_path=path, persist_tasks=True, clock=lambda: NOW)
+        settings = ChatSettings(queue)
+        try:
+            assert queue.is_persistence_corrupt() is True
+            assert queue._read_conn is None
+
+            reads = [
+                asyncio.create_task(queue.run_read(settings.is_allowed, -10))
+                for _ in range(12)
+            ]
+            snaps = [
+                asyncio.create_task(queue.run_read(queue.inspect_post, -10, i, now=NOW, check_allowed=settings.is_allowed))
+                for i in range(6)
+            ]
+            close_task = asyncio.create_task(queue.run(queue.close))
+            results = await asyncio.wait_for(asyncio.gather(*reads, *snaps, close_task), timeout=2.0)
+            assert all(r is False for r in results[:12])
+            assert all(s.allowed is False for s in results[12:18])
+        finally:
+            queue.close()
+
+    asyncio.run(exercise())
+
+
+def test_persist_tasks_false_inspect_post_no_torn_snapshot_during_mark_unknown(tmp_path):
+    async def exercise() -> None:
+        path = tmp_path / "no_torn_snapshot.db"
+        queue = ChannelTaskQueue(storage_path=path, persist_tasks=False, clock=lambda: NOW)
+        index = ChannelReplyIndex(ttl_seconds=3600.0, queue=queue, clock=lambda: NOW)
+        try:
+            post_ids = list(range(1, 31))
+            for mid in post_ids:
+                await queue.run(index.remember_observed_without_reply, -12, mid, NOW)
+
+            torn_snapshots: list[tuple[int, bool, object]] = []
+            stop = asyncio.Event()
+            active_mid = [post_ids[0]]
+
+            async def reader_loop() -> None:
+                while not stop.is_set():
+                    mid = active_mid[0]
+                    snap = await queue.run_read(queue.inspect_post, -12, mid, now=NOW)
+                    if not snap.observed_without_reply and snap.delivery_unknown is None:
+                        torn_snapshots.append((mid, snap.observed_without_reply, snap.delivery_unknown))
+                    await asyncio.sleep(0)
+
+            reader = asyncio.create_task(reader_loop())
+            try:
+                for mid in post_ids:
+                    active_mid[0] = mid
+                    assert await queue.run(
+                        queue.mark_delivery_unknown,
+                        -12, mid, reason="TimedOut", is_edit=False, update_id=mid, message_date_ts=NOW, now=NOW,
+                    )
+                    # Post-commit snapshot must immediately see delivery_unknown.
+                    snap = await queue.run_read(queue.inspect_post, -12, mid, now=NOW)
+                    assert snap.delivery_unknown is not None and snap.delivery_unknown.reason == "TimedOut"
+            finally:
+                stop.set()
+                await reader
+
+            assert torn_snapshots == []
+        finally:
+            queue.close()
+
+    asyncio.run(exercise())
+
+
+def test_failed_lazy_body_db_and_new_hot_db_creation_leave_no_zero_byte_file(tmp_path, monkeypatch):
+    # 1. Inject failure during first lazy creation of <stem>.bodies.db -> no 0-byte leftover, later enqueue & restart succeed.
+    path = tmp_path / "lazy_body_fail.db"
+    body_path = path.with_name("lazy_body_fail.bodies.db")
+    orig_connect = sqlite3.connect
+    failed_body_once = [False]
+
+    def flaky_body_connect(target, *args, **kwargs):
+        if str(target) == str(body_path) and not failed_body_once[0]:
+            failed_body_once[0] = True
+            raise sqlite3.OperationalError("injected cold body open failure")
+        return orig_connect(target, *args, **kwargs)
+
+    with closing(ChannelTaskQueue(storage_path=path, persist_tasks=True, base_backoff_seconds=0.0, clock=lambda: NOW)) as queue:
+        assert not body_path.exists()
+        monkeypatch.setattr(sqlite3, "connect", flaky_body_connect)
+        assert queue.enqueue(
+            chat_id=-12, message_id=801, chat_type="supergroup", plain="RETRY_AFTER_TRANSIENT_ERR",
+            html=None, is_edit=False, update_id=1, message_date_ts=NOW, length_limit=4096, reason="timeout",
+        ) is None
+        assert failed_body_once[0] is True
+        assert not body_path.exists(), "failed lazy body DB creation must not leave a 0-byte file"
+
+        # Subsequent enqueue succeeds cleanly and persists across restart.
+        t = queue.enqueue(
+            chat_id=-12, message_id=801, chat_type="supergroup", plain="RETRY_AFTER_TRANSIENT_ERR",
+            html=None, is_edit=False, update_id=1, message_date_ts=NOW, length_limit=4096, reason="timeout",
+        )
+        assert t is not None and body_path.exists() and body_path.stat().st_size > 0
+
+    with closing(ChannelTaskQueue(storage_path=path, persist_tasks=True, clock=lambda: NOW + 1)) as reopened:
+        assert reopened.is_persistence_corrupt() is False
+        assert reopened.get(-12, 801).plain == "RETRY_AFTER_TRANSIENT_ERR"
+
+    # 2. Inject failure during brand-new hot .db creation -> no 0-byte leftover, next startup succeeds.
+    hot_path = tmp_path / "new_hot_fail.db"
+    failed_hot_once = [False]
+
+    def flaky_hot_connect(target, *args, **kwargs):
+        if str(target) == str(hot_path) and not failed_hot_once[0]:
+            failed_hot_once[0] = True
+            raise sqlite3.OperationalError("injected new hot db failure")
+        return orig_connect(target, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", flaky_hot_connect)
+    with closing(ChannelTaskQueue(storage_path=hot_path, persist_tasks=True, clock=lambda: NOW)) as failed_q:
+        assert failed_q.is_persistence_corrupt() is True
+    assert failed_hot_once[0] is True
+    assert not hot_path.exists(), "failed new hot DB creation must not leave a 0-byte file"
+
+    with closing(ChannelTaskQueue(storage_path=hot_path, persist_tasks=True, clock=lambda: NOW)) as clean_q:
+        assert clean_q.is_persistence_corrupt() is False
+
+
+def test_failed_cold_body_delete_marks_unhealthy_and_retries_until_erased(tmp_path, monkeypatch):
+    now = [NOW]
+    path = tmp_path / "delete_retry.db"
+    body_path = path.with_name("delete_retry.bodies.db")
+    secret = "SECRET_PENDING_DELETE_RETRY_99"
+
+    with closing(ChannelTaskQueue(storage_path=path, persist_tasks=True, base_backoff_seconds=0.0, clock=lambda: now[0])) as queue:
+        assert queue.enqueue(
+            chat_id=-12, message_id=901, chat_type="supergroup", plain=secret, html=f"<b>{secret}</b>",
+            is_edit=False, update_id=1, message_date_ts=now[0], length_limit=4096, reason="timeout",
+        ) is not None
+        assert secret.encode() in body_path.read_bytes()
+
+        orig_delete = queue._bodies.delete_many
+        should_fail = [True]
+
+        def fail_while_flagged(ids):
+            if should_fail[0]:
+                raise sqlite3.OperationalError("injected cold delete failure")
+            return orig_delete(ids)
+
+        monkeypatch.setattr(queue._bodies, "delete_many", fail_while_flagged)
+        assert queue.cancel_pending(-12, 901, update_id=1) is True
+        st = queue.stats()
+        assert st.last_persist_ok is False
+        assert st.persist_failures >= 1
+        assert queue._bodies.pending_deletes
+        assert secret.encode() in body_path.read_bytes()
+
+        # Once cold DB recovers, a subsequent prune_expired() retries pending deletes and wipes all plaintext bytes.
+        should_fail[0] = False
+        queue.prune_expired(now=now[0])
+        assert not queue._bodies.pending_deletes
+        assert queue.stats().last_persist_ok is True
+        assert secret.encode() not in body_path.read_bytes()
+        assert secret.encode() not in _read_all_hot_bytes(path)
