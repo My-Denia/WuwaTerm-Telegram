@@ -1240,31 +1240,21 @@ def test_channel_queue_lease_id_prevents_old_cancelled_task_from_expiring_promot
 def test_partial_delivery_persists_across_restart_and_completes_only_after_remaining_chunk(
     monkeypatch, sample_db, tmp_path
 ):
-    import json
-
     _install_partial_delivery_translator(monkeypatch)
 
     now = [time.time()]
-    reply_path = tmp_path / "channel_replies.json"
     queue_path = tmp_path / "channel_queue.db"
 
-    # Legacy file without expected_chunks loads as complete (backward compatibility).
-    reply_path.write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "entries": [
-                    {
-                        "chat_id": -2001,
-                        "message_id": 5949,
-                        "expires_at": now[0] + 3600.0,
-                        "reply_message_ids": [8999],
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
+    # Pre-existing complete reply stays non-partial and returns role=="done".
+    seed_queue = ChannelTaskQueue(
+        post_max_age_seconds=86400.0,
+        storage_path=queue_path,
+        clock=lambda: now[0],
     )
+    ChannelReplyIndex(ttl_seconds=3600.0, queue=seed_queue, clock=lambda: now[0]).remember_many(
+        -2001, 5949, (8999,), now=now[0]
+    )
+    seed_queue.close()
 
 
     # Process 1: Chunk 0 sends (9001), chunk 1 raises RetryAfter -> flush to disk.
@@ -1991,58 +1981,54 @@ def test_t2_waiting_edit_and_supersede_respect_unknown_tombstone(
     asyncio.run(exercise())
 
     # Queued supersede recovery must also check unknown record and never auto-send.
-    import json
-
-    storage = tmp_path / "supersede_unknown.json"
+    storage = tmp_path / "supersede_unknown.db"
     now = 2000.0
-    storage.write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "tasks": [],
-                "supersede": [
-                    {
-                        "task_id": "-2001:6401:1",
-                        "chat_id": -2001,
-                        "message_id": 6401,
-                        "chat_type": "supergroup",
-                        "plain": "待恢复的编辑正文SECRET",
-                        "html": None,
-                        "is_edit": True,
-                        "update_id": 302,
-                        "message_date_ts": now,
-                        "length_limit": 4096,
-                        "state": "pending",
-                        "attempts": 0,
-                        "created_at": now,
-                        "updated_at": now,
-                        "next_attempt_at": now,
-                        "expires_at": now + 3600.0,
-                        "last_reason": "timeout",
-                    }
-                ],
-                "deliveries": [
-                    {
-                        "chat_id": -2001,
-                        "message_id": 6401,
-                        "state": "delivering",
-                        "is_edit": False,
-                        "update_id": 301,
-                        "message_date_ts": now,
-                        "recorded_at": now,
-                        "updated_at": now,
-                        "expires_at": now + 86400.0,
-                        "reason": "delivering",
-                        "expected_chunks": 1,
-                        "source": "queue",
-                        "chat_type": "supergroup",
-                        "length_limit": 4096,
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
+    seed_q = ChannelTaskQueue(
+        post_max_age_seconds=86400.0,
+        storage_path=storage,
+        clock=lambda: now,
     )
+    t_orig = seed_q.enqueue(
+        chat_id=-2001,
+        message_id=6401,
+        chat_type="supergroup",
+        plain="原帖正文",
+        html=None,
+        is_edit=False,
+        update_id=301,
+        message_date_ts=now,
+        length_limit=4096,
+        reason="timeout",
+        initial_delay_seconds=0.0,
+    )
+    assert t_orig is not None
+    leased = seed_q.lease_due(now=now)
+    assert leased is not None
+    assert seed_q.begin_delivery(
+        chat_id=-2001,
+        message_id=6401,
+        is_edit=False,
+        update_id=301,
+        message_date_ts=now,
+        expected_chunks=1,
+        lease_id=leased.lease_id,
+        source="queue",
+        now=now,
+    ).ok
+    assert seed_q.enqueue(
+        chat_id=-2001,
+        message_id=6401,
+        chat_type="supergroup",
+        plain="待恢复的编辑正文SECRET",
+        html=None,
+        is_edit=True,
+        update_id=302,
+        message_date_ts=now,
+        length_limit=4096,
+        reason="timeout",
+        initial_delay_seconds=0.0,
+    ) is not None
+    seed_q.close()
     reloaded = ChannelTaskQueue(
         post_max_age_seconds=86400.0,
         storage_path=storage,
@@ -2795,24 +2781,6 @@ def test_t2_edit_buffered_during_delivery_is_blocked_or_promoted_after_restart(t
         ) == [6710, 6711]
 
     original_db_bytes = queue_path.read_bytes()
-    # An older queue exports the buffered edit separately from its original.
-    from wuwaterm_telegram.channel_queue import export_queue_to_legacy_json
-    import json
-
-    old = tmp_path / "v1"
-    old.mkdir()
-    legacy = old / "channel_queue.json"
-    export_queue_to_legacy_json(queue_path, legacy)
-    payload = json.loads(legacy.read_text())
-    payload["delivery_supersede"] = [r for r in payload["supersede"] if r["message_id"] == 6710]
-    payload["supersede"] = [r for r in payload["supersede"] if r["message_id"] != 6710]
-    legacy.write_text(json.dumps(payload))
-    (old / "channel_replies.json").write_text(json.dumps({
-        "version": 1, "entries": [{"chat_id": -2001, "message_id": 6710,
-                                    "expires_at": now[0] + 300, "reply_message_ids": [9710]}],
-    }))
-    migrated = ChannelTaskQueue(storage_path=legacy, clock=lambda: now[0] + 1)
-    assert migrated.get(-2001, 6710).update_id == 101
 
     # Recovery without a complete reply -> 6710 becomes DELIVERY_UNKNOWN
     # and its buffered edit is blocked & wiped (never auto-sent).
@@ -2841,213 +2809,120 @@ def test_t2_edit_buffered_during_delivery_is_blocked_or_promoted_after_restart(t
 
 
 @pytest.mark.parametrize(
-    "raw_content,expected_error",
+    "setup_kind,expected_error",
     [
-        ("{corrupt json", "persistence_corrupt_json"),
-        (f'{{"version":1,"tasks":[{{"expires_at":{"9" * 5000}}}]}}', "persistence_corrupt_json"),
-        ('{"version":99,"tasks":[]}', "persistence_invalid_schema"),
-        ('{"version":1,"tasks":{}}', "persistence_invalid_tasks"),
-        ('{"version":1,"tasks":[],"deliveries":[{"bad":"row"}]}', "persistence_invalid_deliveries"),
+        ("corrupt_bytes", "persistence_corrupt_db"),
+        ("empty_db", "persistence_corrupt_db"),
+        ("v1_schema", "persistence_invalid_schema"),
     ],
 )
 def test_t2_corrupt_queue_file_fails_closed_preserves_file_and_blocks_delivery(
-    sample_db, tmp_path, raw_content, expected_error
+    sample_db, tmp_path, setup_kind, expected_error
 ):
+    import sqlite3
+
     # First-boot empty directory (missing file) MUST NOT lock.
     fresh_queue = ChannelTaskQueue(
         post_max_age_seconds=86400.0,
-        storage_path=tmp_path / "nonexistent_queue.json",
+        storage_path=tmp_path / "nonexistent_queue.db",
     )
     assert fresh_queue.is_persistence_corrupt() is False
     assert fresh_queue.stats().persistence_corrupt is False
+    fresh_queue.close()
 
-    # Existing corrupt/invalid file fails closed and preserves original bytes untouched.
-    corrupt_path = tmp_path / "channel_queue.json"
-    corrupt_path.write_text(raw_content, encoding="utf-8")
+    # Existing corrupt/incompatible DB fails closed and preserves original bytes untouched.
+    corrupt_path = tmp_path / "channel_queue.db"
+    if setup_kind == "corrupt_bytes":
+        corrupt_path.write_bytes(b"not a valid sqlite database")
+    elif setup_kind == "empty_db":
+        corrupt_path.write_bytes(b"")
+    else:
+        with sqlite3.connect(corrupt_path) as conn:
+            conn.execute("PRAGMA user_version=1")
+            conn.execute("CREATE TABLE queue_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT")
+            conn.commit()
+    raw_bytes = corrupt_path.read_bytes()
 
     queue = ChannelTaskQueue(
         post_max_age_seconds=86400.0,
         storage_path=corrupt_path,
     )
-    assert queue.is_persistence_corrupt() is True
-    assert queue.persistence_error() == expected_error
-    assert corrupt_path.read_text(encoding="utf-8") == raw_content
+    try:
+        assert queue.is_persistence_corrupt() is True
+        assert queue.persistence_error() == expected_error
+        assert corrupt_path.read_bytes() == raw_bytes
 
-    # Queue operations fail closed and never overwrite the corrupt file.
-    assert (
-        queue.enqueue(
+        # Queue operations fail closed and never overwrite the corrupt file.
+        assert (
+            queue.enqueue(
+                chat_id=-2001,
+                message_id=6801,
+                chat_type="supergroup",
+                plain="今汐",
+                html=None,
+                is_edit=False,
+                update_id=1,
+                message_date_ts=time.time(),
+                length_limit=4096,
+                reason="timeout",
+            )
+            is None
+        )
+        assert queue.lease_due() is None
+        start_res = queue.begin_delivery(
             chat_id=-2001,
             message_id=6801,
-            chat_type="supergroup",
-            plain="今汐",
-            html=None,
             is_edit=False,
             update_id=1,
             message_date_ts=time.time(),
-            length_limit=4096,
-            reason="timeout",
-        )
-        is None
-    )
-    assert queue.lease_due() is None
-    start_res = queue.begin_delivery(
-        chat_id=-2001,
-        message_id=6801,
-        is_edit=False,
-        update_id=1,
-        message_date_ts=time.time(),
-        expected_chunks=1,
-        source="direct",
-    )
-    assert start_res.ok is False
-    assert start_res.reason == "persistence_corrupt"
-    assert queue.discard_delivery_unknown(-2001, 6801) == (False, "persistence_corrupt")
-    asyncio.run(queue.stop())
-    assert corrupt_path.read_text(encoding="utf-8") == raw_content
-
-    # Direct channel post (even exact dictionary hit) is blocked with 0 channel sends.
-    bot = _FakeBot()
-    context = _make_context(sample_db, bot=bot, queue=queue)
-    msg = _FakeMessage(6802, "今汐")
-    msg.text_html = None
-    upd = SimpleNamespace(
-        update_id=2,
-        effective_message=msg,
-        effective_chat=SimpleNamespace(id=-2001, type="supergroup"),
-        effective_user=None,
-    )
-    asyncio.run(channel_post_handler(upd, context))
-    assert msg.replies == []
-    assert not any(chat_id == -2001 for chat_id, _, _, _ in bot.sent)
-
-    # /status surfaces corrupt state without leaking filesystem paths.
-    status_msg = _FakeMessage(6803, "/status")
-    status_upd = SimpleNamespace(
-        effective_message=status_msg,
-        effective_chat=SimpleNamespace(id=11, type="private"),
-        effective_user=SimpleNamespace(id=11),
-    )
-    asyncio.run(status_command(status_upd, context))
-    reply = status_msg.replies[0][0]
-    assert f"Channel queue persistence health: corrupt ({expected_error})" in reply
-    assert str(tmp_path) not in reply
-    assert corrupt_path.name not in reply
-
-    # Explicit owner recovery archives corrupt file as backup and unlocks delivery.
-    ok, reset_status = queue.reset_corrupt_persistence(backup=True)
-    assert ok is True and reset_status == "reset"
-    assert queue.is_persistence_corrupt() is False
-    backups = list(tmp_path.glob("channel_queue.json.corrupt.*.bak"))
-    assert len(backups) == 1
-    assert backups[0].read_text(encoding="utf-8") == raw_content
-    asyncio.run(channel_post_handler(upd, context))
-    assert len(msg.replies) == 1
-
-
-def _valid_task_row(msg_id: int, state: str = "pending", now: float = 5000.0) -> dict:
-    return {
-        "task_id": f"-2001:{msg_id}:1",
-        "chat_id": -2001,
-        "message_id": msg_id,
-        "chat_type": "supergroup",
-        "plain": f"BODY_{msg_id}",
-        "html": None,
-        "is_edit": False,
-        "update_id": msg_id,
-        "message_date_ts": now,
-        "length_limit": 4096,
-        "state": state,
-        "attempts": 0,
-        "created_at": now,
-        "updated_at": now,
-        "next_attempt_at": now,
-        "expires_at": now + 3600.0,
-        "last_reason": "timeout",
-    }
-
-
-def _valid_delivery_row(
-    msg_id: int, state: str = "delivery_unknown", now: float = 5000.0
-) -> dict:
-    return {
-        "chat_id": -2001,
-        "message_id": msg_id,
-        "state": state,
-        "is_edit": True,
-        "update_id": msg_id,
-        "message_date_ts": now,
-        "recorded_at": now,
-        "updated_at": now,
-        "expires_at": now + 86400.0,
-        "reason": "TimedOut",
-        "expected_chunks": 1,
-        "source": "queue",
-        "chat_type": "supergroup",
-        "length_limit": 4096,
-    }
-
-
-@pytest.mark.parametrize(
-    "case_name,payload_factory,expected_error",
-    [
-        ("task_terminal_state", lambda: {"version": 1, "tasks": [_valid_task_row(6900, "pending"), _valid_task_row(6901, "completed")]}, "persistence_invalid_tasks"),
-        ("task_missing_is_edit", lambda: {"version": 1, "tasks": [{k: v for k, v in _valid_task_row(6901).items() if k != "is_edit"}]}, "persistence_invalid_tasks"),
-        ("task_bool_chat_id", lambda: {"version": 1, "tasks": [{**_valid_task_row(6901), "chat_id": True}]}, "persistence_invalid_tasks"),
-        ("task_overflow_float", lambda: {"version": 1, "tasks": [{**_valid_task_row(6901), "expires_at": 10**400}]}, "persistence_invalid_tasks"),
-        ("supersede_invalid_state", lambda: {"version": 1, "tasks": [_valid_task_row(6900, "pending")], "supersede": [_valid_task_row(6901, "completed")]}, "persistence_invalid_supersede"),
-        ("delivery_supersede_invalid_state", lambda: {"version": 1, "tasks": [], "delivery_supersede": [_valid_task_row(6901, "failed")]}, "persistence_invalid_delivery_supersede"),
-        ("delivery_missing_is_edit", lambda: {"version": 1, "tasks": [], "deliveries": [{k: v for k, v in _valid_delivery_row(6901).items() if k != "is_edit"}]}, "persistence_invalid_deliveries"),
-        ("version_bool", lambda: {"version": True, "tasks": []}, "persistence_invalid_schema"),
-    ],
-)
-def test_t2_corrupt_task_and_supersede_rows_fail_closed(
-    tmp_path, case_name, payload_factory, expected_error
-):
-    import json
-
-    now = 5001.0
-    path = tmp_path / f"queue_{case_name}.json"
-    original_raw = json.dumps(payload_factory(), ensure_ascii=False)
-    path.write_text(original_raw, encoding="utf-8")
-
-    # Even when reply_index already holds a complete original reply for 6901,
-    # a corrupt row (e.g. missing `is_edit`) MUST fail closed instead of being
-    # defaulted to is_edit=False and falsely cleared as completed.
-    (tmp_path / "channel_replies.json").write_text(json.dumps({
-        "version": 1, "entries": [{"chat_id": -2001, "message_id": 6901,
-                                   "expires_at": now + 100, "reply_message_ids": [9901]}],
-    }))
-
-    queue = ChannelTaskQueue(
-        post_max_age_seconds=86400.0,
-        storage_path=path,
-        clock=lambda: now,
-    )
-    assert queue.is_persistence_corrupt() is True
-    assert queue.persistence_error() == expected_error
-    # Corrupt file MUST NOT be overwritten or silently stripped on load or stop.
-    assert path.read_text(encoding="utf-8") == original_raw
-    # Nothing from earlier valid rows may leak into active queue/counts.
-    stats = queue.stats()
-    assert stats.pending == 0
-    assert stats.delivery_unknown == 0
-    assert stats.completed == 0
-    assert queue.lease_due(now=now) is None
-    assert (
-        queue.begin_delivery(
-            chat_id=-2001,
-            message_id=6900,
-            is_edit=False,
-            update_id=1,
-            message_date_ts=now,
             expected_chunks=1,
             source="direct",
-            now=now,
-        ).reason
-        == "persistence_corrupt"
-    )
-    asyncio.run(queue.stop())
-    assert path.read_text(encoding="utf-8") == original_raw
+        )
+        assert start_res.ok is False
+        assert start_res.reason == "persistence_corrupt"
+        assert queue.discard_delivery_unknown(-2001, 6801) == (False, "persistence_corrupt")
+        asyncio.run(queue.stop())
+        assert corrupt_path.read_bytes() == raw_bytes
+
+        # Direct channel post (even exact dictionary hit) is blocked with 0 channel sends.
+        bot = _FakeBot()
+        context = _make_context(sample_db, bot=bot, queue=queue)
+        msg = _FakeMessage(6802, "今汐")
+        msg.text_html = None
+        upd = SimpleNamespace(
+            update_id=2,
+            effective_message=msg,
+            effective_chat=SimpleNamespace(id=-2001, type="supergroup"),
+            effective_user=None,
+        )
+        asyncio.run(channel_post_handler(upd, context))
+        assert msg.replies == []
+        assert not any(chat_id == -2001 for chat_id, _, _, _ in bot.sent)
+
+        # /status surfaces corrupt state without leaking filesystem paths.
+        status_msg = _FakeMessage(6803, "/status")
+        status_upd = SimpleNamespace(
+            effective_message=status_msg,
+            effective_chat=SimpleNamespace(id=11, type="private"),
+            effective_user=SimpleNamespace(id=11),
+        )
+        asyncio.run(status_command(status_upd, context))
+        reply = status_msg.replies[0][0]
+        assert f"Channel queue persistence health: corrupt ({expected_error})" in reply
+        assert str(tmp_path) not in reply
+        assert corrupt_path.name not in reply
+
+        # Explicit owner recovery archives corrupt file as backup and unlocks delivery.
+        ok, reset_status = queue.reset_corrupt_persistence(backup=True)
+        assert ok is True and reset_status == "reset"
+        assert queue.is_persistence_corrupt() is False
+        backups = list(tmp_path.glob("channel_queue.db.corrupt.*.bak"))
+        assert len(backups) == 1
+        assert backups[0].read_bytes() == raw_bytes
+        asyncio.run(channel_post_handler(upd, context))
+        assert len(msg.replies) == 1
+    finally:
+        queue.close()
 
 
 def test_telegram_deadline_survives_initial_and_queued_delivery(monkeypatch, sample_db):
@@ -3128,80 +3003,8 @@ def test_newer_edits_keep_retry_deadlines_across_promotion_and_restart(tmp_path)
 
 
 # ---------------------------------------------------------------------------
-# 7. SQLite queue: migration, secure_delete, corrupt WAL & zero idle polling
+# 7. SQLite queue: secure_delete, unexpected WAL fail-closed & zero idle polling
 # ---------------------------------------------------------------------------
-
-
-def test_sqlite_queue_migrates_legacy_json_once_and_fails_closed_on_corrupt_legacy_json(
-    tmp_path,
-):
-    import json
-
-    now = [6000.0]
-    legacy_json = tmp_path / "channel_queue.json"
-    db_path = tmp_path / "channel_queue.db"
-    payload = {
-        "version": 1,
-        "tasks": [
-            _valid_task_row(7201, "pending", now=now[0]),
-            _valid_task_row(7202, "translating", now=now[0]),
-        ],
-        "supersede": [
-            {**_valid_task_row(7202, "pending", now=now[0]), "update_id": 9000, "plain": "EDIT_7202"},
-            {**_valid_task_row(7203, "pending", now=now[0]), "plain": "BLOCKED_BY_DELIVERING"},
-        ],
-        "deliveries": [
-            _valid_delivery_row(7203, "delivering", now=now[0]),
-            _valid_delivery_row(7204, "delivery_unknown", now=now[0]),
-        ],
-    }
-    legacy_json.write_text(json.dumps(payload), encoding="utf-8")
-
-    # Opening channel_queue.db migrates channel_queue.json once and renames it.
-    queue = ChannelTaskQueue(
-        post_max_age_seconds=86400.0,
-        storage_path=db_path,
-        clock=lambda: now[0] + 1.0,
-    )
-    try:
-        assert queue.is_persistence_corrupt() is False
-        assert db_path.exists()
-        assert not legacy_json.exists()
-        backups = list(tmp_path.glob("channel_queue.json.migrated.*.bak"))
-        assert len(backups) == 1
-        if os.name == "posix":
-            assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
-            assert stat.S_IMODE(backups[0].stat().st_mode) == 0o600
-
-        # Active tasks migrated as PENDING; newer supersede replaced older task.
-        t1 = queue.get(-2001, 7201)
-        t2 = queue.get(-2001, 7202)
-        assert t1 is not None and t1.state == ChannelTaskState.PENDING
-        assert t2 is not None and t2.state == ChannelTaskState.PENDING and t2.plain == "EDIT_7202"
-        # DELIVERING converted to DELIVERY_UNKNOWN and blocked its buffered supersede.
-        assert queue.has_delivery_unknown(-2001, 7203) is True
-        assert queue.has_delivery_unknown(-2001, 7204) is True
-        assert queue.get(-2001, 7203) is None
-        assert b"BLOCKED_BY_DELIVERING" not in _queue_disk_bytes(db_path)
-    finally:
-        queue.close()
-
-    # Corrupt legacy JSON when DB does not exist fails closed without creating DB or modifying JSON.
-    bad_dir = tmp_path / "bad_legacy"
-    bad_dir.mkdir()
-    bad_json = bad_dir / "channel_queue.json"
-    bad_db = bad_dir / "channel_queue.db"
-    bad_raw = '{"version":1,"tasks":[{"bad":true}]}'
-    bad_json.write_text(bad_raw, encoding="utf-8")
-
-    locked = ChannelTaskQueue(post_max_age_seconds=86400.0, storage_path=bad_db)
-    try:
-        assert locked.is_persistence_corrupt() is True
-        assert locked.persistence_error() == "persistence_invalid_tasks"
-        assert not bad_db.exists()
-        assert bad_json.read_text(encoding="utf-8") == bad_raw
-    finally:
-        locked.close()
 
 
 def test_sqlite_queue_secure_delete_erases_body_bytes_on_complete_unknown_and_expiry(
@@ -3329,42 +3132,23 @@ def _legacy_wal_snapshot(db_path):
         queue.close()
 
 
-def test_sqlite_queue_upgrades_live_v0209_wal(tmp_path):
-    db = tmp_path / "queue.db"
-    _legacy_wal_snapshot(db)
-    queue = ChannelTaskQueue(storage_path=db, clock=lambda: 8000.0)
-    try:
-        assert queue._conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
-        assert queue.get(-2001, 7401).plain == "ACTIVE_WAL_ROW"
-        assert queue.has_delivery_unknown(-2001, 7402)
-        assert b"ACTIVE_WAL_ROW" in _queue_disk_bytes(db)
-    finally:
-        queue.close()
-
-
-@pytest.mark.parametrize("damage", ["commit_body", "commit_salt", "middle_salt"])
-def test_sqlite_queue_corrupt_wal_fails_closed_and_reset_backs_up_all_sidecars(tmp_path, damage):
+def test_sqlite_queue_unexpected_wal_fails_closed_and_reset_backs_up_all_sidecars(tmp_path):
     now = [8000.0]
-    wal_dir = tmp_path / "corrupt_wal_case"
+    wal_dir = tmp_path / "unexpected_wal_case"
     wal_dir.mkdir()
     db_path = wal_dir / "channel_queue.db"
     _legacy_wal_snapshot(db_path)
     wal_path = Path(f"{db_path}-wal")
-    wal_raw = bytearray(wal_path.read_bytes())
-    frame_size = 24 + int.from_bytes(wal_raw[8:12], "big")
-    assert len(wal_raw) >= 32 + 3 * frame_size
-    offset = {"commit_body": -1, "commit_salt": -frame_size + 8, "middle_salt": 32 + frame_size + 8}
-    wal_raw[offset[damage]] ^= 0xFF
-    corrupt_wal_bytes = bytes(wal_raw)
-    wal_path.write_bytes(corrupt_wal_bytes)
+    wal_bytes = wal_path.read_bytes()
     Path(f"{db_path}-shm").write_bytes(b"shm-sidecar-bytes")
 
+    # Even a valid pre-0.20.10 WAL snapshot now fails closed without opening SQLite.
     locked_wal = ChannelTaskQueue(
         post_max_age_seconds=86400.0, storage_path=db_path, clock=lambda: now[0]
     )
     try:
         assert locked_wal.is_persistence_corrupt() is True
-        assert locked_wal.persistence_error() == "persistence_corrupt_wal"
+        assert locked_wal.persistence_error() == "persistence_unexpected_wal"
         assert locked_wal.begin_delivery(
             chat_id=-2001,
             message_id=7402,
@@ -3375,8 +3159,8 @@ def test_sqlite_queue_corrupt_wal_fails_closed_and_reset_backs_up_all_sidecars(t
             source="direct",
             now=now[0],
         ).reason == "persistence_corrupt"
-        # Corrupt sidecar preserved untouched.
-        assert wal_path.read_bytes() == corrupt_wal_bytes
+        # Sidecar preserved untouched.
+        assert wal_path.read_bytes() == wal_bytes
 
         # Owner reset backs up .db, .db-wal, and .db-shm together and creates a clean DB.
         ok, status = locked_wal.reset_corrupt_persistence(backup=True)
@@ -3563,69 +3347,6 @@ def test_sqlite_queue_mark_unknown_write_failure_still_blocks_resend_and_flushes
         reopened.close()
 
 
-def test_sqlite_queue_legacy_migration_marker_prevents_replay_after_rename_failure(
-    monkeypatch, tmp_path
-):
-    import json
-
-    now = [9200.0]
-    legacy_json = tmp_path / "channel_queue.json"
-    db_path = tmp_path / "channel_queue.db"
-    legacy_json.write_text(
-        json.dumps({"version": 1, "tasks": [_valid_task_row(7801, "pending", now=now[0])]}),
-        encoding="utf-8",
-    )
-
-    orig_replace = os.replace
-
-    def fail_legacy_rename(src, dst):
-        if Path(src) == legacy_json:
-            raise OSError("simulated rename failure")
-        return orig_replace(src, dst)
-
-    monkeypatch.setattr(os, "replace", fail_legacy_rename)
-    q1 = ChannelTaskQueue(
-        post_max_age_seconds=86400.0, storage_path=db_path, clock=lambda: now[0] + 1.0
-    )
-    try:
-        # Data was imported and committed, even though legacy JSON could not be renamed.
-        assert q1.get(-2001, 7801) is not None
-        assert legacy_json.exists()
-        # Complete the migrated task, then leave new in-flight work before crashing.
-        q1.complete(-2001, 7801, now=now[0] + 2.0)
-        q1.enqueue(
-            chat_id=-2001, message_id=7802, chat_type="supergroup", plain="inflight",
-            html=None, is_edit=False, update_id=2, message_date_ts=now[0],
-            length_limit=4096, reason="test", initial_delay_seconds=0.0,
-        )
-        leased = q1.lease_due(now=now[0] + 2.0)
-        assert leased is not None and leased.state == ChannelTaskState.TRANSLATING
-        started = q1.begin_delivery(
-            chat_id=-2001, message_id=7803, is_edit=False, update_id=3,
-            message_date_ts=now[0], expected_chunks=1, now=now[0] + 2.0,
-        )
-        assert started.ok
-    finally:
-        q1.close()
-
-    # Restore os.replace and restart: MUST NOT re-import legacy JSON, MUST archive it AND recover DB.
-    monkeypatch.setattr(os, "replace", orig_replace)
-    q2 = ChannelTaskQueue(
-        post_max_age_seconds=86400.0, storage_path=db_path, clock=lambda: now[0] + 3.0
-    )
-    try:
-        assert q2.get(-2001, 7801) is None
-        recovered_task = q2.get(-2001, 7802)
-        assert recovered_task is not None
-        assert recovered_task.state == ChannelTaskState.PENDING and recovered_task.lease_id is None
-        recovered_unknown = q2.get_delivery_unknown(-2001, 7803, now=now[0] + 3.0)
-        assert recovered_unknown is not None and recovered_unknown.reason == "crash_during_delivery"
-        assert not legacy_json.exists()
-        assert len(list(tmp_path.glob("channel_queue.json.migrated.*.bak"))) == 1
-    finally:
-        q2.close()
-
-
 def test_sqlite_queue_shrink_max_size_keeps_superseded_edit_of_earlier_active_post(tmp_path):
     now = [9250.0]
     db_path = tmp_path / "shrink.db"
@@ -3664,41 +3385,10 @@ def test_sqlite_queue_shrink_max_size_keeps_superseded_edit_of_earlier_active_po
         q2.close()
 
 
-def test_sqlite_queue_legacy_exists_permission_error_locks_fail_closed(monkeypatch, tmp_path):
-    db_path = tmp_path / "perm.db"
-    orig_exists = Path.exists
-
-    def deny_legacy_json(self):
-        if self.name == "perm.json":
-            raise PermissionError("blocked")
-        return orig_exists(self)
-
-    monkeypatch.setattr(Path, "exists", deny_legacy_json)
-    q = ChannelTaskQueue(storage_path=db_path)
-    try:
-        assert q.is_persistence_corrupt()
-        assert q.persistence_error() == "persistence_insecure_permissions"
-    finally:
-        q.close()
-
-
 def test_sqlite_queue_int64_overflow_fails_closed_and_rolls_back_cleanly(tmp_path):
-    import json
-
     now = [9300.0]
-    # 1) Legacy JSON int outside SQLite int64 fails closed.
-    bad_json = tmp_path / "overflow_legacy.json"
-    bad_row = {**_valid_task_row(7901, "pending", now=now[0]), "chat_id": 1 << 63}
-    bad_json.write_text(json.dumps({"version": 1, "tasks": [bad_row]}), encoding="utf-8")
-    locked = ChannelTaskQueue(storage_path=bad_json, clock=lambda: now[0])
-    try:
-        assert locked.is_persistence_corrupt() is True
-        assert locked.persistence_error() == "persistence_invalid_tasks"
-    finally:
-        locked.close()
-
-    # 2) Runtime OverflowError inside a write tx rolls back cleanly (in_transaction=False)
-    #    so the next valid write succeeds.
+    # Runtime OverflowError inside a write tx rolls back cleanly (in_transaction=False)
+    # so the next valid write succeeds.
     queue = ChannelTaskQueue(
         storage_path=tmp_path / "overflow_runtime.db", clock=lambda: now[0]
     )

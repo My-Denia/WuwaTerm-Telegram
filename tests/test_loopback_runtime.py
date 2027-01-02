@@ -228,7 +228,11 @@ def test_real_sdk_polling_handlers_and_persistent_channel_restart(sample_db, tmp
     sample_db.chmod(0o444)
     state_dir = tmp_path / 'state'
     state_dir.mkdir()
-    (state_dir / "chat_settings.json").write_text('{"allowed":[-2001]}')
+    from wuwaterm_telegram.settings import ChatSettings
+
+    seed_queue = ChannelTaskQueue(storage_path=state_dir / "channel_queue.db")
+    ChatSettings(seed_queue).allow(-2001)
+    seed_queue.close()
     with loopback_service() as (state, base):
         state.enqueue(*[_private_command(i + 1, name) for i, name in
                         enumerate(('tr', 'term', 'sentence', 'sent'))],

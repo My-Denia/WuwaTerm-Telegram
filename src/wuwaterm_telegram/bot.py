@@ -7,7 +7,6 @@ import logging
 import math
 import os
 import re
-import tempfile
 import time
 import traceback
 from collections import Counter
@@ -56,7 +55,6 @@ from .channel_queue import (
     DEFAULT_SHUTDOWN_DELIVERY_GRACE_SECONDS,
 )
 from .channel_reply_index import ChannelReplyIndex
-from .state_validation import LegacyReplies, LegacySettings
 from .channel_runtime import ChannelRuntime
 from .core_backend import (
     CoreBackendError,
@@ -99,7 +97,6 @@ from .runtime_keys import (
     RATE_LIMITER_KEY,
     REJECT_LIMITER_KEY,
 )
-from .state_files import has_migration_archive, sync_parent
 from .settings import ChatSettings
 from .state_paths import state_paths
 from .telegram_html import (
@@ -412,7 +409,6 @@ class BotConfig:
     channel_operation_max_seconds: float = DEFAULT_CHANNEL_OPERATION_MAX_SECONDS
     channel_max_pending: int = 16
     channel_llm_calls_per_minute: int = 60
-    channel_reply_index_path: str | None = None
     channel_samples_path: str | None = None
     channel_queue_max_size: int = DEFAULT_QUEUE_MAX_SIZE
     channel_queue_ttl_seconds: int = int(DEFAULT_QUEUE_TTL_SECONDS)
@@ -449,7 +445,6 @@ class BotConfig:
             channel_operation_max_seconds=_env_float("WUWATERM_CHANNEL_OPERATION_MAX_SECONDS", DEFAULT_CHANNEL_OPERATION_MAX_SECONDS, minimum=1.0, maximum=3600.0),
             channel_max_pending=_env_int("WUWATERM_CHANNEL_MAX_PENDING", 16, minimum=0, maximum=1024),
             channel_llm_calls_per_minute=_env_int("WUWATERM_CHANNEL_LLM_CALLS_PER_MINUTE", 60, minimum=1, maximum=10000),
-            channel_reply_index_path=_env_opt_str("WUWATERM_CHANNEL_REPLY_INDEX_PATH"),
             channel_samples_path=_env_opt_str("WUWATERM_CHANNEL_SAMPLES_PATH"),
             channel_queue_max_size=_env_int("WUWATERM_CHANNEL_QUEUE_MAX_SIZE", DEFAULT_QUEUE_MAX_SIZE, minimum=1, maximum=4096),
             channel_queue_ttl_seconds=_env_int("WUWATERM_CHANNEL_QUEUE_TTL_SECONDS", int(DEFAULT_QUEUE_TTL_SECONDS), minimum=10, maximum=86400),
@@ -929,8 +924,6 @@ def create_application(
         llm_calls_per_minute=config.channel_llm_calls_per_minute,
     )
     app.bot_data[CHANNEL_OPERATIONS_KEY] = ChannelOperationRegistry()
-    settings_path = _chat_settings_path_from_env(db_path)
-    replies_path = _channel_reply_index_path(config, db_path)
     queue = ChannelTaskQueue(
         max_size=config.channel_queue_max_size,
         ttl_seconds=float(config.channel_queue_ttl_seconds),
@@ -940,8 +933,6 @@ def create_application(
         shutdown_delivery_grace_seconds=config.channel_shutdown_delivery_grace_seconds,
         storage_path=_channel_queue_path(config, db_path),
         persist_tasks=config.channel_queue_persist,
-        legacy_settings=settings_path if os.getenv("WUWATERM_SETTINGS_PATH") or settings_path.exists() else None,
-        legacy_replies=replies_path if config.channel_reply_index_path or replies_path.exists() else None,
     )
     app.bot_data[CHANNEL_QUEUE_KEY] = queue
     app.bot_data[CHANNEL_REPLY_INDEX_KEY] = ChannelReplyIndex(
@@ -1070,105 +1061,16 @@ async def _close_backend_on_shutdown(application: Application) -> None:
 
 
 def _channel_queue_path(config: BotConfig, db_path: str | Path) -> Path:
-    return _state_file_path(
+    paths = state_paths(
         db_path,
         filename="channel_queue.db",
         explicit_path=config.channel_queue_path,
-        label="channel retry queue",
-    )
-
-
-def _chat_settings_path_from_env(db_path: str | Path) -> Path:
-    """Return the settings path with an optional state-dir migration.
-
-    Custom explicit file paths are still respected. When the supported Docker
-    layout sets WUWATERM_STATE_DIR, old DB-adjacent explicit paths are treated
-    as legacy deployment configuration and copied once into the writable state
-    directory.
-    """
-    return _state_file_path(
-        db_path,
-        filename="chat_settings.json",
-        explicit_path=os.getenv("WUWATERM_SETTINGS_PATH", "").strip() or None,
-        label="chat settings",
-    )
-
-
-def _channel_reply_index_path(config: BotConfig, db_path: str | Path) -> Path:
-    return _state_file_path(
-        db_path,
-        filename="channel_replies.json",
-        explicit_path=config.channel_reply_index_path,
-        label="channel reply index",
-    )
-
-
-def _state_file_path(
-    db_path: str | Path,
-    *,
-    filename: str,
-    explicit_path: str | Path | None,
-    label: str,
-) -> Path:
-    paths = state_paths(
-        db_path,
-        filename=filename,
-        explicit_path=explicit_path,
         state_dir=os.getenv("WUWATERM_STATE_DIR", "").strip() or None,
     )
     if paths.migration_target is not None and paths.legacy != paths.effective:
-        if filename == "channel_queue.db":
-            if paths.legacy.exists() and not paths.effective.exists():
-                raise StateMigrationError("move the stopped queue database and its journals to the state directory")
-            return paths.effective
-        if has_migration_archive(paths.effective):
-            return paths.effective
-        _migrate_legacy_state_file(paths.legacy, paths.migration_target, label=label)
+        if paths.legacy.exists() and not paths.effective.exists():
+            raise StateMigrationError("move the stopped queue database and its journals to the state directory")
     return paths.effective
-
-
-def _migrate_legacy_state_file(legacy: Path, target: Path, *, label: str) -> None:
-    if target.exists():
-        if legacy.exists():
-            _validate_state_file(target, label=label)
-        return
-    if not legacy.exists():
-        return
-    if legacy.resolve(strict=False) == target.resolve(strict=False):
-        return
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(
-        prefix=f".{target.name}.migrate.", dir=target.parent
-    )
-    tmp_path = Path(tmp)
-    try:
-        with os.fdopen(fd, "wb") as file:
-            file.write(legacy.read_bytes())
-            file.flush()
-            os.fsync(file.fileno())
-        _validate_state_file(tmp_path, label=label)
-        try:
-            os.link(tmp_path, target)
-        except FileExistsError:
-            _validate_state_file(target, label=label)
-            return
-        sync_parent(target)
-    except OSError as exc:
-        raise StateMigrationError(f"could not migrate legacy {label}") from exc
-    finally:
-        try:
-            tmp_path.unlink()
-        except OSError:
-            pass
-    LOGGER.info("migrated legacy %s into configured state dir", label)
-
-
-def _validate_state_file(path: Path, *, label: str) -> None:
-    try:
-        schema = LegacySettings if label == "chat settings" else LegacyReplies
-        schema.model_validate_json(path.read_bytes())
-    except (OSError, ValueError) as exc:
-        raise StateMigrationError(f"invalid {label} state file") from exc
 
 
 def run_bot(db_path: str | Path, token: str | None = None) -> None:
@@ -1866,9 +1768,6 @@ async def _unknown_deliveries_command(
         if not is_owner:
             msg = ("频道队列持久化状态异常，已暂停频道自动投递，请联系 bot 主人核查。\n"
                    "Channel queue persistence is locked due to a storage error; contact the bot owner.")
-        elif not queue.can_reset_corrupt_persistence():
-            msg = ("旧状态导入失败，投递已锁定。请检查旧文件后重启。 / "
-                   "Legacy state import failed. Check both files and restart. Delivery stays locked.")
         else:
             msg = (f"频道队列持久化文件损坏（{err_code}），为防止重复投递已锁定所有频道投递且未覆盖原文件。"
                    "请先核查并备份。/status unknown reset-corrupt 会重置整个数据库，包括群授权和回复索引。\n"

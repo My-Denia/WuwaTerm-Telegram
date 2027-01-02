@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections import defaultdict, deque
+from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -19,28 +19,74 @@ LOGGER = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 
+DEFAULT_RATE_LIMITER_MAX_KEYS = 4096
+
+
 class SlidingWindowRateLimiter:
     """At most ``limit`` admissions per key in any ``window_seconds``."""
 
-    def __init__(self, limit: int = 10, window_seconds: float = 60.0):
+    def __init__(
+        self,
+        limit: int = 10,
+        window_seconds: float = 60.0,
+        *,
+        max_keys: int = DEFAULT_RATE_LIMITER_MAX_KEYS,
+    ):
+        if max_keys < 1:
+            raise ValueError("max_keys must be at least 1")
         self.limit = limit
         self.window_seconds = window_seconds
-        self._events: dict[Hashable, deque[float]] = defaultdict(deque)
+        self.max_keys = max_keys
+        self._events: dict[Hashable, deque[float]] = {}
+        self._last_sweep: float | None = None
+
+    def _sweep(self, now: float) -> None:
+        cutoff = now - self.window_seconds
+        stale = [k for k, ev in self._events.items() if not ev or ev[-1] <= cutoff]
+        for k in stale:
+            del self._events[k]
+        self._last_sweep = now
 
     def allow(self, key: Hashable, now: float | None = None) -> bool:
         now = time.monotonic() if now is None else now
-        events = self._events[key]
-        while events and events[0] <= now - self.window_seconds:
-            events.popleft()
-        if len(events) >= self.limit:
+        cutoff = now - self.window_seconds
+        if self._events and (
+            self._last_sweep is None
+            or abs(now - self._last_sweep) >= self.window_seconds
+            or (key not in self._events and len(self._events) >= self.max_keys)
+        ):
+            self._sweep(now)
+        events = self._events.get(key)
+        if events is not None:
+            while events and events[0] <= cutoff:
+                events.popleft()
+            if not events:
+                del self._events[key]
+                events = None
+        if events is not None and len(events) >= self.limit:
             return False
+        if self.limit <= 0:
+            return False
+        if events is None:
+            while len(self._events) >= self.max_keys:
+                oldest_key = min(self._events, key=lambda k: self._events[k][-1])
+                del self._events[oldest_key]
+            events = deque()
+            self._events[key] = events
         events.append(now)
         return True
 
     def retry_after(self, key: Hashable, now: float | None = None) -> float:
         """Seconds until ``key`` is admitted again, without spending a slot."""
         now = time.monotonic() if now is None else now
-        live = [at for at in self._events.get(key, ()) if at > now - self.window_seconds]
+        cutoff = now - self.window_seconds
+        events = self._events.get(key)
+        if not events:
+            return 0.0
+        if events[-1] <= cutoff:
+            del self._events[key]
+            return 0.0
+        live = [at for at in events if at > cutoff]
         if len(live) < self.limit:
             return 0.0
         return max(0.0, live[len(live) - self.limit] + self.window_seconds - now)

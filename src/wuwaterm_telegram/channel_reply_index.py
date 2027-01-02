@@ -14,6 +14,8 @@ from .channel_queue import ChannelTaskQueue
 MISSED_POSTS_MAX_ENTRIES = 200
 LOGGER = logging.getLogger(__name__)
 CHANNEL_REPLY_INDEX_MAX_ENTRIES = 1024
+_TRIM_INTERVAL_SECONDS = 60.0
+_TRIM_WRITE_THRESHOLD = 64
 OriginalPostClaimRole = Literal[
     "producer",
     "partial_producer",
@@ -56,6 +58,10 @@ class ChannelReplyIndex:
         self._latest_edit_tokens: dict[tuple[int, int], tuple[int, float]] = {}
         self._edit_delivery_locks: dict[tuple[int, int], asyncio.Lock] = {}
         self._next_edit_token = 0
+        self._last_trim_at: float | None = None
+        self._writes_since_trim = 0
+        self._approx_entries = 0
+        self._approx_observed = 0
         if not self.queue.is_persistence_corrupt():
             self.prune()
 
@@ -84,15 +90,24 @@ class ChannelReplyIndex:
         now = self._clock() if now is None else now
         expected = None if complete else max(len(reply_message_ids) + 1, expected_chunks or 0)
 
+        trimmed: tuple[int, int] | None = None
+
         def save(db: sqlite3.Connection) -> None:
+            nonlocal trimmed
             db.execute("INSERT OR REPLACE INTO reply_index VALUES (?, ?, ?, ?, ?)",
                        (chat_id, message_id, now + self.ttl_seconds, json.dumps(reply_message_ids), expected))
-            self._trim(db, now)
+            if self._should_trim(now, adding_observed=False):
+                trimmed = self._trim(db, now)
 
         if delivery is not None:
             self.queue.confirm_reply(chat_id, message_id, *delivery, save)
         else:
             self.queue.write_state(save)
+        if trimmed is not None:
+            self._record_trim(now, trimmed)
+        else:
+            self._writes_since_trim += 1
+            self._approx_entries += 1
         self._prune_edit_state()
 
     def _row(self, chat_id: int, message_id: int, now: float | None) -> sqlite3.Row | None:
@@ -131,19 +146,29 @@ class ChannelReplyIndex:
         if self._row(chat_id, message_id, now):
             return
 
+        trimmed: tuple[int, int] | None = None
+
         def observe(db: sqlite3.Connection) -> None:
+            nonlocal trimmed
             db.execute(
                 "INSERT INTO reply_index VALUES (?, ?, ?, NULL, NULL) "
                 "ON CONFLICT DO UPDATE SET expires_at=excluded.expires_at, reply_ids=NULL, "
                 "expected_chunks=NULL WHERE expires_at<=?",
                 (chat_id, message_id, now + self.ttl_seconds, now),
             )
-            self._trim(db, now)
+            if self._should_trim(now, adding_observed=True):
+                trimmed = self._trim(db, now)
 
         try:
             self.queue.write_state(observe)
         except OSError:
             LOGGER.warning("could not save channel observation")
+            return
+        if trimmed is not None:
+            self._record_trim(now, trimmed)
+        else:
+            self._writes_since_trim += 1
+            self._approx_observed += 1
 
     def was_observed_without_reply(self, chat_id: int, message_id: int, now: float | None = None) -> bool:
         row = self._row(chat_id, message_id, now)
@@ -199,7 +224,23 @@ class ChannelReplyIndex:
     def observed_count(self, now: float | None = None) -> int:
         return self._count(True, now)
 
-    def _trim(self, db: sqlite3.Connection, now: float) -> None:
+    def _should_trim(self, now: float, *, adding_observed: bool) -> bool:
+        if self._last_trim_at is None:
+            return True
+        if self._writes_since_trim + 1 >= _TRIM_WRITE_THRESHOLD:
+            return True
+        if abs(now - self._last_trim_at) >= _TRIM_INTERVAL_SECONDS:
+            return True
+        if adding_observed:
+            return self._approx_observed + 1 > self.max_entries
+        return self._approx_entries + 1 > self.max_entries
+
+    def _record_trim(self, now: float, counts: tuple[int, int]) -> None:
+        self._last_trim_at = now
+        self._writes_since_trim = 0
+        self._approx_entries, self._approx_observed = counts
+
+    def _trim(self, db: sqlite3.Connection, now: float) -> tuple[int, int]:
         db.execute("DELETE FROM reply_index WHERE expires_at<=?", (now,))
         for observed in (False, True):
             db.execute(
@@ -207,9 +248,15 @@ class ChannelReplyIndex:
                 "WHERE (reply_ids IS NULL)=? ORDER BY expires_at DESC, chat_id DESC, message_id DESC "
                 "LIMIT -1 OFFSET ?)", (observed, self.max_entries),
             )
+        counts = dict(db.execute(
+            "SELECT (reply_ids IS NULL), COUNT(*) FROM reply_index GROUP BY (reply_ids IS NULL)"
+        ))
+        return counts.get(0, 0), counts.get(1, 0)
 
     def prune(self, now: float | None = None) -> None:
-        self.queue.write_state(lambda db: self._trim(db, self._clock() if now is None else now))
+        ts = self._clock() if now is None else now
+        counts = self.queue.write_state(lambda db: self._trim(db, ts))
+        self._record_trim(ts, counts)
         self._prune_edit_state()
 
     def begin_edit(

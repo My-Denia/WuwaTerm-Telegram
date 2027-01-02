@@ -100,38 +100,19 @@ SQLite schema 2 uses mode `0600`, `journal_mode=DELETE`, `synchronous=EXTRA` and
 - `queue_meta` retains the last channel update and up to 200 missed-post diagnostics without text or IDs. `/status` summarizes seven days. A later delivery can clear a diagnostic for the same post within the current process.
 - Optional `WUWATERM_CHANNEL_SAMPLES_PATH` logs the delivered post and translation as JSONL (mode `0600`). Leave it unset to avoid recording samples. Replayed edits have no known edit time, so `post_date` and `latency_ms` are null.
 
-**Upgrade from v0.20.12.** Stop the old bot and back up the complete state directory, including journals and custom paths. Keep the existing database and its journals together. At first open a single `BEGIN IMMEDIATE` transaction adds the new tables, imports `channel_replies.json` and `chat_settings.json` if present, and advances `user_version` from 1 to 2. The old `WUWATERM_SETTINGS_PATH` and `WUWATERM_CHANNEL_REPLY_INDEX_PATH` still locate migration inputs. With a separate state directory, missing inputs can be copied from beside the old dictionary. If moving the database to a different volume, move its journals with it while stopped.
+**Upgrades and recovery.** Schema 2 (`channel_queue.db` in `DELETE` mode with `synchronous=EXTRA` and `secure_delete=ON`) is the only supported state format. Legacy JSON (`channel_queue.json`, `chat_settings.json`, `channel_replies.json`), schema-1 databases, and pre-`0.20.10` WAL migration were retired after `0.21.x`. To upgrade an older instance, migrate through the last `0.21.x` release first while stopped.
 
-Invalid inputs block delivery. Correct the files and restart. After commit the bot archives each imported file as `<name>.migrated.<timestamp>.bak` with mode `0600`. If interrupted it retries archiving matching files without importing again. A legacy v1 `channel_queue.json` is still imported when task persistence is enabled and the database has no active work. An empty or incompatible database, orphan journal or failed integrity check also blocks delivery. Inspect backups first. **Owner-only `/status unknown reset-corrupt` archives and resets the affected store. Resetting the shared database also clears authorizations and reply IDs.** It cannot repair a failed settings or replies import.
+An empty or incompatible database, an orphan journal, an unexpected `-wal`/`-shm` sidecar, or a failed integrity check locks delivery fail-closed without modifying or deleting the files. Inspect backups first. **Owner-only `/status unknown reset-corrupt` archives the database and any sidecars with mode `0600` and resets the store. Resetting the shared database also clears authorizations and reply IDs.**
 
-**Legacy WAL upgrades.** Releases `0.20.10` through `0.21.x` retain the pre-`0.20.10` WAL frame verifier solely for one-way migration to `DELETE` while rollback to `0.20.9` remains supported. We plan to retire the verifier in `0.22.0` once the oldest supported rollback version is `0.20.10` and all managed instances use `DELETE` mode. At that point, `0.22.0` will block delivery on any non-empty legacy `-wal` and direct operators to migrate with the last `0.21.x` release first. Never delete or ignore WAL frames to bypass migration.
-
-**Rollback.** Stop the bot, preserve the current database and journals, and export the current state to a new directory. Use this release's CLI before switching versions.
-
-```sh
-python -m wuwaterm_telegram.channel_queue export-v1 state/channel_queue.db rollback-state
-```
-
-Only after a successful exit, point v0.20.12 at the exported directory containing the schema-1 database and both JSON files. Update any custom paths too. An old archive may omit revocations, completed posts or unknown delivery records. For v0.20.8 additionally run `python -m wuwaterm_telegram.channel_queue export-json rollback-state/channel_queue.db rollback-state/channel_queue.json` and keep the database and journals outside the v0.20.8 directory. Never roll back to v0.7.0 or earlier with pending work. Those releases ignore delivery records.
-
-To validate a legacy JSON file without starting the bot, pass its actual path and kind:
-
-```sh
-python -m wuwaterm_telegram.state_validation /path/to/settings.json chat-settings
-python -m wuwaterm_telegram.state_validation /path/to/replies.json channel-replies
-```
-
-The command reads the specified file without modifying it. It exits with 0 for valid state, 1 for a missing, unreadable or invalid file, and 2 for incorrect command usage. The kind is required even when using a default filename.
-
-The offline operations command can report the effective state paths before migration:
+The offline operations command can report the effective SQLite state path and verify container mount permissions without writing:
 
 ```sh
 python -m wuwaterm_telegram.operations state-plan --db data/terms.db
 ```
 
-It uses the bot's environment and path precedence, reports the SQLite destination as `state_database` and each legacy input by kind and says whether an existing legacy file would be copied or an existing target validated. It does not copy, validate file contents, lock or change the files; results describe a moment in time and must be rechecked when the bot is stopped. Without mounts the command only plans paths. For a container, supply `--mount` for each actual mount as a JSON object with absolute `container` and `host` paths and a boolean `read_only`. Host paths must be the backing directories visible to the checking process. Run the check with the runtime's environment, effective user and working directory, so relative paths have the same meaning; on the host, that environment includes the image default `WUWATERM_STATE_DIR=/app/state` unless the deployment overrides it.
+It uses the bot's environment and path precedence and reports the SQLite destination as `state_database` (and `mapped_database` when `--mount` entries are supplied). It does not lock or change the files; results describe a moment in time and must be rechecked when the bot is stopped. Without mounts the command only plans paths. For a container, supply `--mount` for each actual mount as a JSON object with absolute `container` and `host` paths and a boolean `read_only`. Host paths must be the backing directories visible to the checking process. Run the check with the runtime's environment, effective user and working directory, so relative paths have the same meaning; on the host, that environment includes the image default `WUWATERM_STATE_DIR=/app/state` unless the deployment overrides it.
 
-The check uses the most specific container mount for direct paths. It follows links within that mount using container path semantics, but reports `unsupported mount traversal` when a link or `..` crosses a declared mount boundary, escapes a mount, loops, or cannot be established safely. It checks existing target readability, the archive directories and the SQLite destination; a legacy file must be readable only when it would be copied, and a dangling destination symlink is refused when a copy is needed. Metadata checks do not guarantee a later write or prevent filesystem and permission changes.
+The check uses the most specific container mount for direct paths. It follows links within that mount using container path semantics, but reports `unsupported mount traversal` when a link or `..` crosses a declared mount boundary, escapes a mount, loops, or cannot be established safely. It checks existing target readability, parent directory permissions, and writable mount status. Metadata checks do not guarantee a later write or prevent filesystem and permission changes.
 
 `python -m wuwaterm_telegram.operations identity` reports the installed Telegram version. A build-supplied source revision is reported as a claim, not proof that the installed files came from that commit. The command does not test whether a running bot is ready.
 
