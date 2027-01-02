@@ -443,22 +443,24 @@ class ChannelTaskQueue:
         self._stop_requested = self._stopped = False
         self._stop_lock = asyncio.Lock()
         self._db_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="channel-sqlite") if self.storage_path else None
+        self._read_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="channel-sqlite-read") if self.storage_path else None
+        self._conn_lock = threading.RLock()
         self._dispatch = threading.local()
         self._open_and_recover()
 
+    def _run_on_conn(self, loop: asyncio.AbstractEventLoop, fn: Callable[..., _T], args: tuple[Any, ...], kwargs: dict[str, Any]) -> _T:
+        self._dispatch.loop = loop
+        try:
+            with self._conn_lock:
+                return fn(*args, **kwargs)
+        finally:
+            del self._dispatch.loop
+
     async def run(self, fn: Callable[..., _T], /, *args, **kwargs) -> _T:
-        if self._db_worker is None:
+        if (worker := self._db_worker) is None:
             return fn(*args, **kwargs)
         loop = asyncio.get_running_loop()
-
-        def invoke():
-            self._dispatch.loop = loop
-            try:
-                return fn(*args, **kwargs)
-            finally:
-                del self._dispatch.loop
-
-        future, cancelled = loop.run_in_executor(self._db_worker, invoke), False
+        future, cancelled = loop.run_in_executor(worker, self._run_on_conn, loop, fn, args, kwargs), False
         while not future.done():
             try:
                 await asyncio.shield(future)
@@ -468,6 +470,18 @@ class ChannelTaskQueue:
         if cancelled:
             raise asyncio.CancelledError
         return result
+
+    async def run_read(self, fn: Callable[..., _T], /, *args, **kwargs) -> _T:
+        """Run a read-only DB call off the write queue on a dedicated single reader thread."""
+        if (worker := self._read_worker) is None:
+            return fn(*args, **kwargs)
+        loop = asyncio.get_running_loop()
+        try:
+            return await loop.run_in_executor(worker, self._run_on_conn, loop, fn, args, kwargs)
+        except RuntimeError:
+            if self._read_worker is None or self._conn is None:
+                return fn(*args, **kwargs)
+            raise
 
     def _usable(self) -> sqlite3.Connection | None:
         return None if self._load_error is not None else self._conn
@@ -488,14 +502,19 @@ class ChannelTaskQueue:
         return self._load_error is not None and self.storage_path is not None
 
     def close(self) -> None:
-        if self._db_worker is not None:
-            self._db_worker.shutdown(wait=not hasattr(self._dispatch, "loop"))
-            self._db_worker = None
-        self._close_conn_only()
-        for task in self._live_tasks.values():
-            _wipe_task(task, task.state)
-        self._live_tasks.clear()
-        self._unpersisted_unknowns.clear()
+        wait = not hasattr(self._dispatch, "loop")
+        db_worker, read_worker = self._db_worker, self._read_worker
+        self._db_worker = self._read_worker = None
+        if db_worker is not None:
+            db_worker.shutdown(wait=wait)
+        if read_worker is not None:
+            read_worker.shutdown(wait=wait)
+        with self._conn_lock:
+            self._close_conn_only()
+            for task in self._live_tasks.values():
+                _wipe_task(task, task.state)
+            self._live_tasks.clear()
+            self._unpersisted_unknowns.clear()
 
     def _close_conn_only(self) -> None:
         if self._conn is not None:
@@ -707,6 +726,10 @@ class ChannelTaskQueue:
         self._counts.update(deltas)
 
     def reset_corrupt_persistence(self, *, backup: bool = True) -> tuple[bool, str]:
+        with self._conn_lock:
+            return self._reset_corrupt_persistence_locked(backup=backup)
+
+    def _reset_corrupt_persistence_locked(self, *, backup: bool = True) -> tuple[bool, str]:
         if self._load_error is None or self.storage_path is None:
             return False, "not_corrupt"
         prev_error, moved = self._load_error, []
@@ -787,6 +810,13 @@ class ChannelTaskQueue:
                 self._live_tasks[act_key] = target
 
     def _write_tx(
+        self, fn: Callable[[sqlite3.Connection], _T], *, now: float | None = None,
+        prune: bool = False, ops: _HandleOps | None = None,
+    ) -> tuple[bool, _T | None]:
+        with self._conn_lock:
+            return self._write_tx_locked(fn, now=now, prune=prune, ops=ops)
+
+    def _write_tx_locked(
         self, fn: Callable[[sqlite3.Connection], _T], *, now: float | None = None,
         prune: bool = False, ops: _HandleOps | None = None,
     ) -> tuple[bool, _T | None]:
@@ -895,7 +925,8 @@ class ChannelTaskQueue:
         return (now if message_date_ts is None else message_date_ts) + (self.post_max_age_seconds or self.ttl_seconds)
 
     def read_state(self, query: str, params: tuple = ()) -> list[sqlite3.Row]:
-        return [] if self._conn is None else self._conn.execute(query, params).fetchall()
+        with self._conn_lock:
+            return [] if self._conn is None else self._conn.execute(query, params).fetchall()
 
     def write_state(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
         ok, result = self._write_tx(fn)
@@ -913,24 +944,25 @@ class ChannelTaskQueue:
         return conn.execute(f"SELECT COUNT(*) FROM {self._wt} WHERE delivery_state IS NOT NULL AND (delivery_state='delivering' OR delivery_expires_at>?)", (active_only_ts,)).fetchone()[0]
 
     def inspect_post(self, chat_id: int, message_id: int, *, now: float | None = None, check_allowed: Callable[[int], bool] | None = None) -> PostSnapshot:
-        if check_allowed is not None and not check_allowed(chat_id):
-            return PostSnapshot(allowed=False)
-        if (conn := self._usable()) is None:
-            return PostSnapshot(allowed=True)
-        ts, key = self._now(now), (chat_id, message_id)
-        row = conn.execute("SELECT * FROM main.channel_posts WHERE chat_id=? AND message_id=?", key).fetchone()
-        live_reply = row is not None and row["reply_expires_at"] is not None and row["reply_expires_at"] > ts
-        reply_ids = tuple(json.loads(row["reply_ids"])) if (live_reply and row["reply_ids"] is not None) else ()
-        reply_expected = row["reply_expected_chunks"] if (live_reply and row["reply_ids"] is not None) else None
-        observed = live_reply and row["reply_ids"] is None
-        rec = self._unpersisted_unknowns.get(key) or _load_work(row if self._wt == "main.channel_posts" else self._fetch_work_row(conn, *key))[0]
-        unknown = rec if (rec is not None and rec.state == ChannelTaskState.DELIVERY_UNKNOWN and rec.expires_at > ts) else None
-        if rec is not None and (rec.state == ChannelTaskState.DELIVERING or rec.expires_at > ts):
-            cap_reached = False
-        else:
-            count = len(self._effective_deliveries(ts)) if self._unpersisted_unknowns else self._delivery_count(conn, ts)
-            cap_reached = count >= self.unknown_max_size
-        return PostSnapshot(True, reply_ids, reply_expected, observed, unknown, cap_reached)
+        with self._conn_lock:
+            if check_allowed is not None and not check_allowed(chat_id):
+                return PostSnapshot(allowed=False)
+            if (conn := self._usable()) is None:
+                return PostSnapshot(allowed=True)
+            ts, key = self._now(now), (chat_id, message_id)
+            row = conn.execute("SELECT * FROM main.channel_posts WHERE chat_id=? AND message_id=?", key).fetchone()
+            live_reply = row is not None and row["reply_expires_at"] is not None and row["reply_expires_at"] > ts
+            reply_ids = tuple(json.loads(row["reply_ids"])) if (live_reply and row["reply_ids"] is not None) else ()
+            reply_expected = row["reply_expected_chunks"] if (live_reply and row["reply_ids"] is not None) else None
+            observed = live_reply and row["reply_ids"] is None
+            rec = self._unpersisted_unknowns.get(key) or _load_work(row if self._wt == "main.channel_posts" else self._fetch_work_row(conn, *key))[0]
+            unknown = rec if (rec is not None and rec.state == ChannelTaskState.DELIVERY_UNKNOWN and rec.expires_at > ts) else None
+            if rec is not None and (rec.state == ChannelTaskState.DELIVERING or rec.expires_at > ts):
+                cap_reached = False
+            else:
+                count = len(self._effective_deliveries(ts)) if self._unpersisted_unknowns else self._delivery_count(conn, ts)
+                cap_reached = count >= self.unknown_max_size
+            return PostSnapshot(True, reply_ids, reply_expected, observed, unknown, cap_reached)
 
     def has_unblocked_delivery_in_tx(self, db: sqlite3.Connection, chat_id: int, message_id: int, now: float) -> bool:
         if (rec := self._unpersisted_unknowns.get((chat_id, message_id))) is not None and rec.expires_at > now:
@@ -1631,7 +1663,7 @@ class ChannelTaskQueue:
             try:
                 await self.run(self.prune_expired)
                 self._expiry_wakeup.clear()
-                await self._wait_event(self._expiry_wakeup, await self.run(self._next_wait_seconds, expiry_only=True))
+                await self._wait_event(self._expiry_wakeup, await self.run_read(self._next_wait_seconds, expiry_only=True))
             except asyncio.CancelledError:
                 return
             except Exception as exc:  # noqa: BLE001
@@ -1653,7 +1685,7 @@ class ChannelTaskQueue:
                 await asyncio.sleep(0)
                 continue
             self._wakeup.clear()
-            await self._wait_event(self._wakeup, await self.run(self._next_wait_seconds))
+            await self._wait_event(self._wakeup, await self.run_read(self._next_wait_seconds))
 
     def _next_deadline(self, *, expiry_only: bool = False) -> float | None:
         if (conn := self._usable()) is None:

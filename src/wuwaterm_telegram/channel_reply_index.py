@@ -276,7 +276,7 @@ class ChannelReplyIndex:
         if snapshot is not None:
             has_row, is_partial, has_reply = bool(snapshot.reply_ids or snapshot.observed_without_reply), snapshot.reply_expected_chunks is not None, bool(snapshot.reply_ids)
         else:
-            row = await self.queue.run(self._row, chat_id, message_id, now)
+            row = await self.queue.run_read(self._row, chat_id, message_id, now)
             has_row, is_partial, has_reply = row is not None, bool(row and row[1] is not None), bool(row and row[0] is not None)
         key = (chat_id, message_id)
         if (event := self._in_flight.get(key)) is not None:
