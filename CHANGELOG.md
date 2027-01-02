@@ -3,7 +3,7 @@
 ## 0.22.0
 
 - SQLite 存储升级为 schema 4，分离热元数据与冷重试正文（#150）。`channel_queue.db`（权限 `0600`，含 `-wal`/`-shm`）改用 `journal_mode=WAL`、`synchronous=FULL`、`busy_timeout=5000`，仅保存不含正文与 HTML 的元数据。开启 `WUWATERM_CHANNEL_QUEUE_PERSIST=1` 且帖子实际进入重试队列时，重试正文写入惰性创建的 `<stem>.bodies.db`（`DELETE`/`EXTRA`/`secure_delete=ON`），直通投递成功不会创建该文件；投递开始、完成、过期、取消、被覆盖或转为 `delivery_unknown` 时立即删除并覆零对应正文行。
-- 频道投递、回复 ID、投递标记、未知记录、队列任务与缓冲编辑整合进单表 `channel_posts`（#147）。`ChatSettings` 增加内存缓存，回复裁剪节流，限流器有界化（#146）；只读查询经独立只读 WAL 连接旁路写队列（#148）；消除频道热路径全表扫描、多余唤醒与诊断时间戳 `fsync`（#149）。
+- 频道投递、回复 ID、投递标记、未知记录、队列任务与缓冲编辑整合进单表 `channel_posts`（#147）。`ChatSettings` 增加内存缓存，回复裁剪节流，限流器有界化（#146）；只读查询经独立只读 WAL 连接旁路写队列（#148、#150）；消除频道热路径全表扫描、多余唤醒与诊断时间戳 `fsync`（#149）。
 - 现有 SQLite schema 2 和 schema 3 启动时无损迁移至 schema 4（开启任务持久化时将活跃重试正文迁入 `<stem>.bodies.db`；仍在 `DELETE`/`EXTRA`/`secure_delete=ON` 模式下重建 `channel_posts` 并执行 `VACUUM` 清理历史明文页，再切换为 WAL）。旧 JSON 与 schema 1 需先用 v0.21.0 开启任务持久化完成迁移后再升级，切勿删除 WAL。本版不再提供 `export-v1`，缺库且发现旧 JSON 时拒绝启动。详见 [State and recovery](README.md#state-and-recovery)。
 - Schema 4（WAL 与冷库）不与 0.21.0 的 schema 2（DELETE）兼容。回退前先停机并保留完整状态目录与备份，切勿删除 `-wal`/`-shm` 或 `<stem>.bodies.db`；导出 schema 1 需使用 v0.21.0 处理升级前的已停机备份或 schema 2 数据库。
 - 构建与依赖更新统一使用 `uv.lock` 作为唯一运行时锁文件，CI 与 Docker 构建直接由此导出带哈希的依赖清单，Dependabot 改用 `uv` 生态（#143、#145）。
