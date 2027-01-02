@@ -1782,66 +1782,35 @@ def test_state_dir_keeps_runtime_state_writable_when_db_parent_is_read_only(
     assert not (data_dir / "channel_replies.json").exists()
 
 
-@pytest.mark.parametrize("path_mode", ["default", "explicit_legacy", "explicit_state"])
-def test_state_dir_migrates_legacy_db_adjacent_state_once(monkeypatch, sample_db, path_mode):
-    data_dir = sample_db.parent
-    state_dir = data_dir.with_name(f"{data_dir.name}-state")
-    (data_dir / "chat_settings.json").write_text('{"public":{"-2001":true},"allowed":[-2001]}', encoding="utf-8")
-    (data_dir / "channel_replies.json").write_text(
-        '{"version":1,"entries":[{"chat_id":-2001,"message_id":4001,"expires_at":9999999999,"reply_message_ids":[5001]}]}',
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("WUWATERM_STATE_DIR", str(state_dir))
-    reply_path = None
-    if path_mode == "explicit_legacy":
-        monkeypatch.setenv("WUWATERM_SETTINGS_PATH", str(data_dir / "chat_settings.json"))
-        reply_path = str(data_dir / "channel_replies.json")
-    elif path_mode == "explicit_state":
-        monkeypatch.setenv("WUWATERM_SETTINGS_PATH", str(state_dir / "chat_settings.json"))
-        reply_path = str(state_dir / "channel_replies.json")
-
-    app = create_application("123:ABC", sample_db, config=BotConfig(channel_reply_index_path=reply_path))
-    settings, reply_index = app.bot_data[CHAT_SETTINGS_KEY], app.bot_data[CHANNEL_REPLY_INDEX_KEY]
-    assert settings.queue.storage_path == state_dir / "channel_queue.db" and reply_index.queue is settings.queue
-    assert settings.is_allowed(-2001) and settings.is_public(-2001) and reply_index.get_many(-2001, 4001) == (5001,)
-    for filename in ("chat_settings.json", "channel_replies.json"):
-        archive, = state_dir.glob(filename + ".migrated.*.bak")
-        assert archive.read_bytes() == (data_dir / filename).read_bytes()
-
-    # Subsequent restart must not re-import modified legacy files.
-    (data_dir / "chat_settings.json").write_text('{"public":{"-3001":true},"allowed":[-3001]}', encoding="utf-8")
-    restarted = create_application("123:ABC", sample_db, config=BotConfig(channel_reply_index_path=reply_path))
-    assert restarted.bot_data[CHAT_SETTINGS_KEY].is_allowed(-2001)
-    assert not restarted.bot_data[CHAT_SETTINGS_KEY].is_allowed(-3001)
+@pytest.mark.parametrize(("variable", "name"), [
+    (None, "channel_queue.json"),
+    (None, "chat_settings.json"),
+    (None, "channel_replies.json"),
+    ("WUWATERM_CHANNEL_QUEUE_PATH", "custom-queue.json"),
+    ("WUWATERM_SETTINGS_PATH", "custom-settings.json"),
+    ("WUWATERM_CHANNEL_REPLY_INDEX_PATH", "custom-replies.json"),
+])
+def test_new_state_dir_blocks_live_legacy_json(monkeypatch, sample_db, tmp_path, variable, name):
+    state = tmp_path / "new-state"
+    monkeypatch.setenv("WUWATERM_STATE_DIR", str(state))
+    legacy = sample_db.parent / name
+    if variable:
+        legacy = tmp_path / "custom" / name
+        legacy.parent.mkdir()
+        monkeypatch.setenv(variable, str(legacy))
+    legacy.write_text("{}")
+    with pytest.raises(StateMigrationError, match=r"v0\.21\.0"):
+        create_application("123:ABC", sample_db, config=BotConfig.from_env())
+    assert legacy.read_text() == "{}"
+    assert not (state / "channel_queue.db").exists()
+    assert not legacy.with_suffix(".db").exists()
 
 
-def test_state_dir_migration_never_overwrites_existing_state(monkeypatch, sample_db):
+def test_state_dir_blocks_unmoved_db_adjacent_queue(monkeypatch, sample_db):
     data_dir = sample_db.parent
     state_dir = data_dir.with_name(f"{data_dir.name}-state")
     state_dir.mkdir()
-    (data_dir / "chat_settings.json").write_text('{"public":{"-2001":true},"allowed":[-2001]}', encoding="utf-8")
-    existing = '{"public":{},"allowed":[]}'
-    (state_dir / "chat_settings.json").write_text(existing, encoding="utf-8")
-    monkeypatch.setenv("WUWATERM_STATE_DIR", str(state_dir))
-    app = create_application("123:ABC", sample_db, config=BotConfig())
-    assert not app.bot_data[CHAT_SETTINGS_KEY].is_allowed(-2001)
-    assert next(state_dir.glob("chat_settings.json.migrated.*.bak")).read_text() == existing
-
-
-@pytest.mark.parametrize(
-    ("filename", "legacy_json", "corrupt_target"),
-    [
-        ("chat_settings.json", '{"public":{"-2001":true},"allowed":[-2001]}', ""),
-        ("chat_settings.json", '{"public":{"-2001":true},"allowed":[-2001]}', '{"public":{"01":true},"allowed":[]}'),
-        ("channel_replies.json", '{"version":1,"entries":[{"chat_id":-2001,"message_id":4001,"expires_at":9999999999,"reply_message_ids":[5001]}]}', "{}"),
-    ],
-)
-def test_state_dir_invalid_existing_target_with_legacy_fails_fast(monkeypatch, sample_db, filename, legacy_json, corrupt_target):
-    data_dir = sample_db.parent
-    state_dir = data_dir.with_name(f"{data_dir.name}-state")
-    state_dir.mkdir()
-    (data_dir / filename).write_text(legacy_json, encoding="utf-8")
-    (state_dir / filename).write_text(corrupt_target, encoding="utf-8")
+    (data_dir / "channel_queue.db").write_bytes(b"existing-db")
     monkeypatch.setenv("WUWATERM_STATE_DIR", str(state_dir))
     with pytest.raises(StateMigrationError):
         create_application("123:ABC", sample_db, config=BotConfig())
@@ -3062,7 +3031,6 @@ def test_status_owner_gets_sanitized_counts(monkeypatch, sample_db):
 
 @pytest.mark.parametrize(("filename", "health"), [
     (None, "ok"),
-    ("chat_settings.json", "corrupt (legacy_state_import_failed)"),
     ("channel_queue.db", "corrupt (persistence_corrupt_db)"),
 ])
 def test_status_shared_database_health_with_memory_queue(sample_db, tmp_path, filename, health):
@@ -3084,10 +3052,7 @@ def test_status_shared_database_health_with_memory_queue(sample_db, tmp_path, fi
             context.args = ["unknown"]
             asyncio.run(status_command(update, context))
             guidance = message.replies[-1][0]
-            assert ("reset-corrupt" in guidance) == (filename == "channel_queue.db")
-            if filename == "chat_settings.json":
-                assert "restart" in guidance
-                assert queue.reset_corrupt_persistence() == (False, "repair_legacy_state_and_restart")
+            assert "reset-corrupt" in guidance
     finally:
         queue.close()
 
@@ -3953,8 +3918,8 @@ def test_t2_status_unknown_reset_corrupt_owner_only(sample_db, tmp_path):
     from wuwaterm_telegram.channel_queue import ChannelTaskQueue
     from wuwaterm_telegram.runtime_keys import CHANNEL_QUEUE_KEY
 
-    corrupt_path = tmp_path / "corrupt_queue.json"
-    corrupt_path.write_text("{broken", encoding="utf-8")
+    corrupt_path = tmp_path / "corrupt_queue.db"
+    corrupt_path.write_bytes(b"{broken")
     queue = ChannelTaskQueue(post_max_age_seconds=86400.0, storage_path=corrupt_path)
     assert queue.is_persistence_corrupt() is True
 
@@ -4432,3 +4397,27 @@ def test_revoke_while_reading_public_mode(sample_db, monkeypatch, field):
 
     monkeypatch.setattr(settings.queue, "run", interrupted)
     assert asyncio.run(_translation_actor(update, context)) is False
+
+
+@pytest.mark.parametrize("admin", [True, False])
+def test_delivery_gate_rechecks_external_revoke_during_admin_lookup(sample_db, tmp_path, monkeypatch, admin):
+    from wuwaterm_telegram.bot import _passes_delivery_gate
+
+    path = tmp_path / "channel_queue.db"
+    reader = ChatSettings(ChannelTaskQueue(storage_path=path))
+    writer = ChatSettings(ChannelTaskQueue(storage_path=path))
+    try:
+        reader.allow(-2001)
+        reader.set_public(-2001, True)
+        context = fake_context(sample_db, [], chat_settings=reader)
+        update, _ = fake_update(chat_id=-2001, chat_type="supergroup", user_id=42)
+
+        async def lookup(*args, **kwargs):
+            assert await writer.change(-2001, "allowed", False)
+            return admin
+
+        monkeypatch.setattr("wuwaterm_telegram.bot._is_group_admin", lookup)
+        assert asyncio.run(_passes_delivery_gate(update, context)) is False
+    finally:
+        reader.queue.close()
+        writer.queue.close()

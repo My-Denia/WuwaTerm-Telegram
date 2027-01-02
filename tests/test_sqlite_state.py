@@ -1,128 +1,58 @@
-"""Upgrade the release layout and interrupt the two sides of the commit."""
+"""SQLite schema-2 persistence, fail-closed guards, trim throttling, and serialization."""
 import asyncio
 from contextlib import closing
 import json
 import os
-from pathlib import Path
 import sqlite3
 import stat
 
 import pytest
 
-from wuwaterm_telegram.channel_queue import ChannelTaskQueue, export_v1_state
+from wuwaterm_telegram.channel_queue import ChannelTaskQueue
 from wuwaterm_telegram.channel_reply_index import ChannelReplyIndex
 from wuwaterm_telegram.settings import ChatSettings
 
 
 NOW = 1800000000.0
-REPLIES = {
-    "version": 1,
-    "entries": [{"chat_id": -12, "message_id": 11, "expires_at": NOW + 300,
-                 "reply_message_ids": [41, 42], "expected_chunks": 3}],
-    "observed": [{"chat_id": -12, "message_id": 13, "expires_at": NOW + 300}],
-    "last_channel_update": "2026-12-13T18:00:00+00:00",
-    "missed_posts": [{"at": "2026-12-13T18:00:00+00:00", "outcome": "rule",
-                      "reason": "no_text", "length": 0, "edit": False, "media": "photo"}],
+MISSED_POST = {
+    "at": "2026-12-13T18:00:00+00:00",
+    "outcome": "rule",
+    "reason": "no_text",
+    "length": 0,
+    "edit": False,
+    "media": "photo",
 }
 
 
 @pytest.fixture
-def release(tmp_path):
+def seeded_db(tmp_path):
     path = tmp_path / "channel_queue.db"
-    with closing(sqlite3.connect(path)) as db:
-        db.executescript((Path(__file__).parent / "fixtures/telegram-v0.20.12.sql").read_text())
-        assert db.execute("PRAGMA journal_mode").fetchone() == ("delete",)
-    (tmp_path / "chat_settings.json").write_text('{"public":{"-12":true},"allowed":[-12]}')
-    (tmp_path / "channel_replies.json").write_text(json.dumps(REPLIES))
+    with closing(ChannelTaskQueue(storage_path=path, clock=lambda: NOW)) as queue:
+        ChatSettings(queue).allow(-12)
+        ChatSettings(queue).set_public(-12, True)
+        index = ChannelReplyIndex(queue=queue, clock=lambda: NOW)
+        index.remember_many(-12, 11, (41, 42), now=NOW, complete=False, expected_chunks=3)
+        index.remember_observed_without_reply(-12, 13, now=NOW)
+        assert queue.enqueue(
+            chat_id=-12, message_id=11, chat_type="supergroup", plain="pending edit",
+            html=None, is_edit=True, update_id=120, message_date_ts=NOW,
+            length_limit=4096, reason="timeout", initial_delay_seconds=5.0,
+        ) is not None
+        assert queue.mark_delivery_unknown(
+            -12, 12, reason="TimedOut", is_edit=True, update_id=119,
+            message_date_ts=NOW, now=NOW,
+        )
     return path
 
 
-@pytest.mark.parametrize("failure", ["rename", "source_mode", "archive_mode", "sync"])
-def test_upgrade_and_restart_after_archive_failure(release, monkeypatch, caplog, failure):
-    from wuwaterm_telegram import channel_queue
-
-    originals = {p: p.read_bytes() for p in release.parent.glob("*.json")}
-    with monkeypatch.context() as patch:
-        def fail_archive(*args):
-            raise PermissionError("private failure details")
-
-        enforce_mode = channel_queue._enforce_mode_0600
-
-        def check_mode(path):
-            if ((failure == "source_mode" and path in originals)
-                    or (failure == "archive_mode" and path.suffix == ".bak")):
-                fail_archive()
-            enforce_mode(path)
-
-        if failure == "rename":
-            patch.setattr(os, "replace", fail_archive)
-        elif failure == "sync":
-            patch.setattr(channel_queue, "sync_parent", fail_archive)
-        else:
-            patch.setattr(channel_queue, "_enforce_mode_0600", check_mode)
-        queue = ChannelTaskQueue(storage_path=release, clock=lambda: NOW)
-    assert not queue.is_persistence_corrupt()
-    assert "archive failed" in caplog.text
-    assert "private failure details" not in caplog.text and str(release.parent) not in caplog.text
-    assert all(p.read_bytes() == raw for p, raw in originals.items())
-    settings = ChatSettings(queue)
-    assert settings.is_allowed(-12) and settings.is_public(-12)
-    index = ChannelReplyIndex(queue=queue, clock=lambda: NOW)
-    assert index.get_many(-12, 11) == (41, 42) and index.expected_chunks(-12, 11) == 3
-    assert index.was_observed_without_reply(-12, 13)
-    assert index.missed_posts() == REPLIES["missed_posts"]
-    assert index.last_channel_update == REPLIES["last_channel_update"]
-    assert queue.get_delivery_unknown(-12, 12).is_edit
-    assert queue.get(-12, 11).is_edit and queue.get(-12, 11).plain == "pending edit"
-    settings.disallow(-12)
-    index.remember_many(-12, 11, (41, 42, 43))
-    queue.close()
-
-    queue = ChannelTaskQueue(storage_path=release, clock=lambda: NOW)
-    for path, raw in originals.items():
-        assert not path.exists()
-        backup, = path.parent.glob(path.name + ".migrated.*.bak")
-        assert backup.read_bytes() == raw
-        assert stat.S_IMODE(backup.stat().st_mode) == 0o600
-    assert not ChatSettings(queue).is_allowed(-12)
-    assert ChatSettings(queue).is_public(-12)
-    index = ChannelReplyIndex(queue=queue, clock=lambda: NOW)
-    assert index.get_many(-12, 11) == (41, 42, 43)
-    assert not index.is_partial_delivery(-12, 11)
-    assert queue.get(-12, 11).update_id == 120
-    assert queue.get_delivery_unknown(-12, 12).is_edit
-    assert queue.get(-12, 12) is None
-    assert not asyncio.run(queue.process_once(lambda _: pytest.fail("unexpected replay")))
-    assert queue.read_state("PRAGMA user_version")[0][0] == 2
-    queue.close()
-
-
-def test_bad_second_file_rolls_back_schema_and_first_file(release):
-    settings = release.with_name("chat_settings.json")
-    settings.write_text('{"allowed":[true]}')
-    queue = ChannelTaskQueue(storage_path=release, clock=lambda: NOW)
-    assert queue.is_persistence_corrupt()
-    assert not queue.reset_corrupt_persistence()[0]
-    assert json.loads(release.with_name("channel_replies.json").read_text()) == REPLIES
-    assert settings.read_text() == '{"allowed":[true]}'
-    with closing(sqlite3.connect(release)) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (1,)
-        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='reply_index'").fetchone()
-        assert db.execute("SELECT plain FROM queue_tasks").fetchone() == ("pending edit",)
-        assert db.execute("SELECT state FROM delivery_records").fetchone() == ("delivery_unknown",)
-    settings.write_text('{"allowed":[-12]}')
-    queue = ChannelTaskQueue(storage_path=release, clock=lambda: NOW)
-    assert ChatSettings(queue).is_allowed(-12)
-    assert queue.has_delivery_unknown(-12, 12)
-    queue.close()
-
-
-def test_failed_commit_keeps_delivery_gate_and_previous_chunks(release):
-    queue = ChannelTaskQueue(storage_path=release, clock=lambda: NOW + 10)
+def test_failed_commit_keeps_delivery_gate_and_previous_chunks(seeded_db):
+    queue = ChannelTaskQueue(storage_path=seeded_db, clock=lambda: NOW + 10)
     index = ChannelReplyIndex(queue=queue, clock=lambda: NOW + 10)
     task = queue.lease_due()
-    assert queue.begin_delivery(chat_id=-12, message_id=11, is_edit=True, update_id=120,
-                                message_date_ts=NOW, lease_id=task.lease_id, expected_chunks=3).ok
+    assert queue.begin_delivery(
+        chat_id=-12, message_id=11, is_edit=True, update_id=120,
+        message_date_ts=NOW, lease_id=task.lease_id, expected_chunks=3,
+    ).ok
     queue.write_state(lambda db: db.execute(
         "CREATE TRIGGER abort_settle BEFORE DELETE ON delivery_records "
         "BEGIN SELECT RAISE(ABORT, 'injected'); END"
@@ -132,23 +62,25 @@ def test_failed_commit_keeps_delivery_gate_and_previous_chunks(release):
     assert index.get_many(-12, 11) == (41, 42)
     assert queue.get(-12, 11).state == "delivering"
     queue.close()
-    queue = ChannelTaskQueue(storage_path=release, clock=lambda: NOW + 11)
+    queue = ChannelTaskQueue(storage_path=seeded_db, clock=lambda: NOW + 11)
     assert queue.get_delivery_unknown(-12, 11).is_edit
     assert not asyncio.run(queue.process_once(lambda _: pytest.fail("uncertain edit replayed")))
     queue.close()
 
 
-def test_default_does_not_write_queue_bodies_or_replace_disk_queue(release):
-    queue = ChannelTaskQueue(storage_path=release, persist_tasks=False, clock=lambda: NOW)
+def test_default_does_not_write_queue_bodies_or_replace_disk_queue(seeded_db):
+    queue = ChannelTaskQueue(storage_path=seeded_db, persist_tasks=False, clock=lambda: NOW)
     assert not queue.persistence_enabled()
-    assert queue.enqueue(chat_id=-12, message_id=21, chat_type="supergroup", plain="memory-only",
-                         html=None, is_edit=False, update_id=123, message_date_ts=NOW,
-                         length_limit=4096, reason="timeout")
+    assert queue.enqueue(
+        chat_id=-12, message_id=21, chat_type="supergroup", plain="memory-only",
+        html=None, is_edit=False, update_id=123, message_date_ts=NOW,
+        length_limit=4096, reason="timeout",
+    )
     assert queue.get(-12, 21).plain == "memory-only"
     ChatSettings(queue).allow(-13)
     queue.close()
-    assert b"memory-only" not in release.read_bytes()
-    queue = ChannelTaskQueue(storage_path=release, clock=lambda: NOW)
+    assert b"memory-only" not in seeded_db.read_bytes()
+    queue = ChannelTaskQueue(storage_path=seeded_db, clock=lambda: NOW)
     assert queue.get(-12, 21) is None
     assert queue.get(-12, 11).plain == "pending edit"
     assert queue.has_delivery_unknown(-12, 12)
@@ -156,56 +88,119 @@ def test_default_does_not_write_queue_bodies_or_replace_disk_queue(release):
     queue.close()
 
 
-def test_v1_rollback_uses_current_state_without_overwriting_files(release):
-    queue = ChannelTaskQueue(storage_path=release, clock=lambda: NOW)
-    ChatSettings(queue).disallow(-12)
-    ChatSettings(queue).allow(-13)
-    queue.close()
-    destination = release.parent / "rollback"
-    export_v1_state(release, destination)
-    with pytest.raises(FileExistsError):
-        export_v1_state(release, destination)
-    assert json.loads((destination / "chat_settings.json").read_text())["allowed"] == [-13]
-    assert json.loads((destination / "channel_replies.json").read_text()) == REPLIES
-    with closing(sqlite3.connect(destination / "channel_queue.db")) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (1,)
-        assert db.execute("SELECT is_edit FROM queue_tasks").fetchone() == (1,)
-        assert db.execute("SELECT state FROM delivery_records").fetchone() == ("delivery_unknown",)
-    with closing(sqlite3.connect(release)) as db:
-        assert db.execute("PRAGMA user_version").fetchone() == (2,)
+def test_v1_schema_database_fails_closed_without_modifying_file(tmp_path):
+    path = tmp_path / "channel_queue.db"
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA user_version=1")
+        db.execute("CREATE TABLE queue_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT")
+        db.commit()
+    if os.name == "posix":
+        os.chmod(path, 0o600)
+    before = path.read_bytes()
 
-@pytest.mark.parametrize("is_edit,state,unknown", [
-    (False, "delivering", False),
-    (True, "delivering", True),
-    (False, "delivery_unknown", True),
+    with closing(ChannelTaskQueue(storage_path=path, clock=lambda: NOW)) as queue:
+        assert queue.is_persistence_corrupt() is True
+        assert queue.persistence_error() == "persistence_invalid_schema"
+        assert queue.can_reset_corrupt_persistence() is True
+        assert path.read_bytes() == before
+        assert queue.reset_corrupt_persistence(backup=True) == (True, "reset")
+        assert queue.is_persistence_corrupt() is False
+        assert queue.read_state("PRAGMA user_version")[0][0] == 2
+
+
+@pytest.mark.parametrize("sidecar_name,payload", [
+    ("channel_queue.db-wal", b""),
+    ("channel_queue.db-wal", b"stale-wal-bytes"),
+    ("channel_queue.db-shm", b"stale-shm-bytes"),
 ])
-def test_only_a_v1_original_can_be_proved_by_complete_ids(release, is_edit, state, unknown):
-    with closing(sqlite3.connect(release)) as db, db:
-        db.execute("UPDATE delivery_records SET state=?, is_edit=?", (state, is_edit))
-    release.with_name("channel_replies.json").write_text(json.dumps({
-        "version": 1, "entries": [{"chat_id": -12, "message_id": 12, "expires_at": NOW + 600,
-                                    "reply_message_ids": [71]}],
-    }))
-    queue = ChannelTaskQueue(storage_path=release, clock=lambda: NOW)
-    assert queue.has_delivery_unknown(-12, 12) is unknown
-    assert queue.get(-12, 12) is None
-    queue.close()
+def test_unexpected_wal_or_shm_sidecar_fails_closed_and_reset_backs_up(
+    seeded_db, sidecar_name, payload
+):
+    sidecar = seeded_db.with_name(sidecar_name)
+    sidecar.write_bytes(payload)
+    before_db = seeded_db.read_bytes()
+
+    with closing(ChannelTaskQueue(storage_path=seeded_db, clock=lambda: NOW)) as queue:
+        assert queue.is_persistence_corrupt() is True
+        assert queue.persistence_error() == "persistence_unexpected_wal"
+        assert seeded_db.read_bytes() == before_db
+        assert sidecar.read_bytes() == payload
+        assert queue.begin_delivery(
+            chat_id=-12, message_id=99, is_edit=False, update_id=99,
+            message_date_ts=NOW, source="direct",
+        ).reason == "persistence_corrupt"
+
+        assert queue.reset_corrupt_persistence(backup=True) == (True, "reset")
+        assert queue.is_persistence_corrupt() is False
+        backups = list(seeded_db.parent.glob("channel_queue.db*.corrupt.*.bak"))
+        assert len(backups) == 2
+        if os.name == "posix":
+            for bak in backups:
+                assert stat.S_IMODE(bak.stat().st_mode) == 0o600
 
 
-def test_files_migrate_independently_when_one_arrives_later(release):
-    settings = release.with_name("chat_settings.json")
-    settings.rename(release.with_name("late"))
-    queue = ChannelTaskQueue(storage_path=release, clock=lambda: NOW)
-    assert ChannelReplyIndex(queue=queue, clock=lambda: NOW).is_partial_delivery(-12, 11)
-    queue.close()
-    release.with_name("late").rename(settings)
-    stale = release.with_name("channel_replies.json")
-    stale.write_text('{"version":1,"entries":[]}')
-    queue = ChannelTaskQueue(storage_path=release, clock=lambda: NOW)
-    assert ChatSettings(queue).is_allowed(-12)
-    assert ChannelReplyIndex(queue=queue, clock=lambda: NOW).is_partial_delivery(-12, 11)
-    assert stale.exists() and not settings.exists()
-    queue.close()
+def test_reply_index_trim_throttled_and_enforces_hard_cap(tmp_path):
+    now = [NOW]
+    path = tmp_path / "queue.db"
+    with closing(ChannelTaskQueue(storage_path=path, clock=lambda: now[0])) as queue:
+        index = ChannelReplyIndex(ttl_seconds=3600.0, queue=queue, clock=lambda: now[0], max_entries=100)
+        statements: list[str] = []
+        queue._conn.set_trace_callback(statements.append)
+
+        # Ordinary writes below cap and within 60s / 64 writes skip _trim DELETEs.
+        for mid in range(1, 11):
+            index.remember(-12, mid, 1000 + mid, now=now[0])
+        assert not any("OFFSET ?" in s or "OFFSET 100" in s for s in statements)
+        assert not any(s.startswith("DELETE FROM reply_index") for s in statements)
+
+        # Advancing >= 60s triggers a throttled trim.
+        now[0] += 61.0
+        index.remember(-12, 11, 1011, now=now[0])
+        assert any(s.startswith("DELETE FROM reply_index") for s in statements)
+
+        # Reaching 64 writes within the same second also triggers a trim.
+        statements.clear()
+        for mid in range(12, 75):
+            index.remember(-12, mid, 1000 + mid, now=now[0])
+        assert not any(s.startswith("DELETE FROM reply_index") for s in statements)
+        index.remember(-12, 75, 1075, now=now[0])
+        assert any(s.startswith("DELETE FROM reply_index") for s in statements)
+
+        # Hard capacity cap is still enforced immediately on overflow.
+        small = ChannelReplyIndex(ttl_seconds=3600.0, queue=queue, clock=lambda: now[0], max_entries=2)
+        small.remember(-13, 1, 2001, now=now[0])
+        small.remember(-13, 2, 2002, now=now[0])
+        small.remember(-13, 3, 2003, now=now[0])
+        assert small.entry_count(now=now[0]) == 2
+
+
+def test_delete_extra_secure_delete_erases_large_body_on_begin_delivery(tmp_path):
+    path = tmp_path / "secure_large.db"
+    sentinel_plain = "SENTINEL_LARGE_PLAIN_ZERO_RESIDUAL_9911"
+    sentinel_html = "SENTINEL_LARGE_HTML_ZERO_RESIDUAL_8822"
+    plain = (sentinel_plain + " " + "X" * 100) * 40
+    html = f"<b>{sentinel_html}</b>" + ("<i>" + "Y" * 100 + "</i>") * 40
+    with closing(ChannelTaskQueue(storage_path=path, persist_tasks=True, clock=lambda: NOW)) as queue:
+        assert queue._conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+        assert queue._conn.execute("PRAGMA synchronous").fetchone()[0] == 3  # EXTRA
+        assert queue._conn.execute("PRAGMA secure_delete").fetchone()[0] == 1
+        task = queue.enqueue(
+            chat_id=-12, message_id=50, chat_type="supergroup", plain=plain[:4096],
+            html=html[:4096], is_edit=False, update_id=50, message_date_ts=NOW,
+            length_limit=4096, reason="timeout", initial_delay_seconds=0.0,
+        )
+        assert task is not None
+        leased = queue.lease_due(now=NOW)
+        assert leased is not None
+        assert queue.begin_delivery(
+            chat_id=-12, message_id=50, is_edit=False, update_id=50,
+            message_date_ts=NOW, expected_chunks=1, lease_id=leased.lease_id,
+            source="queue", now=NOW,
+        ).ok
+        assert list(tmp_path.iterdir()) == [path]
+        raw = path.read_bytes()
+        assert sentinel_plain.encode() not in raw
+        assert sentinel_html.encode() not in raw
 
 
 def test_empty_lease_does_not_compete_with_writer(tmp_path):
@@ -219,9 +214,9 @@ def test_empty_lease_does_not_compete_with_writer(tmp_path):
         assert "BEGIN IMMEDIATE" not in statements
 
 
-def test_idle_lease_skips_writer_and_rechecks_after_competing_claim(release, monkeypatch):
-    with closing(ChannelTaskQueue(storage_path=release, clock=lambda: NOW)) as queue, closing(
-        ChannelTaskQueue(storage_path=release, clock=lambda: NOW)
+def test_idle_lease_skips_writer_and_rechecks_after_competing_claim(seeded_db, monkeypatch):
+    with closing(ChannelTaskQueue(storage_path=seeded_db, clock=lambda: NOW)) as queue, closing(
+        ChannelTaskQueue(storage_path=seeded_db, clock=lambda: NOW)
     ) as other:
         statements = []
         queue._conn.set_trace_callback(statements.append)
@@ -251,10 +246,10 @@ def test_channel_timestamps_share_diagnostic_writes_and_flush_on_shutdown(tmp_pa
     for second in range(10):
         index.note_channel_update(f"2026-12-13T18:00:0{second}+00:00")
     assert statements.count("BEGIN IMMEDIATE") == 0
-    asyncio.run(index.note_missed_post(1, REPLIES["missed_posts"][0]))
+    asyncio.run(index.note_missed_post(1, MISSED_POST))
     assert statements.count("BEGIN IMMEDIATE") == 1
     trail = json.loads(queue.read_state("SELECT value FROM queue_meta WHERE key='diagnostics'")[0][0])
-    assert trail == {"last_channel_update": index.last_channel_update, "missed_posts": REPLIES["missed_posts"]}
+    assert trail == {"last_channel_update": index.last_channel_update, "missed_posts": [MISSED_POST]}
     asyncio.run(index.forget_missed_posts(1))
     asyncio.run(index.flush_diagnostics())
     assert statements.count("BEGIN IMMEDIATE") == 2
@@ -326,3 +321,43 @@ def test_close_drains_submitted_work_and_is_repeatable(tmp_path):
         assert ChatSettings(reopened).is_allowed(-12)
         asyncio.run(reopened.run(reopened.close))
         asyncio.run(reopened.run(reopened.close))
+
+
+@pytest.mark.parametrize("filename", ["channel_queue.json", "chat_settings.json", "channel_replies.json"])
+def test_legacy_state_requires_migration_before_creating_database(tmp_path, filename):
+    legacy = tmp_path / filename
+    legacy.write_text("{}")
+    db = tmp_path / "channel_queue.db"
+    with pytest.raises(RuntimeError, match=r"v0\.21\.0"):
+        ChannelTaskQueue(storage_path=db)
+    assert not db.exists()
+    assert legacy.read_text() == "{}"
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm"])
+def test_symlink_checks_and_archives_sidecars_at_database_target(tmp_path, suffix):
+    target = tmp_path / "target.db"
+    ChannelTaskQueue(storage_path=target).close()
+    link = tmp_path / "channel_queue.db"
+    link.symlink_to(target)
+    sidecar = tmp_path / f"target.db{suffix}"
+    sidecar.write_bytes(b"unexpected")
+    with closing(ChannelTaskQueue(storage_path=link)) as queue:
+        assert queue.persistence_error() == "persistence_unexpected_wal"
+        assert sidecar.read_bytes() == b"unexpected"
+        assert queue.reset_corrupt_persistence() == (True, "reset")
+        assert link.is_symlink() and target.exists()
+        assert next(tmp_path.glob(f"target.db{suffix}.corrupt.*.bak")).read_bytes() == b"unexpected"
+
+
+@pytest.mark.parametrize("observed", [False, True])
+def test_reply_capacity_tracks_external_commits(tmp_path, observed):
+    path = tmp_path / "queue.db"
+    with closing(ChannelTaskQueue(storage_path=path)) as a, closing(ChannelTaskQueue(storage_path=path)) as b:
+        first, second = (ChannelReplyIndex(ttl_seconds=60, queue=q, max_entries=2) for q in (a, b))
+        for mid, index in enumerate((first, second, first), 1):
+            if observed:
+                index.remember_observed_without_reply(-12, mid)
+            else:
+                index.remember(-12, mid, 100 + mid)
+        assert [row[0] for row in a.read_state("SELECT message_id FROM reply_index ORDER BY message_id")] == [2, 3]

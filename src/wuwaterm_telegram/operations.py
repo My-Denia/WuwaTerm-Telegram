@@ -13,14 +13,9 @@ import re
 import stat
 import sys
 
-from .state_files import has_migration_archive
 from .state_paths import state_paths
 
 
-_KINDS = {
-    "chat-settings": ("chat_settings.json", "WUWATERM_SETTINGS_PATH"),
-    "channel-replies": ("channel_replies.json", "WUWATERM_CHANNEL_REPLY_INDEX_PATH"),
-}
 _REVISION = re.compile(r"[0-9a-f]{40}\Z")
 
 
@@ -198,48 +193,6 @@ def _preflight_target(entry: Path, resolved: Path) -> None:
 def state_plan(db_path: Path, mount_args: list[str]) -> dict[str, object]:
     mounts = _mounts(mount_args)
     resolver = _MountResolver(mounts) if mounts else None
-    plans = {}
-    for kind, (filename, variable) in _KINDS.items():
-        paths = state_paths(
-            db_path,
-            filename=filename,
-            explicit_path=os.getenv(variable, "").strip() or None,
-            state_dir=os.getenv("WUWATERM_STATE_DIR", "").strip() or None,
-            resolve=(lambda path: resolver.resolve(path).referent.container) if resolver else None,
-        )
-        target = paths.effective
-        legacy = paths.legacy
-        mapped_legacy = None
-        if resolver:
-            mapped = resolver.resolve(target)
-            destination = mapped.entry
-            if destination.mount[2]:
-                raise OperationsError("target is mounted read-only")
-            _preflight_target(mapped.entry.host, mapped.referent.host)
-            host_target = destination.host
-            mapped_legacy = (resolver.resolve(legacy).referent
-                             if paths.migration_target is not None else None)
-            host_legacy = mapped_legacy.host if mapped_legacy else legacy
-        else:
-            host_target, host_legacy = target, legacy
-        action = "none"
-        if paths.migration_target is not None and not has_migration_archive(host_target) and host_legacy.exists():
-            if (mapped.referent.host.exists() if resolver else host_target.exists()):
-                action = "validate-existing"
-            elif ((mapped_legacy.container != mapped.referent.container) if mapped_legacy
-                  else host_legacy.resolve(strict=False) != host_target.resolve(strict=False)):
-                if resolver and mapped.entry.host.is_symlink() and not mapped.referent.host.exists():
-                    raise OperationsError("legacy state cannot be copied to a dangling target")
-                if mounts and (not host_legacy.is_file() or not _can_access(host_legacy, os.R_OK)):
-                    raise OperationsError("legacy state file is not readable")
-                action = "copy-if-absent"
-        plans[kind] = {
-            "effective_path": str(target),
-            "legacy_path": str(legacy),
-            "migration": action,
-            "mapped_target": str(host_target) if mounts else None,
-            "mapped_legacy": str(host_legacy) if mounts and paths.migration_target is not None else None,
-        }
     database = state_paths(
         db_path, filename="channel_queue.db",
         explicit_path=os.getenv("WUWATERM_CHANNEL_QUEUE_PATH", "").strip() or None,
@@ -248,12 +201,18 @@ def state_plan(db_path: Path, mount_args: list[str]) -> dict[str, object]:
     ).effective
     if database.suffix.lower() == ".json":
         database = database.with_suffix(".db")
+    mapped_database: str | None = None
     if resolver:
-        mapped_db = resolver.resolve(database).referent
-        if mapped_db.mount[2]:
+        mapped_db = resolver.resolve(database)
+        if mapped_db.entry.mount[2] or mapped_db.referent.mount[2]:
             raise OperationsError("target is mounted read-only")
-        _preflight_target(mapped_db.host, mapped_db.host)
-    return {"database_path": str(db_path), "state_database": str(database), "kinds": plans}
+        _preflight_target(mapped_db.entry.host, mapped_db.referent.host)
+        mapped_database = str(mapped_db.referent.host)
+    return {
+        "database_path": str(db_path),
+        "state_database": str(database),
+        "mapped_database": mapped_database,
+    }
 
 
 def _max_age(value: str) -> int:

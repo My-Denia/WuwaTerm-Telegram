@@ -20,31 +20,17 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, suppress
 from dataclasses import dataclass
-from datetime import datetime
 from enum import Enum
-import hashlib
-import json
 import logging
 import os
 from pathlib import Path
 import sqlite3
 import stat
-import struct
-import sys
 import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable, Coroutine, TypeVar, cast
 
-from pydantic import TypeAdapter, ValidationError
-
 from .redaction import redact_id, safe_error_type
-from .state_files import staged_text, sync_parent
-from .state_validation import (
-    LegacyQueueDelivery,
-    LegacyQueueTask,
-    LegacyReplies,
-    LegacySettings,
-)
 
 if TYPE_CHECKING:
     from .document import Document
@@ -63,8 +49,6 @@ DEFAULT_DELIVERY_UNKNOWN_MAX_SIZE = 256
 DEFAULT_SHUTDOWN_DELIVERY_GRACE_SECONDS = 5.0
 
 _T = TypeVar("_T")
-_LEGACY_TASKS_ADAPTER = TypeAdapter(list[LegacyQueueTask])
-_LEGACY_DELIVERIES_ADAPTER = TypeAdapter(list[LegacyQueueDelivery])
 
 
 class ChannelTaskState(str, Enum):
@@ -147,7 +131,6 @@ CREATE TABLE chat_settings (
 ) STRICT;
 """
 
-_LEGACY_MIGRATED_META_KEY = "legacy_json_migrated"
 _TASK_COL_NAMES = (
     "task_id", "chat_id", "message_id", "chat_type", "plain", "html", "is_edit",
     "update_id", "message_date_ts", "length_limit", "state", "attempts",
@@ -170,54 +153,25 @@ _UPSERT_DELIVERY_SQL = (
 )
 
 
-def _wal_checksum(data: bytes, s0: int, s1: int, big_endian: bool) -> tuple[int, int]:
-    for x0, x1 in struct.iter_unpack(">II" if big_endian else "<II", data):
-        s0 = (s0 + x0 + s1) & 0xFFFFFFFF
-        s1 = (s1 + x1 + s0) & 0xFFFFFFFF
-    return s0, s1
-
-
-# One-way pre-0.20.10 migration only (0.20.10-0.21.x supports 0.20.9 rollback).
-# Retire in 0.22.0 once the rollback floor is 0.20.10 and all managed queues use DELETE.
-def _verify_wal_integrity(wal_path: Path) -> tuple[bool, str]:
-    """Fail-closed WAL header and active-frame checksum check before SQLite opens."""
+def _sync_parent(path: Path) -> None:
+    if os.name == "nt":
+        return
+    fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
-        data = wal_path.read_bytes()
-    except OSError as exc:
-        return False, safe_error_type(exc)
-    if not data:
-        return True, "empty"
-    if len(data) < 32:
-        return False, "truncated_wal_header"
-    magic, fmt_ver, page_size, _ckpt, salt1, salt2, c0, c1 = struct.unpack(">IIIIIIII", data[:32])
-    if magic not in (0x377F0682, 0x377F0683) or fmt_ver != 3007000:
-        return False, "invalid_wal_header"
-    if not (512 <= page_size <= 65536 and (page_size & (page_size - 1)) == 0):
-        return False, "invalid_wal_page_size"
-    big_endian = magic == 0x377F0683
-    s0, s1 = _wal_checksum(data[:24], 0, 0, big_endian)
-    if (s0, s1) != (c0, c1):
-        return False, "invalid_wal_header_checksum"
-    frame_size = 24 + page_size
-    if (len(data) - 32) % frame_size != 0:
-        return False, "truncated_wal_frame"
-    saw_mismatch = False
-    for offset in range(32, len(data), frame_size):
-        frame = data[offset : offset + frame_size]
-        _pg, _sz, fs1, fs2, fc0, fc1 = struct.unpack(">IIIIII", frame[:24])
-        if (fs1, fs2) != (salt1, salt2):
-            if not saw_mismatch:
-                cs0, cs1 = _wal_checksum(frame[24:], *_wal_checksum(frame[:8], s0, s1, big_endian), big_endian)
-                if (cs0, cs1) == (fc0, fc1):
-                    return False, "invalid_wal_frame_salt"
-            saw_mismatch = True
-            continue
-        if saw_mismatch:
-            return False, "invalid_wal_salt_sequence"
-        s0, s1 = _wal_checksum(frame[24:], *_wal_checksum(frame[:8], s0, s1, big_endian), big_endian)
-        if (s0, s1) != (fc0, fc1):
-            return False, "invalid_wal_frame_checksum"
-    return True, "ok"
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+class StateMigrationError(RuntimeError):
+    """State must be migrated before the bot can start."""
+
+
+def check_legacy_json(*directories: Path, explicit: tuple[Path, ...] = ()) -> None:
+    names = ("channel_queue.json", "chat_settings.json", "channel_replies.json")
+    candidates = {directory / name for directory in directories for name in names}
+    if any(path.exists() for path in candidates.union(explicit)):
+        raise StateMigrationError("Legacy JSON state found. Migrate with v0.21.0 before upgrading.")
 
 
 def _db_files(db_path: Path) -> list[Path]:
@@ -405,8 +359,6 @@ class ChannelTaskQueue:
         unknown_max_size: int = DEFAULT_DELIVERY_UNKNOWN_MAX_SIZE,
         shutdown_delivery_grace_seconds: float = DEFAULT_SHUTDOWN_DELIVERY_GRACE_SECONDS,
         storage_path: str | Path | None = None,
-        legacy_replies: Path | None = None,
-        legacy_settings: Path | None = None,
         persist_tasks: bool = True,
         clock: Callable[[], float] = time.time,
     ) -> None:
@@ -433,21 +385,17 @@ class ChannelTaskQueue:
         self.unknown_max_size = unknown_max_size
         self.shutdown_delivery_grace_seconds = float(shutdown_delivery_grace_seconds)
 
-        raw_path = Path(storage_path) if storage_path is not None else None
-        self.storage_path: Path | None = (
-            None if raw_path is None else (raw_path.with_suffix(".db") if raw_path.suffix.lower() == ".json" else raw_path)
-        )
-        self._legacy_json_path: Path | None = (
-            None if raw_path is None else (raw_path if raw_path.suffix.lower() == ".json" else raw_path.with_suffix(".json"))
-        )
+        self.storage_path: Path | None = None
+        if storage_path is not None:
+            path = Path(storage_path)
+            legacy = path if path.suffix.lower() == ".json" else path.with_suffix(".json")
+            if path.suffix.lower() == ".json":
+                path = path.with_suffix(".db")
+            # SQLite places journals beside the resolved database on Unix.
+            self.storage_path = path.resolve()
+            if not self.storage_path.exists():
+                check_legacy_json(path.parent, self.storage_path.parent, explicit=(legacy,))
         self._persist_tasks = persist_tasks
-        self._legacy_state: dict[str, Path] = (
-            {
-                "replies": legacy_replies or self.storage_path.with_name("channel_replies.json"),
-                "settings": legacy_settings or self.storage_path.with_name("chat_settings.json"),
-            }
-            if self.storage_path else {}
-        )
         self._clock = clock
         self._conn: sqlite3.Connection | None = None
         self._live_tasks: dict[int, ChannelTask] = {}
@@ -457,7 +405,6 @@ class ChannelTaskQueue:
         self._last_pruned = 0
         self._last_persist_ok: bool | None = None
         self._load_error: str | None = None
-        self._corrupt_source: str | None = None
         self._next_lease_id = self._next_task_seq = 0
         self._wakeup, self._expiry_wakeup = asyncio.Event(), asyncio.Event()
         self._worker_task: asyncio.Task[None] | None = None
@@ -473,7 +420,7 @@ class ChannelTaskQueue:
         self._open_and_recover()
 
     # ------------------------------------------------------------------
-    # Lifecycle, SQLite setup, WAL verification & legacy migration
+    # Lifecycle, SQLite setup and recovery
     # ------------------------------------------------------------------
 
     async def run(self, fn: Callable[..., _T], /, *args, **kwargs) -> _T:
@@ -522,7 +469,7 @@ class ChannelTaskQueue:
         return self._load_error
 
     def can_reset_corrupt_persistence(self) -> bool:
-        return self.is_persistence_corrupt() and self.storage_path is not None and self._corrupt_source != "state_import"
+        return self.is_persistence_corrupt() and self.storage_path is not None
 
     def close(self) -> None:
         if self._db_worker is not None:
@@ -542,15 +489,15 @@ class ChannelTaskQueue:
                 self._conn.close()
             self._conn = None
 
-    def _lock_corrupt_persistence(self, error_code: str, detail: str, *, source: str) -> None:
+    def _lock_corrupt_persistence(self, error_code: str, detail: str) -> None:
         self._close_conn_only()
         for task in self._live_tasks.values():
             _wipe_task(task, ChannelTaskState.FAILED)
         self._live_tasks.clear()
         self._unpersisted_unknowns.clear()
         self._counts.clear()
-        self._load_error, self._corrupt_source = error_code, source
-        LOGGER.error("channel_queue persistence fail-closed lock error=%s source=%s detail=%s", error_code, source, detail)
+        self._load_error = error_code
+        LOGGER.error("channel_queue persistence fail-closed lock error=%s detail=%s", error_code, detail)
 
     def _connect_and_configure(self, target: str | Path, *, is_new: bool) -> sqlite3.Connection:
         if isinstance(target, Path):
@@ -564,11 +511,10 @@ class ChannelTaskQueue:
             if not is_new:
                 if [r for r, in conn.execute("PRAGMA integrity_check")] != ["ok"]:
                     raise sqlite3.DatabaseError("integrity_check failed")
-                version = conn.execute("PRAGMA user_version").fetchone()[0]
-                if version not in (1, QUEUE_SCHEMA_VERSION):
+                if conn.execute("PRAGMA user_version").fetchone()[0] != QUEUE_SCHEMA_VERSION:
                     raise ValueError("unsupported queue schema version")
                 with closing(sqlite3.connect(":memory:")) as expected:
-                    expected.executescript(_SCHEMA_SQL + (_STATE_SQL if version == QUEUE_SCHEMA_VERSION else ""))
+                    expected.executescript(_SCHEMA_SQL + _STATE_SQL)
                     tables = {r["name"] for r in conn.execute("PRAGMA main.table_list") if r["strict"]}
                     for name, in expected.execute("SELECT name FROM sqlite_schema WHERE type='table'"):
                         q = f"PRAGMA main.table_xinfo({name})"
@@ -580,25 +526,9 @@ class ChannelTaskQueue:
                 if conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
                     raise sqlite3.DatabaseError("journal mode change failed")
             if is_new:
-                conn.executescript("BEGIN IMMEDIATE;" + _SCHEMA_SQL + "PRAGMA user_version=1; COMMIT;")
-                version = 1
-            if version == 1 or any(p.exists() for p in self._legacy_state.values()):
-                self._corrupt_source = "state_import"
-                with conn:
-                    conn.executescript("BEGIN IMMEDIATE;" + (_STATE_SQL if version == 1 else ""))
-                    for kind, path in self._legacy_state.items():
-                        if conn.execute("SELECT 1 FROM queue_meta WHERE key=?", (kind,)).fetchone():
-                            continue
-                        try:
-                            source = path.read_bytes()
-                        except FileNotFoundError:
-                            continue
-                        self._import_state(conn, kind, source)
-                        conn.execute("INSERT INTO queue_meta VALUES (?, ?)", (kind, hashlib.sha256(source).hexdigest()))
-                    if version == 1:
-                        self._finish_legacy_originals(conn)
-                        conn.execute(f"PRAGMA user_version={QUEUE_SCHEMA_VERSION}")
-                self._corrupt_source = None
+                conn.executescript(
+                    f"BEGIN IMMEDIATE;{_SCHEMA_SQL}{_STATE_SQL}PRAGMA user_version={QUEUE_SCHEMA_VERSION}; COMMIT;"
+                )
             if not self._persist_tasks:
                 conn.execute("PRAGMA temp_store=MEMORY")
                 conn.executescript(_TASK_SQL.replace("CREATE TABLE", "CREATE TEMP TABLE"))
@@ -607,98 +537,25 @@ class ChannelTaskQueue:
             conn.close()
             raise
 
-    def _finish_legacy_originals(self, conn: sqlite3.Connection) -> None:
-        conn.execute(
-            "DELETE FROM delivery_records AS d WHERE state='delivering' AND is_edit=0 "
-            "AND EXISTS (SELECT 1 FROM reply_index AS r WHERE r.chat_id=d.chat_id "
-            "AND r.message_id=d.message_id AND r.expires_at>? AND r.reply_ids IS NOT NULL "
-            "AND r.expected_chunks IS NULL AND json_array_length(r.reply_ids)>=coalesce(d.expected_chunks, 1))",
-            (self._clock(),),
-        )
-
-    @staticmethod
-    def _import_state(conn: sqlite3.Connection, kind: str, source: bytes) -> None:
-        if kind == "settings":
-            s = LegacySettings.model_validate_json(source)
-            allowed = set(s.allowed)
-            conn.executemany(
-                "INSERT INTO chat_settings VALUES (?, ?, ?)",
-                ((cid, s.public.get(cid, False), cid in allowed) for cid in s.public.keys() | allowed),
-            )
-            return
-        rep = LegacyReplies.model_validate_json(source)
-        conn.executemany(
-            "INSERT INTO reply_index VALUES (?, ?, ?, ?, ?)",
-            ((r.chat_id, r.message_id, r.expires_at, json.dumps(r.reply_message_ids),
-              r.expected_chunks if (r.expected_chunks or 0) > len(r.reply_message_ids) else None)
-             for r in rep.entries),
-        )
-        conn.executemany(
-            "INSERT INTO reply_index VALUES (?, ?, ?, NULL, NULL) ON CONFLICT DO NOTHING",
-            ((r.chat_id, r.message_id, r.expires_at) for r in rep.observed),
-        )
-        diag = rep.model_dump(include={"last_channel_update", "missed_posts"})
-        conn.execute("INSERT OR IGNORE INTO queue_meta VALUES ('diagnostics', ?)", (json.dumps(diag, default=datetime.isoformat),))
-
-    def _archive_state(self, conn: sqlite3.Connection) -> None:
-        for kind, path in self._legacy_state.items():
-            marker = conn.execute("SELECT value FROM queue_meta WHERE key=?", (kind,)).fetchone()
-            if not marker:
-                continue
-            try:
-                if path.exists() and hashlib.sha256(path.read_bytes()).hexdigest() == marker[0]:
-                    self._archive_json(path)
-            except OSError as exc:
-                LOGGER.warning("legacy %s archive failed error_type=%s", kind, safe_error_type(exc))
-
     def _open_and_recover(self) -> None:
         db_path = self.storage_path
         if db_path is None:
             self._conn = self._connect_and_configure(":memory:", is_new=True)
             return
-        parsed = None
         try:
-            legacy = (
-                self._legacy_json_path
-                if (self._persist_tasks and self._legacy_json_path and self._legacy_json_path.exists())
-                else None
-            )
             exists = db_path.exists()
             if exists and not db_path.stat().st_size:
                 raise sqlite3.DatabaseError("empty database")
             if not exists and any(p.exists() for p in _db_files(db_path)[1:]):
                 raise sqlite3.DatabaseError("orphan journal")
-            wal = Path(f"{db_path}-wal")
-            if wal.exists():
-                valid, detail = _verify_wal_integrity(wal)
-                if not valid:
-                    self._lock_corrupt_persistence("persistence_corrupt_wal", detail, source="db")
-                    return
-            if not exists and legacy is not None:
-                parsed = self._read_and_validate_legacy_json(legacy)
-                if parsed is None:
-                    return
-            self._conn = conn = self._connect_and_configure(db_path, is_new=not exists)
-            self._archive_state(conn)
-            if not self._persist_tasks:
+            if Path(f"{db_path}-wal").exists() or Path(f"{db_path}-shm").exists():
+                self._lock_corrupt_persistence("persistence_unexpected_wal", "unexpected_wal_sidecar")
                 return
-            if legacy is not None:
-                if conn.execute("SELECT 1 FROM queue_meta WHERE key=? AND value='1'", (_LEGACY_MIGRATED_META_KEY,)).fetchone():
-                    self._archive_legacy_queue(legacy)
-                    if self._load_error is not None:
-                        return
-                elif not (conn.execute("SELECT 1 FROM queue_tasks LIMIT 1").fetchone()
-                          or conn.execute("SELECT 1 FROM delivery_records LIMIT 1").fetchone()):
-                    parsed = parsed or self._read_and_validate_legacy_json(legacy)
-                    if parsed is not None:
-                        self._import_legacy_payload(parsed, legacy)
-                    return
-            if exists:
+            self._conn = self._connect_and_configure(db_path, is_new=not exists)
+            if self._persist_tasks and exists:
                 self._recover_open_db()
         except (OSError, sqlite3.Error, ValueError, OverflowError) as exc:
-            if self._corrupt_source == "state_import":
-                code = "legacy_state_import_failed"
-            elif isinstance(exc, PermissionError):
+            if isinstance(exc, PermissionError):
                 code = "persistence_insecure_permissions"
             elif isinstance(exc, OSError):
                 code = "persistence_unreadable"
@@ -706,91 +563,10 @@ class ChannelTaskQueue:
                 code = "persistence_invalid_schema"
             else:
                 code = "persistence_corrupt_db"
-            self._lock_corrupt_persistence(code, safe_error_type(exc), source=self._corrupt_source or "db")
-
-    def _read_and_validate_legacy_json(self, legacy_path: Path) -> tuple[list[dict], list[dict], list[dict]] | None:
-        """Strictly parse legacy v1 channel_queue.json; fail closed on any error."""
-        try:
-            raw = json.loads(legacy_path.read_text(encoding="utf-8"))
-        except OSError as exc:
-            self._lock_corrupt_persistence("persistence_unreadable", safe_error_type(exc), source="legacy_json")
-            return None
-        except (UnicodeError, ValueError, RecursionError) as exc:
-            self._lock_corrupt_persistence("persistence_corrupt_json", safe_error_type(exc), source="legacy_json")
-            return None
-        if not isinstance(raw, dict) or type(raw.get("version")) is not int or raw["version"] != 1:
-            self._lock_corrupt_persistence("persistence_invalid_schema", "bad_version", source="legacy_json")
-            return None
-        sections: dict[str, list[dict]] = {}
-        for key, adapter, states in (
-            ("tasks", _LEGACY_TASKS_ADAPTER, {"pending", "translating"}),
-            ("deliveries", _LEGACY_DELIVERIES_ADAPTER, {"delivering", "delivery_unknown"}),
-            ("supersede", _LEGACY_TASKS_ADAPTER, {"pending"}),
-            ("delivery_supersede", _LEGACY_TASKS_ADAPTER, {"pending"}),
-        ):
-            items = [] if (raw.get(key) is None and key != "tasks") else raw.get(key)
-            err = "persistence_invalid_schema" if "supersede" in key and not isinstance(items, list) else f"persistence_invalid_{key}"
-            if not isinstance(items, list):
-                self._lock_corrupt_persistence(err, f"{key}_not_a_list", source="legacy_json")
-                return None
-            try:
-                rows = [m.model_dump() for m in adapter.validate_python(items)]
-                if any(r["state"] not in states for r in rows):
-                    raise ValueError("invalid state")
-            except (ValidationError, ValueError) as exc:
-                self._lock_corrupt_persistence(err, safe_error_type(exc), source="legacy_json")
-                return None
-            sections[key] = rows
-        return sections["deliveries"], sections["tasks"], sections["supersede"] + sections["delivery_supersede"]
-
-    def _import_legacy_payload(self, parsed: tuple[list[dict], list[dict], list[dict]], legacy_path: Path) -> None:
-        deliveries, tasks, supersedes = parsed
-
-        def _tx(conn: sqlite3.Connection) -> None:
-            conn.executemany(_UPSERT_DELIVERY_SQL, (item | {"lease_id": None} for item in deliveries))
-            self._finish_legacy_originals(conn)
-            for slot, rows in (("active", tasks), ("supersede", supersedes)):
-                dedup: dict[tuple[int, int], dict] = {}
-                for item in rows:
-                    key = (item["chat_id"], item["message_id"])
-                    prev = dedup.get(key)
-                    if prev is None or not _is_older_or_same_version(item["update_id"], prev["update_id"]):
-                        dedup[key] = item
-                conn.executemany(_INSERT_TASK_SQL, (item | {"slot": slot, "lease_id": None} for item in dedup.values()))
-            conn.execute("INSERT OR REPLACE INTO queue_meta VALUES (?, '1')", (_LEGACY_MIGRATED_META_KEY,))
-
-        if not self._write_tx(_tx)[0]:
-            self._lock_corrupt_persistence("persistence_unreadable", "legacy_import_failed", source="legacy_json")
-            return
-        self._recover_open_db()
-        if self._load_error is None:
-            self._archive_legacy_queue(legacy_path)
-
-    def _archive_legacy_queue(self, legacy_path: Path) -> None:
-        try:
-            self._archive_json(legacy_path)
-        except OSError as exc:
-            self._lock_corrupt_persistence("persistence_insecure_permissions", safe_error_type(exc), source="legacy_json")
-
-    def _archive_json(self, legacy_path: Path) -> None:
-        _enforce_mode_0600(legacy_path)
-        (_, backup_dst) = _unique_backup_paths([legacy_path], "migrated", int(self._clock()))[0]
-        try:
-            os.replace(legacy_path, backup_dst)
-        except OSError as exc:
-            LOGGER.warning("channel_queue migrated legacy JSON but archive failed error_type=%s", safe_error_type(exc))
-            return
-        try:
-            _enforce_mode_0600(backup_dst)
-            sync_parent(backup_dst)
-        except OSError:
-            with suppress(OSError):
-                os.replace(backup_dst, legacy_path)
-            raise
-        LOGGER.info("channel_queue migrated legacy JSON state into SQLite")
+            self._lock_corrupt_persistence(code, safe_error_type(exc))
 
     def _recover_open_db(self) -> None:
-        """Single crash-recovery path for existing SQLite DBs and imported legacy JSON."""
+        """Single crash-recovery path for existing SQLite DBs."""
         now = self._clock()
         deltas: Counter[str] = Counter()
 
@@ -848,7 +624,7 @@ class ChannelTaskQueue:
             )
 
         if not self._write_tx(_tx)[0]:
-            self._lock_corrupt_persistence("persistence_corrupt_db", "recovery_failed", source="db")
+            self._lock_corrupt_persistence("persistence_corrupt_db", "recovery_failed")
             return
         self._counts.update(deltas)
 
@@ -856,16 +632,9 @@ class ChannelTaskQueue:
         """Owner-explicit recovery: archive corrupt files (including -wal/-shm), then reset."""
         if self._load_error is None or self.storage_path is None:
             return False, "not_corrupt"
-        if not self.can_reset_corrupt_persistence():
-            return False, "repair_legacy_state_and_restart"
-        prev_error, prev_source = self._load_error, self._corrupt_source
+        prev_error = self._load_error
         self._close_conn_only()
-        candidates = (
-            [self._legacy_json_path]
-            if prev_source == "legacy_json" and self._legacy_json_path is not None
-            else _db_files(self.storage_path)
-        )
-        targets = [p for p in candidates if p.exists()]
+        targets = [p for p in _db_files(self.storage_path) if p.exists()]
         moved: list[tuple[Path, Path]] = []
 
         def _restore() -> None:
@@ -879,7 +648,7 @@ class ChannelTaskQueue:
                     os.replace(src, dst)
                     moved.append((src, dst))
                     _enforce_mode_0600(dst)
-                sync_parent(moved[-1][1])
+                _sync_parent(moved[-1][1])
             else:
                 for src in targets:
                     src.unlink()
@@ -888,12 +657,12 @@ class ChannelTaskQueue:
             LOGGER.error("channel_queue failed to archive corrupt file error_type=%s", safe_error_type(exc))
             return False, "backup_failed"
 
-        self._load_error = self._corrupt_source = None
+        self._load_error = None
         try:
             self._conn = self._connect_and_configure(self.storage_path, is_new=not self.storage_path.exists())
         except (OSError, sqlite3.Error, ValueError, OverflowError):
             _restore()
-            self._load_error, self._corrupt_source = prev_error, prev_source
+            self._load_error = prev_error
             return False, "persist_failed"
         self._last_persist_ok = True
         LOGGER.warning("channel_queue corrupt persistence archived and reset by owner")
@@ -1898,67 +1667,3 @@ class ChannelTaskQueue:
         if self._worker_task or self._sweeper_task:
             self.on_loop(self._wakeup.set)
             self.on_loop(self._expiry_wakeup.set)
-
-
-def export_queue_to_legacy_json(db_path: str | Path, json_path: str | Path) -> None:
-    """Export a SQLite queue DB back to v1 ``channel_queue.json`` for rollback."""
-    src, dst = Path(db_path), Path(json_path)
-    with closing(sqlite3.connect(f"{src.resolve().as_uri()}?mode=ro", uri=True)) as conn:
-        conn.row_factory = sqlite3.Row
-        def _fmt(row: sqlite3.Row) -> dict[str, object]:
-            return {k: bool(row[k]) if k == "is_edit" else row[k] for k in row.keys() if k not in {"rowid", "lease_id"}}
-        deliveries = [_fmt(r) for r in conn.execute(_DELIVERY_SELECT)]
-        del_keys = {(d["chat_id"], d["message_id"]) for d in deliveries}
-        tasks = [_fmt(r) for r in conn.execute(f"{_TASK_SELECT} WHERE slot='active' AND state IN ('pending','translating')")
-                 if (r["chat_id"], r["message_id"]) not in del_keys]
-        supersede = [_fmt(r) for r in conn.execute(f"{_TASK_SELECT} WHERE slot='supersede'")]
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    with staged_text(dst) as handle:
-        json.dump({"version": 1, "tasks": tasks, "supersede": supersede, "deliveries": deliveries},
-                  handle, ensure_ascii=False, separators=(",", ":"))
-    if os.name == "posix":
-        os.chmod(dst, 0o600)
-    sync_parent(dst)
-
-
-def export_v1_state(source: Path, destination: Path) -> None:
-    """Create the complete v0.20.12 layout from one stopped SQLite snapshot."""
-    destination.mkdir(mode=0o700)
-    target = destination / "channel_queue.db"
-    os.close(os.open(target, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
-    with closing(sqlite3.connect(target)) as db:
-        with closing(sqlite3.connect(f"{source.resolve().as_uri()}?mode=ro", uri=True)) as src:
-            if src.execute("PRAGMA user_version").fetchone()[0] != QUEUE_SCHEMA_VERSION:
-                raise ValueError("expected a migrated database")
-            src.backup(db)
-        settings = db.execute("SELECT * FROM chat_settings ORDER BY chat_id").fetchall()
-        chats = {"public": {str(cid): bool(pub) for cid, pub, _ in settings},
-                 "allowed": [cid for cid, _, allowed in settings if allowed]}
-        trail = db.execute("SELECT value FROM queue_meta WHERE key='diagnostics'").fetchone()
-        replies: dict[str, Any] = (json.loads(trail[0]) if trail else {}) | {"version": 1, "entries": [], "observed": []}
-        for cid, mid, expiry, ids, expected in db.execute("SELECT * FROM reply_index"):
-            row: dict[str, Any] = {"chat_id": cid, "message_id": mid, "expires_at": expiry}
-            if ids is not None:
-                row["reply_message_ids"] = json.loads(ids)
-                if expected is not None:
-                    row["expected_chunks"] = expected
-            replies["observed" if ids is None else "entries"].append(row)
-        for name, payload in (("chat_settings.json", chats), ("channel_replies.json", replies)):
-            with staged_text(destination / name) as handle:
-                json.dump(payload, handle)
-        db.executescript(
-            "PRAGMA secure_delete=ON; BEGIN IMMEDIATE; DROP TABLE reply_index; DROP TABLE chat_settings; "
-            "DELETE FROM queue_meta WHERE key IN ('replies', 'settings', 'diagnostics'); PRAGMA user_version=1; COMMIT;"
-        )
-    sync_parent(target)
-    sync_parent(destination)
-
-
-if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] == "export-json":
-        export_queue_to_legacy_json(sys.argv[2], sys.argv[3])
-    elif len(sys.argv) == 4 and sys.argv[1] == "export-v1":
-        export_v1_state(Path(sys.argv[2]), Path(sys.argv[3]))
-    else:
-        raise SystemExit("Usage: python -m wuwaterm_telegram.channel_queue "
-                         "export-v1 <db_path> <new_directory> | export-json <db_path> <json_path>")

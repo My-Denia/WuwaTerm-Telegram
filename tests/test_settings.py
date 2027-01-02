@@ -1,285 +1,293 @@
 from __future__ import annotations
 
-import json
+import asyncio
 from pathlib import Path
 from threading import Barrier, Thread
 
 import pytest
 
 from wuwaterm_telegram.channel_queue import ChannelTaskQueue
+from wuwaterm_telegram.limits import SlidingWindowRateLimiter
 from wuwaterm_telegram.settings import ChatSettings
 
 
-def open_settings(path):
-    return ChatSettings(ChannelTaskQueue(storage_path=path.with_name("channel_queue.db"), legacy_settings=path))
+def open_settings(path: Path) -> ChatSettings:
+    return ChatSettings(ChannelTaskQueue(storage_path=path.with_name("channel_queue.db")))
 
 
-def test_default_is_closed_when_file_missing(tmp_path: Path):
-    settings = open_settings(tmp_path / "missing.json")
-    assert settings.is_public(-2001) is False
-    assert not (tmp_path / "missing.json").exists()
-
-
-@pytest.mark.parametrize(
-    ("value", "expected"),
-    [
-        (True, True),
-        (False, False),
-        ("false", False),
-        ("true", False),
-        (1, False),
-        (0, False),
-        (None, False),
-        ({}, False),
-        ([], False),
-    ],
-)
-def test_public_loader_requires_json_boolean_true(tmp_path: Path, value, expected):
-    path = tmp_path / "chat_settings.json"
-    path.write_text(
-        json.dumps({"public": {"-2001": value}, "allowed": []}),
-        encoding="utf-8",
-    )
-
-    settings = open_settings(path)
-
-    assert settings.is_public(-2001) is expected
-    assert settings.public_count() == (1 if expected else 0)
+def test_default_is_closed_when_db_missing(tmp_path: Path):
+    settings = open_settings(tmp_path / "channel_queue.db")
+    try:
+        assert settings.is_public(-2001) is False
+        assert settings.is_allowed(-2001) is False
+    finally:
+        settings.queue.close()
 
 
 def test_set_public_off_then_on_persists(tmp_path: Path):
-    path = tmp_path / "chat_settings.json"
+    path = tmp_path / "channel_queue.db"
     a = open_settings(path)
-    a.set_public(-2001, True)
-    a.set_public(-2001, False)
+    try:
+        a.set_public(-2001, True)
+        a.set_public(-2001, False)
+    finally:
+        a.queue.close()
 
     b = open_settings(path)
-    assert b.is_public(-2001) is False
+    try:
+        assert b.is_public(-2001) is False
+    finally:
+        b.queue.close()
 
 
-def test_corrupt_file_loads_closed_but_mutation_refuses_to_overwrite(tmp_path: Path):
-    path = tmp_path / "chat_settings.json"
-    original = "{this is not json"
-    path.write_text(original, encoding="utf-8")
-
-    settings = open_settings(path)
-    assert settings.is_public(-2001) is False
-
-    with pytest.raises(OSError):
-        settings.set_public(-2001, True)
-
-    assert settings.is_public(-2001) is False
-    assert path.read_text(encoding="utf-8") == original
-
-
-def test_invalid_utf8_loads_closed_but_mutation_refuses_to_overwrite(tmp_path: Path):
-    path = tmp_path / "chat_settings.json"
-    original = b"\xff\xfe"
+def test_corrupt_db_loads_closed_and_mutation_refuses_to_overwrite(tmp_path: Path):
+    path = tmp_path / "channel_queue.db"
+    original = b"{this is not a sqlite database}"
     path.write_bytes(original)
 
     settings = open_settings(path)
-    assert settings.is_public(-2001) is False
-    assert settings.is_allowed(-2001) is False
+    try:
+        assert settings.is_public(-2001) is False
+        assert settings.is_allowed(-2001) is False
+        assert settings.allowed_chats() == []
+        assert settings.public_count() == 0
 
-    with pytest.raises(OSError):
-        settings.set_public(-2001, True)
-    with pytest.raises(OSError):
-        settings.allow(-2001)
+        with pytest.raises(OSError):
+            settings.set_public(-2001, True)
+        with pytest.raises(OSError):
+            settings.allow(-2001)
 
-    assert path.read_bytes() == original
-
-
-def test_invalid_chat_id_types_never_become_authorized(tmp_path: Path):
-    path = tmp_path / "chat_settings.json"
-    original = json.dumps(
-        {
-            "public": {"01": True, "-2001": False},
-            "allowed": [True, -2001.9],
-        }
-    )
-    path.write_text(original, encoding="utf-8")
-
-    settings = open_settings(path)
-    assert settings.is_public(1) is False
-    assert settings.is_allowed(1) is False
-    assert settings.is_allowed(-2001) is False
-
-    with pytest.raises(OSError):
-        settings.allow(-3001)
-
-    assert path.read_text(encoding="utf-8") == original
+        assert settings.is_public(-2001) is False
+        assert path.read_bytes() == original
+    finally:
+        settings.queue.close()
 
 
 def test_independent_chats_have_independent_state(tmp_path: Path):
-    settings = open_settings(tmp_path / "chat_settings.json")
-    settings.set_public(-2001, True)
-    settings.set_public(-2002, False)
+    settings = open_settings(tmp_path / "channel_queue.db")
+    try:
+        settings.set_public(-2001, True)
+        settings.set_public(-2002, False)
 
-    assert settings.is_public(-2001) is True
-    assert settings.is_public(-2002) is False
-    assert settings.is_public(-2003) is False  # untouched chat defaults to closed
+        assert settings.is_public(-2001) is True
+        assert settings.is_public(-2002) is False
+        assert settings.is_public(-2003) is False  # untouched chat defaults to closed
+    finally:
+        settings.queue.close()
 
 
 def test_save_failure_rolls_back_public(tmp_path: Path, monkeypatch):
-    settings = open_settings(tmp_path / "chat_settings.json")
+    settings = open_settings(tmp_path / "channel_queue.db")
+    try:
+        def boom(*_args):
+            raise OSError("disk full")
 
-    def boom(*_args):
-        raise OSError("disk full")
-
-    monkeypatch.setattr(settings.queue, "write_state", boom)
-    with pytest.raises(OSError):
-        settings.set_public(-2001, True)
-    # In-memory state must match the (unwritten) disk: still at the default.
-    assert settings.is_public(-2001) is False
+        monkeypatch.setattr(settings.queue, "write_state", boom)
+        with pytest.raises(OSError):
+            settings.set_public(-2001, True)
+        assert settings.is_public(-2001) is False
+    finally:
+        settings.queue.close()
 
 
 def test_allowlist_round_trips_and_persists(tmp_path: Path):
-    path = tmp_path / "chat_settings.json"
+    path = tmp_path / "channel_queue.db"
     settings = open_settings(path)
-    assert settings.is_allowed(-2001) is False
-    assert settings.allow(-2001) is True
-    assert settings.is_allowed(-2001) is True
-    assert settings.allow(-2001) is False  # idempotent, no change
+    try:
+        assert settings.is_allowed(-2001) is False
+        assert settings.allow(-2001) is True
+        assert settings.is_allowed(-2001) is True
+        assert settings.allow(-2001) is False  # idempotent, no change
+    finally:
+        settings.queue.close()
 
     reloaded = open_settings(path)
-    assert reloaded.is_allowed(-2001) is True
-    assert reloaded.is_allowed(-2002) is False
-    assert reloaded.allowed_chats() == [-2001]
+    try:
+        assert reloaded.is_allowed(-2001) is True
+        assert reloaded.is_allowed(-2002) is False
+        assert reloaded.allowed_chats() == [-2001]
+    finally:
+        reloaded.queue.close()
 
 
 def test_disallow_removes_from_allowlist(tmp_path: Path):
-    path = tmp_path / "chat_settings.json"
+    path = tmp_path / "channel_queue.db"
     a = open_settings(path)
-    a.allow(-2001)
-    a.allow(-2002)
-    assert a.disallow(-2001) is True
-    assert a.disallow(-2001) is False  # already gone
+    try:
+        a.allow(-2001)
+        a.allow(-2002)
+        assert a.disallow(-2001) is True
+        assert a.disallow(-2001) is False  # already gone
+    finally:
+        a.queue.close()
 
     b = open_settings(path)
-    assert b.is_allowed(-2001) is False
-    assert b.is_allowed(-2002) is True
-    assert b.allowed_chats() == [-2002]
+    try:
+        assert b.is_allowed(-2001) is False
+        assert b.is_allowed(-2002) is True
+        assert b.allowed_chats() == [-2002]
+    finally:
+        b.queue.close()
 
 
 def test_save_failure_rolls_back_allowlist(tmp_path: Path, monkeypatch):
-    settings = open_settings(tmp_path / "chat_settings.json")
+    settings = open_settings(tmp_path / "channel_queue.db")
+    try:
+        def boom(*_args):
+            raise OSError("disk full")
 
-    def boom(*_args):
-        raise OSError("disk full")
-
-    monkeypatch.setattr(settings.queue, "write_state", boom)
-    with pytest.raises(OSError):
-        settings.allow(-2001)
-    assert settings.is_allowed(-2001) is False
+        monkeypatch.setattr(settings.queue, "write_state", boom)
+        with pytest.raises(OSError):
+            settings.allow(-2001)
+        assert settings.is_allowed(-2001) is False
+    finally:
+        settings.queue.close()
 
 
 def test_save_failure_keeps_disallow_removed(tmp_path: Path, monkeypatch):
     # disallow is fail-closed: a write failure must NOT roll the removal back,
     # so a /revoke whose save fails still denies service for this session.
-    path = tmp_path / "chat_settings.json"
+    path = tmp_path / "channel_queue.db"
     settings = open_settings(path)
-    settings.allow(-2001)
-    assert settings.is_allowed(-2001) is True
+    try:
+        settings.allow(-2001)
+        assert settings.is_allowed(-2001) is True
 
-    def boom(*_args):
-        raise OSError("disk full")
+        def boom(*_args):
+            raise OSError("disk full")
 
-    monkeypatch.setattr(settings.queue, "write_state", boom)
-    with pytest.raises(OSError):
-        settings.disallow(-2001)
-    # Removal is kept in memory (deny wins) even though the disk write failed.
-    assert settings.is_allowed(-2001) is False
-    # On-disk file is unchanged (still authorized) until a later successful save
-    # heals it — the durable revoke needs a retry the owner is told to make.
+        monkeypatch.setattr(settings.queue, "write_state", boom)
+        with pytest.raises(OSError):
+            settings.disallow(-2001)
+        assert settings.is_allowed(-2001) is False
+    finally:
+        settings.queue.close()
+
     reloaded = open_settings(path)
-    assert reloaded.is_allowed(-2001) is True
+    try:
+        assert reloaded.is_allowed(-2001) is True
+    finally:
+        reloaded.queue.close()
 
 
 def test_disallow_retry_after_failed_save_persists(tmp_path: Path, monkeypatch):
-    # After a failed-save disallow the chat is gone from memory but still on
-    # disk; a retry once storage recovers must REWRITE the file rather than
-    # short-circuit as a no-op and leave the stale on-disk authorization.
-    path = tmp_path / "chat_settings.json"
+    path = tmp_path / "channel_queue.db"
     settings = open_settings(path)
-    settings.allow(-2001)
+    try:
+        settings.allow(-2001)
 
-    real_save = settings.queue.write_state
-    calls = {"n": 0}
+        real_save = settings.queue.write_state
+        calls = {"n": 0}
 
-    def flaky(*args):
-        calls["n"] += 1
-        if calls["n"] == 1:
-            raise OSError("disk full")
-        return real_save(*args)
+        def flaky(*args):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError("disk full")
+            return real_save(*args)
 
-    monkeypatch.setattr(settings.queue, "write_state", flaky)
-    with pytest.raises(OSError):
-        settings.disallow(-2001)  # first attempt: the write fails
-    assert settings.is_allowed(-2001) is False  # denied in memory...
-    assert open_settings(path).is_allowed(-2001) is True  # ...but disk still stale
+        monkeypatch.setattr(settings.queue, "write_state", flaky)
+        with pytest.raises(OSError):
+            settings.disallow(-2001)
+        assert settings.is_allowed(-2001) is False
+        reloaded = open_settings(path)
+        try:
+            assert reloaded.is_allowed(-2001) is True
+        finally:
+            reloaded.queue.close()
 
-    settings.disallow(-2001)  # retry once storage recovers
-    assert open_settings(path).is_allowed(-2001) is False  # now durable on disk
+        settings.disallow(-2001)
+    finally:
+        settings.queue.close()
+
+    reloaded = open_settings(path)
+    try:
+        assert reloaded.is_allowed(-2001) is False
+    finally:
+        reloaded.queue.close()
 
 
 def test_failed_stale_revoke_does_not_resurrect_other_revocation(
     tmp_path: Path, monkeypatch
 ):
-    path = tmp_path / "chat_settings.json"
+    path = tmp_path / "channel_queue.db"
     seed = open_settings(path)
     seed.allow(-2001)
     seed.allow(-2002)
+    seed.queue.close()
+
     stale = open_settings(path)
     revoker = open_settings(path)
+    try:
+        # Warm stale's read cache before the external revocation so we also
+        # prove write failure invalidates the read cache and resyncs SQLite.
+        assert stale.is_allowed(-2002) is True
+        assert revoker.disallow(-2002) is True
 
-    assert revoker.disallow(-2002) is True
+        def boom(*_args):
+            raise OSError("disk full")
 
-    def boom(*_args):
-        raise OSError("disk full")
+        monkeypatch.setattr(stale.queue, "write_state", boom)
+        with pytest.raises(OSError):
+            stale.disallow(-2001)
 
-    monkeypatch.setattr(stale.queue, "write_state", boom)
-    with pytest.raises(OSError):
-        stale.disallow(-2001)
+        assert stale.is_allowed(-2001) is False
+        assert stale.is_allowed(-2002) is False
+    finally:
+        stale.queue.close()
+        revoker.queue.close()
 
-    # The fresh candidate includes both revocations. Falling back to stale's
-    # pre-reload cache here would incorrectly authorize -2002 in this instance.
-    assert stale.is_allowed(-2001) is False
-    assert stale.is_allowed(-2002) is False
     reloaded = open_settings(path)
-    assert reloaded.is_allowed(-2001) is True
-    assert reloaded.is_allowed(-2002) is False
+    try:
+        assert reloaded.is_allowed(-2001) is True
+        assert reloaded.is_allowed(-2002) is False
+    finally:
+        reloaded.queue.close()
 
 
 def test_stale_instances_preserve_independent_updates(tmp_path: Path):
-    path = tmp_path / "chat_settings.json"
+    path = tmp_path / "channel_queue.db"
     first = open_settings(path)
     stale = open_settings(path)
-
-    assert first.allow(-2001) is True
-    assert stale.set_public(-3001, True) is True
+    try:
+        assert first.allow(-2001) is True
+        assert stale.set_public(-3001, True) is True
+    finally:
+        first.queue.close()
+        stale.queue.close()
 
     reloaded = open_settings(path)
-    assert reloaded.is_allowed(-2001) is True
-    assert reloaded.is_public(-3001) is True
+    try:
+        assert reloaded.is_allowed(-2001) is True
+        assert reloaded.is_public(-3001) is True
+    finally:
+        reloaded.queue.close()
 
 
 def test_stale_instance_cannot_resurrect_revoked_chat(tmp_path: Path):
-    path = tmp_path / "chat_settings.json"
+    path = tmp_path / "channel_queue.db"
     seed = open_settings(path)
     seed.allow(-2001)
+    seed.queue.close()
+
     revoker = open_settings(path)
     stale = open_settings(path)
-
-    assert revoker.disallow(-2001) is True
-    assert stale.set_public(-3001, True) is True
+    try:
+        assert revoker.disallow(-2001) is True
+        assert stale.set_public(-3001, True) is True
+    finally:
+        revoker.queue.close()
+        stale.queue.close()
 
     reloaded = open_settings(path)
-    assert reloaded.is_allowed(-2001) is False
-    assert reloaded.is_public(-3001) is True
+    try:
+        assert reloaded.is_allowed(-2001) is False
+        assert reloaded.is_public(-3001) is True
+    finally:
+        reloaded.queue.close()
 
 
 def test_concurrent_instances_serialize_without_lost_updates(tmp_path: Path):
-    path = tmp_path / "chat_settings.json"
+    path = tmp_path / "channel_queue.db"
     first = open_settings(path)
     second = open_settings(path)
     barrier = Barrier(3)
@@ -301,25 +309,135 @@ def test_concurrent_instances_serialize_without_lost_updates(tmp_path: Path):
     barrier.wait()
     for thread in threads:
         thread.join(timeout=5)
+    first.queue.close()
+    second.queue.close()
 
     assert not errors
     assert all(not thread.is_alive() for thread in threads)
     reloaded = open_settings(path)
-    assert reloaded.is_allowed(-2001) is True
-    assert reloaded.is_public(-3001) is True
+    try:
+        assert reloaded.is_allowed(-2001) is True
+        assert reloaded.is_public(-3001) is True
+    finally:
+        reloaded.queue.close()
 
 
 def test_set_public_off_failure_remains_denied_in_memory(tmp_path: Path, monkeypatch):
-    path = tmp_path / "chat_settings.json"
+    path = tmp_path / "channel_queue.db"
     settings = open_settings(path)
-    settings.set_public(-2001, True)
+    try:
+        settings.set_public(-2001, True)
 
-    def boom(*_args):
-        raise OSError("disk full")
+        def boom(*_args):
+            raise OSError("disk full")
 
-    monkeypatch.setattr(settings.queue, "write_state", boom)
-    with pytest.raises(OSError):
-        settings.set_public(-2001, False)
+        monkeypatch.setattr(settings.queue, "write_state", boom)
+        with pytest.raises(OSError):
+            settings.set_public(-2001, False)
 
-    assert settings.is_public(-2001) is False
-    assert open_settings(path).is_public(-2001) is True
+        assert settings.is_public(-2001) is False
+    finally:
+        settings.queue.close()
+
+    reloaded = open_settings(path)
+    try:
+        assert reloaded.is_public(-2001) is True
+    finally:
+        reloaded.queue.close()
+
+
+def test_external_revocations_invalidate_warm_async_reads(tmp_path):
+    async def exercise():
+        path = tmp_path / "channel_queue.db"
+        reader, writer = open_settings(path), open_settings(path)
+        try:
+            for field in ("allowed", "public"):
+                assert await writer.change(-2001, field, True)
+            assert await reader.allowed(-2001)
+            assert await reader.public(-2001)
+            assert await writer.change(-2001, "allowed", False)
+            assert not await reader.allowed(-2001)
+            assert await reader.public(-2001)
+            assert await writer.change(-2001, "public", False)
+            assert not await reader.public(-2001)
+            assert reader.allowed_chats() == []
+            assert reader.public_count() == 0
+        finally:
+            reader.queue.close()
+            writer.queue.close()
+
+    asyncio.run(exercise())
+
+
+def test_async_reads_use_write_through_cache_without_reloading_rows(tmp_path: Path):
+    async def exercise() -> None:
+        queue = ChannelTaskQueue(storage_path=tmp_path / "channel_queue.db")
+        settings = ChatSettings(queue)
+        statements = []
+        queue._conn.set_trace_callback(statements.append)
+        try:
+            assert await settings.allowed(-2001) is False
+
+            assert await settings.allowed(-2001) is False
+            assert await settings.public(-2001) is False
+
+            # Write-through updates keep reads hot and consistent.
+            assert await settings.change(-2001, "allowed", True) is True
+            assert await settings.change(-2001, "public", True) is True
+            assert await settings.allowed(-2001) is True
+            assert await settings.public(-2001) is True
+            assert settings.allowed_chats() == [-2001]
+            assert settings.allowed_count() == 1
+            assert settings.public_count() == 1
+
+            # Revoking updates the cache immediately and marks revoked.
+            assert await settings.change(-2001, "allowed", False) is True
+            assert await settings.allowed(-2001) is False
+            assert settings.revoked(-2001, "allowed") is True
+            assert await settings.public(-2001) is True
+        finally:
+            queue.close()
+        assert sum("FROM chat_settings" in sql for sql in statements) == 1
+
+    asyncio.run(exercise())
+
+
+def test_cache_invalidates_across_corrupt_reset(tmp_path: Path):
+    path = tmp_path / "channel_queue.db"
+    path.write_bytes(b"corrupt")
+    queue = ChannelTaskQueue(storage_path=path)
+    settings = ChatSettings(queue)
+    try:
+        assert settings.is_allowed(-2001) is False
+        assert queue.reset_corrupt_persistence() == (True, "reset")
+        assert settings.allow(-2001) is True
+        assert settings.is_allowed(-2001) is True
+    finally:
+        queue.close()
+
+
+def test_rate_limiter_sweeps_expired_keys_and_enforces_max_keys():
+    limiter = SlidingWindowRateLimiter(limit=2, window_seconds=10.0, max_keys=3)
+    assert limiter.allow("a", now=0.0) is True
+    assert limiter.allow("a", now=1.0) is True
+    assert limiter.allow("a", now=2.0) is False
+    assert limiter.retry_after("a", now=2.0) == pytest.approx(8.0)
+
+    # A new key cannot displace a live window.
+    assert limiter.allow("b", now=3.0) is True
+    assert limiter.allow("c", now=4.0) is True
+    assert len(limiter._events) == 3
+    assert limiter.allow("d", now=5.0) is False
+    assert not limiter.allow("a", now=6.0)
+    assert limiter.retry_after("a", now=6.0) == pytest.approx(4.0)
+    assert limiter.allow("d", now=11.0)
+    assert len(limiter._events) == 3
+    assert "a" not in limiter._events
+
+    # Advancing past the window sweeps all expired keys lazily.
+    assert limiter.allow("e", now=21.0) is True
+    assert list(limiter._events) == ["e"]
+
+    # retry_after cleans up expired keys without leaking them.
+    assert limiter.retry_after("e", now=35.0) == 0.0
+    assert limiter._events == {}
