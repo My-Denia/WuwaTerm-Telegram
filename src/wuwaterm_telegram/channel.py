@@ -322,10 +322,12 @@ class _DeliverySession:
     def mark_uncertain(self, reason: str) -> None:
         self.any_chunk_uncertain = True
         if self.queue is not None and self.chat_id is not None:
-            self.queue.mark_delivery_unknown(
+            persisted = self.queue.mark_delivery_unknown(
                 self.chat_id, self.message.message_id, reason=reason or "delivery_unknown",
                 **self._record_kwargs(expected_chunks=self.start.record.expected_chunks if self.start and self.start.record else None, now=_channel_now(self.queue)),
             )
+            if persisted and self.from_queue and self.lease_id is not None and hasattr(self.context, "_queue_settled"):
+                self.context._queue_settled = True
 
     def record_chunks(self, reply_ids: tuple[int, ...], total: int, *, complete: bool) -> None:
         if self.chat_id is None:
@@ -337,6 +339,8 @@ class _DeliverySession:
         )
         if confirm:
             self.start = None
+            if self.from_queue and self.lease_id is not None and hasattr(self.context, "_queue_settled"):
+                self.context._queue_settled = True
 
     def finish_clean(self) -> None:
         if not self.from_queue and self.start is not None and not self.any_chunk_uncertain:
@@ -1357,11 +1361,17 @@ async def execute_queued_channel_task(application, task: ChannelTask) -> TaskExe
     update = SimpleNamespace(update_id=task.update_id, effective_message=message, effective_chat=SimpleNamespace(id=task.chat_id, type=task.chat_type), effective_user=None)
     context = SimpleNamespace(
         args=[], bot=application.bot, application=application, _from_channel_queue=True,
-        _queue_task=task, _queue_lease_id=task.lease_id, _queue_expires_at=task.expires_at, _queue_clock=clock,
+        _queue_task=task, _queue_lease_id=task.lease_id, _queue_expires_at=task.expires_at,
+        _queue_clock=clock, _queue_settled=False,
     )
     outcome = await _handle_channel_post(update, context)
+    settled = bool(getattr(context, "_queue_settled", False))
     if outcome.kind == "uncertain_delivery":
-        return TaskExecutionOutcome("delivery_unknown", outcome.reason or "delivery_uncertain")
+        return TaskExecutionOutcome("delivery_unknown", outcome.reason or "delivery_uncertain", settled=settled)
     if outcome.kind == "permanent_skip":
-        return TaskExecutionOutcome("failed", outcome.reason or "permanent_skip")
-    return TaskExecutionOutcome(_TASK_STATE_BY_OUTCOME[outcome.kind], outcome.reason, max(outcome.retry_after_seconds, application.bot_data[CORE_BACKEND_KEY].retry_after_seconds()))
+        return TaskExecutionOutcome("failed", outcome.reason or "permanent_skip", settled=settled)
+    return TaskExecutionOutcome(
+        _TASK_STATE_BY_OUTCOME[outcome.kind], outcome.reason,
+        max(outcome.retry_after_seconds, application.bot_data[CORE_BACKEND_KEY].retry_after_seconds()),
+        settled=settled,
+    )

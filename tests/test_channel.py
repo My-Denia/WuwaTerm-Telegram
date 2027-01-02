@@ -4674,6 +4674,7 @@ def test_skip_reason_is_still_in_status_after_restart(sample_db, tmp_path):
         context = started()
         update, _message = channel_update(text="！！！", date=datetime.now(timezone.utc))
         await channel_post_handler(update, context)
+        await context.application.bot_data[CHANNEL_REPLY_INDEX_KEY].flush_diagnostics()
         command, message = command_update()
         await status_command(command, started())
         return "".join(reply[0] for reply in message.replies)
@@ -4698,6 +4699,7 @@ def test_missed_post_record_holds_no_text_or_ids(sample_db, tmp_path):
 
     async def run() -> None:
         await channel_post_handler(update, context)
+        await index.flush_diagnostics()
 
     asyncio.run(run())
 
