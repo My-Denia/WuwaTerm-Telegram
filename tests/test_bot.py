@@ -1776,10 +1776,14 @@ def test_state_dir_keeps_runtime_state_writable_when_db_parent_is_read_only(
     finally:
         os.chmod(data_dir, 0o755)
 
-    assert list(state_dir.iterdir()) == [state_dir / "channel_queue.db"]
+    state_names = {p.name for p in state_dir.iterdir()}
+    assert "channel_queue.db" in state_names
+    assert state_names <= {"channel_queue.db", "channel_queue.db-wal", "channel_queue.db-shm"}
     assert settings.queue is reply_index.queue is app.bot_data[CHANNEL_QUEUE_KEY]
     assert not (data_dir / "chat_settings.json.lock").exists()
     assert not (data_dir / "channel_replies.json").exists()
+    settings.queue.close()
+    assert list(state_dir.iterdir()) == [state_dir / "channel_queue.db"]
 
 
 @pytest.mark.parametrize(("variable", "name"), [
