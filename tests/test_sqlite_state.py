@@ -1721,3 +1721,222 @@ def test_dual_connection_concurrent_reads_unblocked_by_active_write_and_close_no
             queue.close()
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("persist_tasks", [True, False])
+def test_same_tx_expire_promote_and_overwrite_wipes_old_supersede_body(tmp_path, persist_tasks):
+    now = [1000.0]
+    path = tmp_path / f"same_tx_promote_overwrite_{persist_tasks}.db"
+    with closing(
+        ChannelTaskQueue(
+            storage_path=path, persist_tasks=persist_tasks, ttl_seconds=60.0,
+            base_backoff_seconds=0.0, clock=lambda: now[0],
+        )
+    ) as queue:
+        t1 = queue.enqueue(
+            chat_id=-12, message_id=701, chat_type="supergroup",
+            plain="SECRET_ACTIVE_BODY_1", html="<b>SECRET_ACTIVE_BODY_1</b>",
+            is_edit=False, update_id=1, message_date_ts=None, length_limit=4096, reason="timeout",
+        )
+        assert t1 is not None and queue.lease_due(now=now[0]) is t1
+
+        now[0] = 1030.0
+        t2 = queue.enqueue(
+            chat_id=-12, message_id=701, chat_type="supergroup",
+            plain="SECRET_SUPERSEDE_BODY_2", html="<i>SECRET_SUPERSEDE_BODY_2</i>",
+            is_edit=True, update_id=2, message_date_ts=None, length_limit=4096, reason="edit",
+        )
+        assert t2 is not None
+
+        # At t=1070, active (expires 1060) expires and promotes t2 (expires 1090),
+        # and within the SAME transaction the newer edit overwrites promoted t2.
+        now[0] = 1070.0
+        t3 = queue.enqueue(
+            chat_id=-12, message_id=701, chat_type="supergroup",
+            plain="SECRET_NEW_BODY_3", html="<u>SECRET_NEW_BODY_3</u>",
+            is_edit=True, update_id=3, message_date_ts=None, length_limit=4096, reason="edit",
+        )
+        assert t3 is not None and t3.plain == "SECRET_NEW_BODY_3" and t3.update_id == 3
+
+        if persist_tasks:
+            body_path = queue.body_storage_path
+            assert body_path is not None and body_path.exists()
+            with closing(sqlite3.connect(body_path)) as bdb:
+                rows = bdb.execute("SELECT plain, html FROM task_bodies").fetchall()
+            assert rows == [("SECRET_NEW_BODY_3", "<u>SECRET_NEW_BODY_3</u>")]
+            raw_cold = body_path.read_bytes()
+            assert b"SECRET_ACTIVE_BODY_1" not in raw_cold
+            assert b"SECRET_SUPERSEDE_BODY_2" not in raw_cold
+            assert b"SECRET_NEW_BODY_3" in raw_cold
+            raw_hot = _read_all_hot_bytes(path)
+            for token in (b"SECRET_ACTIVE_BODY_1", b"SECRET_SUPERSEDE_BODY_2", b"SECRET_NEW_BODY_3"):
+                assert token not in raw_hot
+        else:
+            bodies = list(queue._mem_bodies.values())
+            assert bodies == [("SECRET_NEW_BODY_3", "<u>SECRET_NEW_BODY_3</u>")]
+            assert not any("SECRET_SUPERSEDE_BODY_2" in p for p, _ in bodies)
+            assert not any("SECRET_ACTIVE_BODY_1" in p for p, _ in bodies)
+
+
+def test_corrupt_persistence_concurrent_read_and_run_close_no_deadlock(tmp_path):
+    async def exercise() -> None:
+        path = tmp_path / "corrupt_deadlock.db"
+        path.write_bytes(b"definitely-not-a-sqlite-database")
+        queue = ChannelTaskQueue(storage_path=path, persist_tasks=True, clock=lambda: NOW)
+        settings = ChatSettings(queue)
+        try:
+            assert queue.is_persistence_corrupt() is True
+            assert queue._read_conn is None
+
+            reads = [
+                asyncio.create_task(queue.run_read(settings.is_allowed, -10))
+                for _ in range(12)
+            ]
+            snaps = [
+                asyncio.create_task(queue.run_read(queue.inspect_post, -10, i, now=NOW, check_allowed=settings.is_allowed))
+                for i in range(6)
+            ]
+            close_task = asyncio.create_task(queue.run(queue.close))
+            results = await asyncio.wait_for(asyncio.gather(*reads, *snaps, close_task), timeout=2.0)
+            assert all(r is False for r in results[:12])
+            assert all(s.allowed is False for s in results[12:18])
+        finally:
+            queue.close()
+
+    asyncio.run(exercise())
+
+
+def test_persist_tasks_false_inspect_post_no_torn_snapshot_during_mark_unknown(tmp_path):
+    async def exercise() -> None:
+        path = tmp_path / "no_torn_snapshot.db"
+        queue = ChannelTaskQueue(storage_path=path, persist_tasks=False, clock=lambda: NOW)
+        index = ChannelReplyIndex(ttl_seconds=3600.0, queue=queue, clock=lambda: NOW)
+        try:
+            post_ids = list(range(1, 31))
+            for mid in post_ids:
+                await queue.run(index.remember_observed_without_reply, -12, mid, NOW)
+
+            torn_snapshots: list[tuple[int, bool, object]] = []
+            stop = asyncio.Event()
+            active_mid = [post_ids[0]]
+
+            async def reader_loop() -> None:
+                while not stop.is_set():
+                    mid = active_mid[0]
+                    snap = await queue.run_read(queue.inspect_post, -12, mid, now=NOW)
+                    if not snap.observed_without_reply and snap.delivery_unknown is None:
+                        torn_snapshots.append((mid, snap.observed_without_reply, snap.delivery_unknown))
+                    await asyncio.sleep(0)
+
+            reader = asyncio.create_task(reader_loop())
+            try:
+                for mid in post_ids:
+                    active_mid[0] = mid
+                    assert await queue.run(
+                        queue.mark_delivery_unknown,
+                        -12, mid, reason="TimedOut", is_edit=False, update_id=mid, message_date_ts=NOW, now=NOW,
+                    )
+                    # Post-commit snapshot must immediately see delivery_unknown.
+                    snap = await queue.run_read(queue.inspect_post, -12, mid, now=NOW)
+                    assert snap.delivery_unknown is not None and snap.delivery_unknown.reason == "TimedOut"
+            finally:
+                stop.set()
+                await reader
+
+            assert torn_snapshots == []
+        finally:
+            queue.close()
+
+    asyncio.run(exercise())
+
+
+def test_failed_lazy_body_db_and_new_hot_db_creation_leave_no_zero_byte_file(tmp_path, monkeypatch):
+    # 1. Inject failure during first lazy creation of <stem>.bodies.db -> no 0-byte leftover, later enqueue & restart succeed.
+    path = tmp_path / "lazy_body_fail.db"
+    body_path = path.with_name("lazy_body_fail.bodies.db")
+    orig_connect = sqlite3.connect
+    failed_body_once = [False]
+
+    def flaky_body_connect(target, *args, **kwargs):
+        if str(target) == str(body_path) and not failed_body_once[0]:
+            failed_body_once[0] = True
+            raise sqlite3.OperationalError("injected cold body open failure")
+        return orig_connect(target, *args, **kwargs)
+
+    with closing(ChannelTaskQueue(storage_path=path, persist_tasks=True, base_backoff_seconds=0.0, clock=lambda: NOW)) as queue:
+        assert not body_path.exists()
+        monkeypatch.setattr(sqlite3, "connect", flaky_body_connect)
+        assert queue.enqueue(
+            chat_id=-12, message_id=801, chat_type="supergroup", plain="RETRY_AFTER_TRANSIENT_ERR",
+            html=None, is_edit=False, update_id=1, message_date_ts=NOW, length_limit=4096, reason="timeout",
+        ) is None
+        assert failed_body_once[0] is True
+        assert not body_path.exists(), "failed lazy body DB creation must not leave a 0-byte file"
+
+        # Subsequent enqueue succeeds cleanly and persists across restart.
+        t = queue.enqueue(
+            chat_id=-12, message_id=801, chat_type="supergroup", plain="RETRY_AFTER_TRANSIENT_ERR",
+            html=None, is_edit=False, update_id=1, message_date_ts=NOW, length_limit=4096, reason="timeout",
+        )
+        assert t is not None and body_path.exists() and body_path.stat().st_size > 0
+
+    with closing(ChannelTaskQueue(storage_path=path, persist_tasks=True, clock=lambda: NOW + 1)) as reopened:
+        assert reopened.is_persistence_corrupt() is False
+        assert reopened.get(-12, 801).plain == "RETRY_AFTER_TRANSIENT_ERR"
+
+    # 2. Inject failure during brand-new hot .db creation -> no 0-byte leftover, next startup succeeds.
+    hot_path = tmp_path / "new_hot_fail.db"
+    failed_hot_once = [False]
+
+    def flaky_hot_connect(target, *args, **kwargs):
+        if str(target) == str(hot_path) and not failed_hot_once[0]:
+            failed_hot_once[0] = True
+            raise sqlite3.OperationalError("injected new hot db failure")
+        return orig_connect(target, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", flaky_hot_connect)
+    with closing(ChannelTaskQueue(storage_path=hot_path, persist_tasks=True, clock=lambda: NOW)) as failed_q:
+        assert failed_q.is_persistence_corrupt() is True
+    assert failed_hot_once[0] is True
+    assert not hot_path.exists(), "failed new hot DB creation must not leave a 0-byte file"
+
+    with closing(ChannelTaskQueue(storage_path=hot_path, persist_tasks=True, clock=lambda: NOW)) as clean_q:
+        assert clean_q.is_persistence_corrupt() is False
+
+
+def test_failed_cold_body_delete_marks_unhealthy_and_retries_until_erased(tmp_path, monkeypatch):
+    now = [NOW]
+    path = tmp_path / "delete_retry.db"
+    body_path = path.with_name("delete_retry.bodies.db")
+    secret = "SECRET_PENDING_DELETE_RETRY_99"
+
+    with closing(ChannelTaskQueue(storage_path=path, persist_tasks=True, base_backoff_seconds=0.0, clock=lambda: now[0])) as queue:
+        assert queue.enqueue(
+            chat_id=-12, message_id=901, chat_type="supergroup", plain=secret, html=f"<b>{secret}</b>",
+            is_edit=False, update_id=1, message_date_ts=now[0], length_limit=4096, reason="timeout",
+        ) is not None
+        assert secret.encode() in body_path.read_bytes()
+
+        orig_delete = queue._bodies.delete_many
+        should_fail = [True]
+
+        def fail_while_flagged(ids):
+            if should_fail[0]:
+                raise sqlite3.OperationalError("injected cold delete failure")
+            return orig_delete(ids)
+
+        monkeypatch.setattr(queue._bodies, "delete_many", fail_while_flagged)
+        assert queue.cancel_pending(-12, 901, update_id=1) is True
+        st = queue.stats()
+        assert st.last_persist_ok is False
+        assert st.persist_failures >= 1
+        assert queue._bodies.pending_deletes
+        assert secret.encode() in body_path.read_bytes()
+
+        # Once cold DB recovers, a subsequent prune_expired() retries pending deletes and wipes all plaintext bytes.
+        should_fail[0] = False
+        queue.prune_expired(now=now[0])
+        assert not queue._bodies.pending_deletes
+        assert queue.stats().last_persist_ok is True
+        assert secret.encode() not in body_path.read_bytes()
+        assert secret.encode() not in _read_all_hot_bytes(path)
