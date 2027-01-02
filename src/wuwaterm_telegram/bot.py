@@ -53,6 +53,7 @@ from .channel_queue import (
     DEFAULT_QUEUE_MAX_SIZE,
     DEFAULT_QUEUE_TTL_SECONDS,
     DEFAULT_SHUTDOWN_DELIVERY_GRACE_SECONDS,
+    StateMigrationError,
 )
 from .channel_reply_index import ChannelReplyIndex
 from .channel_runtime import ChannelRuntime
@@ -274,10 +275,6 @@ _FALSY_ENV_VALUES = frozenset({"0", "false", "no", "off"})
 
 class BotConfigError(ValueError):
     """An environment setting cannot be parsed safely."""
-
-
-class StateMigrationError(RuntimeError):
-    """Legacy runtime state could not be copied into the configured state dir."""
 
 
 class PollHealthBot(ExtBot):
@@ -2204,9 +2201,10 @@ async def _translation_actor(
         if _is_owner(update, config):
             return TranslationActor("owner", trusted=True, rate_limited=False)
         admin = await _is_group_admin(update, context, use_cache=use_cache)
-        if settings.revoked(chat.id):
-            return False
+        # The Telegram lookup can outlive a revoke on another connection.
         if admin:
+            if not await settings.allowed(chat.id):
+                return False
             return TranslationActor("group_admin", trusted=True, rate_limited=False)
         message = update.effective_message
         if (
@@ -2214,7 +2212,7 @@ async def _translation_actor(
             or getattr(message, "sender_chat", None) is not None
         ):
             return False
-        if await settings.public(chat.id) and not settings.revoked(chat.id):
+        if await settings.public(chat.id, require_allowed=True):
             return TranslationActor("public_member", trusted=False, rate_limited=True)
         return admin
     chat = update.effective_chat

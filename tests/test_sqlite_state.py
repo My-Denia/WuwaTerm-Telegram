@@ -321,3 +321,43 @@ def test_close_drains_submitted_work_and_is_repeatable(tmp_path):
         assert ChatSettings(reopened).is_allowed(-12)
         asyncio.run(reopened.run(reopened.close))
         asyncio.run(reopened.run(reopened.close))
+
+
+@pytest.mark.parametrize("filename", ["channel_queue.json", "chat_settings.json", "channel_replies.json"])
+def test_legacy_state_requires_migration_before_creating_database(tmp_path, filename):
+    legacy = tmp_path / filename
+    legacy.write_text("{}")
+    db = tmp_path / "channel_queue.db"
+    with pytest.raises(RuntimeError, match=r"v0\.21\.0"):
+        ChannelTaskQueue(storage_path=db)
+    assert not db.exists()
+    assert legacy.read_text() == "{}"
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm"])
+def test_symlink_checks_and_archives_sidecars_at_database_target(tmp_path, suffix):
+    target = tmp_path / "target.db"
+    ChannelTaskQueue(storage_path=target).close()
+    link = tmp_path / "channel_queue.db"
+    link.symlink_to(target)
+    sidecar = tmp_path / f"target.db{suffix}"
+    sidecar.write_bytes(b"unexpected")
+    with closing(ChannelTaskQueue(storage_path=link)) as queue:
+        assert queue.persistence_error() == "persistence_unexpected_wal"
+        assert sidecar.read_bytes() == b"unexpected"
+        assert queue.reset_corrupt_persistence() == (True, "reset")
+        assert link.is_symlink() and target.exists()
+        assert next(tmp_path.glob(f"target.db{suffix}.corrupt.*.bak")).read_bytes() == b"unexpected"
+
+
+@pytest.mark.parametrize("observed", [False, True])
+def test_reply_capacity_tracks_external_commits(tmp_path, observed):
+    path = tmp_path / "queue.db"
+    with closing(ChannelTaskQueue(storage_path=path)) as a, closing(ChannelTaskQueue(storage_path=path)) as b:
+        first, second = (ChannelReplyIndex(ttl_seconds=60, queue=q, max_entries=2) for q in (a, b))
+        for mid, index in enumerate((first, second, first), 1):
+            if observed:
+                index.remember_observed_without_reply(-12, mid)
+            else:
+                index.remember(-12, mid, 100 + mid)
+        assert [row[0] for row in a.read_state("SELECT message_id FROM reply_index ORDER BY message_id")] == [2, 3]

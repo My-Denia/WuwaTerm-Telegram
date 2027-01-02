@@ -32,6 +32,14 @@ class OriginalPostClaim:
     role: OriginalPostClaimRole
 
 
+@dataclass(frozen=True)
+class _TrimSnapshot:
+    connection: sqlite3.Connection
+    version: int
+    entries: int
+    observed: int
+
+
 class ChannelReplyIndex:
     """Maps a forwarded channel post to the bot's translation reply IDs in SQLite."""
 
@@ -60,6 +68,7 @@ class ChannelReplyIndex:
         self._next_edit_token = 0
         self._last_trim_at: float | None = None
         self._writes_since_trim = 0
+        self._snapshot: _TrimSnapshot | None = None
         self._approx_entries = 0
         self._approx_observed = 0
         if not self.queue.is_persistence_corrupt():
@@ -90,13 +99,13 @@ class ChannelReplyIndex:
         now = self._clock() if now is None else now
         expected = None if complete else max(len(reply_message_ids) + 1, expected_chunks or 0)
 
-        trimmed: tuple[int, int] | None = None
+        trimmed: _TrimSnapshot | None = None
 
         def save(db: sqlite3.Connection) -> None:
             nonlocal trimmed
             db.execute("INSERT OR REPLACE INTO reply_index VALUES (?, ?, ?, ?, ?)",
                        (chat_id, message_id, now + self.ttl_seconds, json.dumps(reply_message_ids), expected))
-            if self._should_trim(now, adding_observed=False):
+            if self._should_trim(db, now, adding_observed=False):
                 trimmed = self._trim(db, now)
 
         if delivery is not None:
@@ -146,7 +155,7 @@ class ChannelReplyIndex:
         if self._row(chat_id, message_id, now):
             return
 
-        trimmed: tuple[int, int] | None = None
+        trimmed: _TrimSnapshot | None = None
 
         def observe(db: sqlite3.Connection) -> None:
             nonlocal trimmed
@@ -156,7 +165,7 @@ class ChannelReplyIndex:
                 "expected_chunks=NULL WHERE expires_at<=?",
                 (chat_id, message_id, now + self.ttl_seconds, now),
             )
-            if self._should_trim(now, adding_observed=True):
+            if self._should_trim(db, now, adding_observed=True):
                 trimmed = self._trim(db, now)
 
         try:
@@ -224,23 +233,30 @@ class ChannelReplyIndex:
     def observed_count(self, now: float | None = None) -> int:
         return self._count(True, now)
 
-    def _should_trim(self, now: float, *, adding_observed: bool) -> bool:
+    def _should_trim(self, db: sqlite3.Connection, now: float, *, adding_observed: bool) -> bool:
         if self._last_trim_at is None:
             return True
         if self._writes_since_trim + 1 >= _TRIM_WRITE_THRESHOLD:
             return True
         if abs(now - self._last_trim_at) >= _TRIM_INTERVAL_SECONDS:
             return True
+        # BEGIN IMMEDIATE keeps this check and the capacity decision atomic.
+        snapshot = self._snapshot
+        if snapshot is None or snapshot.connection is not db:
+            return True
+        if snapshot.version != db.execute("PRAGMA data_version").fetchone()[0]:
+            return True
         if adding_observed:
             return self._approx_observed + 1 > self.max_entries
         return self._approx_entries + 1 > self.max_entries
 
-    def _record_trim(self, now: float, counts: tuple[int, int]) -> None:
+    def _record_trim(self, now: float, counts: _TrimSnapshot) -> None:
         self._last_trim_at = now
         self._writes_since_trim = 0
-        self._approx_entries, self._approx_observed = counts
+        self._snapshot = counts
+        self._approx_entries, self._approx_observed = counts.entries, counts.observed
 
-    def _trim(self, db: sqlite3.Connection, now: float) -> tuple[int, int]:
+    def _trim(self, db: sqlite3.Connection, now: float) -> _TrimSnapshot:
         db.execute("DELETE FROM reply_index WHERE expires_at<=?", (now,))
         for observed in (False, True):
             db.execute(
@@ -251,7 +267,7 @@ class ChannelReplyIndex:
         counts = dict(db.execute(
             "SELECT (reply_ids IS NULL), COUNT(*) FROM reply_index GROUP BY (reply_ids IS NULL)"
         ))
-        return counts.get(0, 0), counts.get(1, 0)
+        return _TrimSnapshot(db, db.execute("PRAGMA data_version").fetchone()[0], counts.get(0, 0), counts.get(1, 0))
 
     def prune(self, now: float | None = None) -> None:
         ts = self._clock() if now is None else now

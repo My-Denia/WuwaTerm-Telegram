@@ -163,6 +163,10 @@ def _sync_parent(path: Path) -> None:
         os.close(fd)
 
 
+class StateMigrationError(RuntimeError):
+    """State must be migrated before the bot can start."""
+
+
 def _db_files(db_path: Path) -> list[Path]:
     return [db_path, *(Path(f"{db_path}{s}") for s in ("-journal", "-wal", "-shm"))]
 
@@ -374,10 +378,19 @@ class ChannelTaskQueue:
         self.unknown_max_size = unknown_max_size
         self.shutdown_delivery_grace_seconds = float(shutdown_delivery_grace_seconds)
 
-        raw_path = Path(storage_path) if storage_path is not None else None
-        self.storage_path: Path | None = (
-            None if raw_path is None else (raw_path.with_suffix(".db") if raw_path.suffix.lower() == ".json" else raw_path)
-        )
+        self.storage_path: Path | None = None
+        if storage_path is not None:
+            path = Path(storage_path)
+            legacy = path if path.suffix.lower() == ".json" else path.with_suffix(".json")
+            if path.suffix.lower() == ".json":
+                path = path.with_suffix(".db")
+            # SQLite places journals beside the resolved database on Unix.
+            self.storage_path = path.resolve()
+            if not self.storage_path.exists():
+                names = {"channel_queue.json", "chat_settings.json", "channel_replies.json", legacy.name}
+                for directory in {path.parent, self.storage_path.parent}:
+                    if any((directory / name).exists() for name in names):
+                        raise StateMigrationError("Legacy JSON state found. Migrate with v0.21.0 before upgrading.")
         self._persist_tasks = persist_tasks
         self._clock = clock
         self._conn: sqlite3.Connection | None = None
@@ -403,7 +416,7 @@ class ChannelTaskQueue:
         self._open_and_recover()
 
     # ------------------------------------------------------------------
-    # Lifecycle, SQLite setup, WAL verification & legacy migration
+    # Lifecycle, SQLite setup and recovery
     # ------------------------------------------------------------------
 
     async def run(self, fn: Callable[..., _T], /, *args, **kwargs) -> _T:
@@ -549,7 +562,7 @@ class ChannelTaskQueue:
             self._lock_corrupt_persistence(code, safe_error_type(exc))
 
     def _recover_open_db(self) -> None:
-        """Single crash-recovery path for existing SQLite DBs and imported legacy JSON."""
+        """Single crash-recovery path for existing SQLite DBs."""
         now = self._clock()
         deltas: Counter[str] = Counter()
 

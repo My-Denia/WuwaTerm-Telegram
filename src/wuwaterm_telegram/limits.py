@@ -68,9 +68,8 @@ class SlidingWindowRateLimiter:
         if self.limit <= 0:
             return False
         if events is None:
-            while len(self._events) >= self.max_keys:
-                oldest_key = min(self._events, key=lambda k: self._events[k][-1])
-                del self._events[oldest_key]
+            if len(self._events) >= self.max_keys:
+                return False
             events = deque()
             self._events[key] = events
         events.append(now)

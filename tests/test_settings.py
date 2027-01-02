@@ -346,49 +346,58 @@ def test_set_public_off_failure_remains_denied_in_memory(tmp_path: Path, monkeyp
         reloaded.queue.close()
 
 
-def test_async_reads_use_write_through_cache_without_sqlite_thread_hops(tmp_path: Path, monkeypatch):
+def test_external_revocations_invalidate_warm_async_reads(tmp_path):
+    async def exercise():
+        path = tmp_path / "channel_queue.db"
+        reader, writer = open_settings(path), open_settings(path)
+        try:
+            for field in ("allowed", "public"):
+                assert await writer.change(-2001, field, True)
+            assert await reader.allowed(-2001)
+            assert await reader.public(-2001)
+            assert await writer.change(-2001, "allowed", False)
+            assert not await reader.allowed(-2001)
+            assert await reader.public(-2001)
+            assert await writer.change(-2001, "public", False)
+            assert not await reader.public(-2001)
+            assert reader.allowed_chats() == []
+            assert reader.public_count() == 0
+        finally:
+            reader.queue.close()
+            writer.queue.close()
+
+    asyncio.run(exercise())
+
+
+def test_async_reads_use_write_through_cache_without_reloading_rows(tmp_path: Path):
     async def exercise() -> None:
         queue = ChannelTaskQueue(storage_path=tmp_path / "channel_queue.db")
         settings = ChatSettings(queue)
-        run_calls = 0
-        orig_run = queue.run
-
-        async def counted_run(fn, /, *args, **kwargs):
-            nonlocal run_calls
-            run_calls += 1
-            return await orig_run(fn, *args, **kwargs)
-
-        monkeypatch.setattr(queue, "run", counted_run)
+        statements = []
+        queue._conn.set_trace_callback(statements.append)
         try:
-            # First read warms the cache with one SQLite thread hop.
             assert await settings.allowed(-2001) is False
-            assert run_calls == 1
 
-            # Subsequent reads stay completely off the SQLite worker thread.
             assert await settings.allowed(-2001) is False
             assert await settings.public(-2001) is False
-            assert run_calls == 1
 
             # Write-through updates keep reads hot and consistent.
             assert await settings.change(-2001, "allowed", True) is True
             assert await settings.change(-2001, "public", True) is True
-            assert run_calls == 3
             assert await settings.allowed(-2001) is True
             assert await settings.public(-2001) is True
             assert settings.allowed_chats() == [-2001]
             assert settings.allowed_count() == 1
             assert settings.public_count() == 1
-            assert run_calls == 3
 
             # Revoking updates the cache immediately and marks revoked.
             assert await settings.change(-2001, "allowed", False) is True
-            assert run_calls == 4
             assert await settings.allowed(-2001) is False
             assert settings.revoked(-2001, "allowed") is True
             assert await settings.public(-2001) is True
-            assert run_calls == 4
         finally:
-            await orig_run(queue.close)
+            queue.close()
+        assert sum("FROM chat_settings" in sql for sql in statements) == 1
 
     asyncio.run(exercise())
 
@@ -414,16 +423,19 @@ def test_rate_limiter_sweeps_expired_keys_and_enforces_max_keys():
     assert limiter.allow("a", now=2.0) is False
     assert limiter.retry_after("a", now=2.0) == pytest.approx(8.0)
 
-    # Active keys are bounded by max_keys; oldest inactive key is evicted.
+    # A new key cannot displace a live window.
     assert limiter.allow("b", now=3.0) is True
     assert limiter.allow("c", now=4.0) is True
     assert len(limiter._events) == 3
-    assert limiter.allow("d", now=5.0) is True
+    assert limiter.allow("d", now=5.0) is False
+    assert not limiter.allow("a", now=6.0)
+    assert limiter.retry_after("a", now=6.0) == pytest.approx(4.0)
+    assert limiter.allow("d", now=11.0)
     assert len(limiter._events) == 3
     assert "a" not in limiter._events
 
     # Advancing past the window sweeps all expired keys lazily.
-    assert limiter.allow("e", now=20.0) is True
+    assert limiter.allow("e", now=21.0) is True
     assert list(limiter._events) == ["e"]
 
     # retry_after cleans up expired keys without leaking them.

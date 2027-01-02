@@ -21,27 +21,14 @@ class ChatSettings:
         self._allowed_cache: set[int] = set()
         self._public_cache: set[int] = set()
         self._cached_conn: sqlite3.Connection | None = None
-        self._loaded = False
+        self._data_version: int | None = None
         self._write_gen = 0
 
     def _invalidate_cache_locked(self) -> None:
-        self._loaded = False
+        self._data_version = None
         self._cached_conn = None
         self._allowed_cache.clear()
         self._public_cache.clear()
-
-    def _cached_enabled(self, chat_id: int, field: Literal["public", "allowed"]) -> bool | None:
-        key = (chat_id, field)
-        conn = self.queue._conn
-        if conn is None or self.queue.is_persistence_corrupt():
-            return False
-        with self._lock:
-            if key in self._denied:
-                return False
-            if not self._loaded or self._cached_conn is not conn:
-                return None
-            target = self._allowed_cache if field == "allowed" else self._public_cache
-            return chat_id in target
 
     def _load_sets(self) -> tuple[set[int], set[int]]:
         conn = self.queue._conn
@@ -49,19 +36,22 @@ class ChatSettings:
             with self._lock:
                 self._invalidate_cache_locked()
             return set(), set()
+        # Sample before SELECT so a concurrent commit cannot tag stale rows
+        # with its new version. Private in-memory databases have no other writer.
+        version = conn.execute("PRAGMA data_version").fetchone()[0] if self.queue.storage_path else 0
         with self._lock:
-            if self._loaded and self._cached_conn is conn:
-                return set(self._allowed_cache), set(self._public_cache)
+            if self._cached_conn is conn and self._data_version == version:
+                return self._allowed_cache, self._public_cache
             gen = self._write_gen
         rows = self.queue.read_state("SELECT chat_id, public, allowed FROM chat_settings")
         allowed = {cid for cid, _pub, allw in rows if allw}
         public = {cid for cid, pub, _allw in rows if pub}
         with self._lock:
             if self._write_gen == gen and self.queue._conn is conn and not self.queue.is_persistence_corrupt():
-                self._allowed_cache = set(allowed)
-                self._public_cache = set(public)
+                self._allowed_cache = allowed
+                self._public_cache = public
                 self._cached_conn = conn
-                self._loaded = True
+                self._data_version = version
         return allowed, public
 
     async def change(self, chat_id: int, field: Literal["public", "allowed"], value: bool) -> bool:
@@ -89,18 +79,13 @@ class ChatSettings:
     async def allowed(self, chat_id: int) -> bool:
         if (chat_id, "allowed") in self._revoking:
             return False
-        cached = self._cached_enabled(chat_id, "allowed")
-        if cached is not None:
-            return cached and not self.revoked(chat_id)
         return await self.queue.run(self.is_allowed, chat_id) and not self.revoked(chat_id)
 
-    async def public(self, chat_id: int) -> bool:
+    async def public(self, chat_id: int, *, require_allowed: bool = False) -> bool:
         if (chat_id, "public") in self._revoking:
             return False
-        cached = self._cached_enabled(chat_id, "public")
-        if cached is not None:
-            return cached and not self.revoked(chat_id, "public")
-        return await self.queue.run(self.is_public, chat_id) and not self.revoked(chat_id, "public")
+        enabled = await self.queue.run(self.is_public, chat_id, require_allowed=require_allowed)
+        return enabled and not self.revoked(chat_id, "public") and (not require_allowed or not self.revoked(chat_id))
 
     def _set(self, chat_id: int, field: Literal["public", "allowed"], value: bool) -> bool:
         key = (chat_id, field)
@@ -131,7 +116,7 @@ class ChatSettings:
             elif changed:
                 self._revoked.add(key)
             self._denied.discard(key)
-            if self._loaded and self._cached_conn is self.queue._conn:
+            if self._cached_conn is not None and self._cached_conn is self.queue._conn:
                 target = self._allowed_cache if field == "allowed" else self._public_cache
                 if value:
                     target.add(chat_id)
@@ -139,24 +124,21 @@ class ChatSettings:
                     target.discard(chat_id)
         return bool(changed)
 
-    def _enabled(self, chat_id: int, field: Literal["public", "allowed"]) -> bool:
-        cached = self._cached_enabled(chat_id, field)
-        if cached is not None:
-            return cached
+    def is_public(self, chat_id: int, *, require_allowed: bool = False) -> bool:
+        # A delivery decision must see both flags in the same snapshot.
         allowed, public = self._load_sets()
         with self._lock:
-            if (chat_id, field) in self._denied:
+            if require_allowed and (chat_id not in allowed or (chat_id, "allowed") in self._denied):
                 return False
-        return chat_id in (allowed if field == "allowed" else public)
-
-    def is_public(self, chat_id: int) -> bool:
-        return self._enabled(chat_id, "public")
+            return chat_id in public and (chat_id, "public") not in self._denied
 
     def set_public(self, chat_id: int, value: bool) -> bool:
         return self._set(chat_id, "public", value)
 
     def is_allowed(self, chat_id: int) -> bool:
-        return self._enabled(chat_id, "allowed")
+        allowed, _ = self._load_sets()
+        with self._lock:
+            return chat_id in allowed and (chat_id, "allowed") not in self._denied
 
     def allow(self, chat_id: int) -> bool:
         return self._set(chat_id, "allowed", True)
@@ -168,7 +150,8 @@ class ChatSettings:
         allowed, _ = self._load_sets()
         with self._lock:
             denied = {cid for cid, field in self._denied if field == "allowed"}
-        return sorted(allowed - denied)
+            visible = allowed - denied
+        return sorted(visible)
 
     def allowed_count(self) -> int:
         return len(self.allowed_chats())
@@ -177,4 +160,4 @@ class ChatSettings:
         _, public = self._load_sets()
         with self._lock:
             denied = {cid for cid, field in self._denied if field == "public"}
-        return len(public - denied)
+            return len(public - denied)

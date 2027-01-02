@@ -4366,11 +4366,6 @@ def test_revoke_while_reading_public_mode(sample_db, monkeypatch, field):
 
     async def interrupted(fn, *args, **kwargs):
         value = await run(fn, *args, **kwargs)
-        if fn == settings.is_allowed:
-            # Force a cold SQLite read on the subsequent is_public check so we
-            # still exercise the revoke-during-public-read race.
-            with settings._lock:
-                settings._invalidate_cache_locked()
         if fn == settings.is_public:
             assert value
             await settings.change(-2001, field, False)
@@ -4378,3 +4373,27 @@ def test_revoke_while_reading_public_mode(sample_db, monkeypatch, field):
 
     monkeypatch.setattr(settings.queue, "run", interrupted)
     assert asyncio.run(_translation_actor(update, context)) is False
+
+
+@pytest.mark.parametrize("admin", [True, False])
+def test_delivery_gate_rechecks_external_revoke_during_admin_lookup(sample_db, tmp_path, monkeypatch, admin):
+    from wuwaterm_telegram.bot import _passes_delivery_gate
+
+    path = tmp_path / "channel_queue.db"
+    reader = ChatSettings(ChannelTaskQueue(storage_path=path))
+    writer = ChatSettings(ChannelTaskQueue(storage_path=path))
+    try:
+        reader.allow(-2001)
+        reader.set_public(-2001, True)
+        context = fake_context(sample_db, [], chat_settings=reader)
+        update, _ = fake_update(chat_id=-2001, chat_type="supergroup", user_id=42)
+
+        async def lookup(*args, **kwargs):
+            assert await writer.change(-2001, "allowed", False)
+            return admin
+
+        monkeypatch.setattr("wuwaterm_telegram.bot._is_group_admin", lookup)
+        assert asyncio.run(_passes_delivery_gate(update, context)) is False
+    finally:
+        reader.queue.close()
+        writer.queue.close()
