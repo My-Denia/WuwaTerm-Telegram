@@ -234,12 +234,18 @@ class ChannelReplyIndex:
     async def flush_diagnostics(self) -> None:
         self._cancel_diagnostics_timer()
         task = self._diagnostics_flush_task
-        if task is not None and task is not asyncio.current_task():
+        current = asyncio.current_task()
+        if task is not None and task is not current:
             if task.done():
                 self._diagnostics_flush_task = None
             else:
-                with suppress(asyncio.CancelledError, Exception):
-                    await task
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    if current is not None and current.cancelling() > 0:
+                        raise
+                except Exception:
+                    pass
         async with self._diagnostics_flush_lock:
             while self._diagnostics_dirty:
                 if self.queue._usable() is None:
@@ -255,6 +261,9 @@ class ChannelReplyIndex:
                     self._diagnostics_dirty = True
                     LOGGER.warning("could not save channel diagnostics")
                     return
+                except BaseException:
+                    self._diagnostics_dirty = True
+                    raise
 
     def note_channel_update(self, at: str) -> None:
         self.last_channel_update, self._diagnostics_dirty = at, True

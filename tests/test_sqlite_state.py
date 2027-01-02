@@ -1236,3 +1236,93 @@ def test_retry_settled_by_confirm_reply_short_circuits_finish_lease(tmp_path):
             queue.close()
 
     asyncio.run(exercise())
+
+
+def test_flush_diagnostics_cancel_while_waiting_preserves_shared_background_task(tmp_path):
+    import threading
+
+    async def exercise() -> None:
+        path = tmp_path / "flush_cancel_shield.db"
+        queue = ChannelTaskQueue(storage_path=path, persist_tasks=True, clock=lambda: NOW)
+        index = ChannelReplyIndex(ttl_seconds=3600.0, queue=queue, clock=lambda: NOW, diagnostics_flush_interval=0.02)
+        loop = asyncio.get_running_loop()
+        worker_blocked = asyncio.Event()
+        release_worker = threading.Event()
+        try:
+            def hold_write_worker() -> None:
+                loop.call_soon_threadsafe(worker_blocked.set)
+                assert release_worker.wait(5)
+
+            blocker = asyncio.create_task(queue.run(hold_write_worker))
+            await asyncio.wait_for(worker_blocked.wait(), timeout=3.0)
+
+            await index.note_missed_post(1, MISSED_POST)
+            # Wait for the debounce timer to spawn the shared background flush task.
+            for _ in range(100):
+                if index._diagnostics_flush_task is not None:
+                    break
+                await asyncio.sleep(0.01)
+            bg_task = index._diagnostics_flush_task
+            assert bg_task is not None and not bg_task.done()
+
+            # An external caller awaiting flush_diagnostics() is cancelled while waiting on bg_task.
+            caller = asyncio.create_task(index.flush_diagnostics())
+            await asyncio.sleep(0.02)
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+
+            # Shielding keeps the shared background flush task alive so it finishes persisting.
+            assert not bg_task.cancelled()
+            release_worker.set()
+            await asyncio.gather(blocker, bg_task)
+            assert not bg_task.cancelled()
+            assert index._diagnostics_dirty is False
+            rows = queue.read_state("SELECT value FROM queue_meta WHERE key='diagnostics'")
+            assert len(rows) == 1 and json.loads(rows[0][0])["missed_posts"] == [MISSED_POST]
+        finally:
+            release_worker.set()
+            queue.close()
+
+    asyncio.run(exercise())
+
+
+def test_flush_diagnostics_cancel_before_commit_retains_dirty_flag(tmp_path, monkeypatch):
+    async def exercise() -> None:
+        path = tmp_path / "flush_cancel_dirty.db"
+        queue = ChannelTaskQueue(storage_path=path, persist_tasks=True, clock=lambda: NOW)
+        index = ChannelReplyIndex(ttl_seconds=3600.0, queue=queue, clock=lambda: NOW, diagnostics_flush_interval=60.0)
+        try:
+            await index.note_missed_post(1, MISSED_POST)
+            assert index._diagnostics_dirty is True
+            assert queue.read_state("SELECT value FROM queue_meta WHERE key='diagnostics'") == []
+
+            entered = asyncio.Event()
+            never = asyncio.Event()
+            orig_run = queue.run
+
+            async def blocked_run(*_args, **_kwargs):
+                entered.set()
+                await never.wait()
+
+            monkeypatch.setattr(queue, "run", blocked_run)
+            flusher = asyncio.create_task(index.flush_diagnostics())
+            await asyncio.wait_for(entered.wait(), timeout=3.0)
+            flusher.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await flusher
+
+            # Cancelled before commit: dirty flag stays True and nothing was persisted yet.
+            assert index._diagnostics_dirty is True
+            assert queue.read_state("SELECT value FROM queue_meta WHERE key='diagnostics'") == []
+
+            # A subsequent flush persists the retained diagnostics cleanly.
+            monkeypatch.setattr(queue, "run", orig_run)
+            await index.flush_diagnostics()
+            assert index._diagnostics_dirty is False
+            rows = queue.read_state("SELECT value FROM queue_meta WHERE key='diagnostics'")
+            assert len(rows) == 1 and json.loads(rows[0][0])["missed_posts"] == [MISSED_POST]
+        finally:
+            queue.close()
+
+    asyncio.run(exercise())
